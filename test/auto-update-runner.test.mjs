@@ -957,6 +957,7 @@ esac
     status: 'ahead',
     revision: targetRevision,
     tarballPath,
+    tree: treeEntriesFor(tree),
     failCommitsAt: [2]
   });
   t.after(() => github.close());
