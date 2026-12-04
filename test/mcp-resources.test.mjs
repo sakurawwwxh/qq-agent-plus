@@ -43,6 +43,23 @@ test('读取：内容过 sanitizeDeep（伪造段头被弱化），未知 uri �
   assert.equal(registry.read('qq-agent://config'), null, '未注册的 uri 读不到');
 });
 
+test('读取：超过 256KiB 按 UTF-8 字节裁剪条目，仍是合法 JSON 且带 truncated', () => {
+  const bigMemory = {
+    members: () => Array.from({ length: 100 }, (_, i) => ({
+      userId: String(i), name: `群友${i}`, note: '很长的中文备注'.repeat(400),
+      interactions: i, impressions: [{ content: '中文内容'.repeat(20), origin: 'model', at: Date.now() }]
+    }))
+  };
+  const big = createResourceRegistry({ memory: bigMemory });
+  const text = big.read('qq-agent://memory/people').contents[0].text;
+  assert.ok(Buffer.byteLength(text, 'utf8') <= 256 * 1024, `实际 ${Buffer.byteLength(text, 'utf8')} 字节`);
+  const parsed = JSON.parse(text);
+  assert.equal(parsed.truncated, true);
+  assert.ok(Array.isArray(parsed.people));
+  assert.ok(parsed.people.length < 100, '要按条目裁剪，不能整段切字符串');
+  assert.equal(parsed.peopleTotal, 100);
+});
+
 test('stdio 协议：initialize/list/read/未知方法（feed 钩子不碰真 stdin）', () => {
   const written = [];
   const fakeOut = { write: (m) => written.push(JSON.parse(m.trim())) };

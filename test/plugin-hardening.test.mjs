@@ -176,6 +176,26 @@ test('控制台有令牌时不触发空令牌保护', async (t) => {
   assert.notEqual(result.skipped, 'console-token-required');
 });
 
+test('空令牌门禁覆盖 reload/懒拉起：reload 不能再把插件拉起来', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-plugin-reload-gate-'));
+  const pluginDir = path.join(root, 'good');
+  fs.cpSync(path.join(FIXTURES, 'good'), pluginDir, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const registry = new PluginRegistry({
+    root, dataDir, log: () => {},
+    getConfig: () => ({
+      plugins: { enabled: true, enabledIds: ['good'], requireIsolation: false, networkIsolation: false }
+    }),
+    getConsoleToken: () => '',
+    probe: () => ({ ok: true })
+  });
+  t.after(() => registry.stop());
+  const result = await registry.reload('good');
+  assert.equal(result.ok, false);
+  assert.match(String(result.error), /server\.token/);
+  assert.equal(registry.hosts.get('good'), undefined, '被门禁拒绝时不能留下可用的 host');
+});
+
 test('内存上限：超了就重启该插件进程（并留下计数），堆上限写在启动参数里', async (t) => {
   const spec = pluginLaunchSpec({ pluginDir: FIXTURES, memoryMb: 32, spawn: () => ({ status: 0 }) });
   assert.ok(spec.args.includes('--max-old-space-size=32'), 'V8 堆上限要在启动参数里');

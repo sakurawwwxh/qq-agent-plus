@@ -21,7 +21,11 @@ function harness(body, { singleResult = null } = {}) {
     },
     reconcileUnknownOperation: (...args) => { calls.single.push(args); return singleResult; }
   };
-  const effects = { settle: () => true, resolve: () => true };
+  const effectCalls = { settle: [], resolve: [] };
+  const effects = {
+    settle: (...args) => { effectCalls.settle.push(args); return true; },
+    resolve: (...args) => { effectCalls.resolve.push(args); return true; }
+  };
   const router = { add: (method, pattern, handler) => routes.push({ method, pattern, handler }) };
   registerOutboxRoutes(router, {
     json: (res, status, payload) => { res.status = status; res.payload = payload; },
@@ -40,7 +44,7 @@ function harness(body, { singleResult = null } = {}) {
     await route.handler({}, res, match, new URL(`http://127.0.0.1${pathname}`));
     return res;
   };
-  return { calls, invoke };
+  return { calls, effectCalls, invoke };
 }
 
 test('批量核对：没有 ids/olderThanDays/all 一律拒绝，不能误清整个会话', async () => {
@@ -75,6 +79,21 @@ test('批量核对：同步回写管理员发送动作的目标结果', async ()
   } finally {
     clearAdminServices();
   }
+});
+
+test('多段核对：只要有一段失败，账本记 failed 并保留失败分段', async () => {
+  const { invoke, effectCalls } = harness({ result: 'sent', confirm: true }, {
+    singleResult: {
+      operationId: 'op1', runId: 'run1', chatKey: 'group:1', result: 'sent',
+      remaining: 0, allSent: false, failedSegments: ['two']
+    }
+  });
+  const res = await invoke('POST', '/api/chats/group_1/unknown-operations/op1/reconcile');
+  assert.equal(res.status, 200);
+  assert.equal(effectCalls.settle.length, 1);
+  assert.equal(effectCalls.settle[0][0], 'run1');
+  assert.equal(effectCalls.settle[0][1], 'failed', '最后核对的是已发段也不能把整份记 sent');
+  assert.deepEqual(effectCalls.settle[0][2].failedSegments, ['two']);
 });
 
 test('列表：olderThanDays 转成毫秒过滤，并返回会话摘要', async () => {

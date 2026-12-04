@@ -37,6 +37,15 @@ test('100% = 全响应：任何消息都回', () => {
   assert.equal(r.tier, 4, '100% 要标成 4 档（触发方式展示成"全部响应"）');
 });
 
+test('判定结果带回生效概率和骰子：快照据此记录，不再回头看全局值（issue #121）', () => {
+  const r = resolveContextTier({ triggerEntries: [entry('普通消息')], cfg: { ...BASE, randomPercent: 24.3 }, roll: 88.8 });
+  assert.equal(r.percent, 24.3);
+  assert.equal(r.roll, 88.8);
+  const skipped = resolveContextTier({ triggerEntries: [entry('普通消息')], cfg: { ...BASE, randomPercent: 0 }, roll: 5 });
+  assert.equal(skipped.percent, 0, '0% 的群要如实记 0，不能回落到别的来源');
+  assert.equal(skipped.roll, 5);
+});
+
 test('0% = 只回 @ 和关键词', () => {
   const plain = resolveContextTier({
     triggerEntries: [entry('随便说点什么')], cfg: { ...BASE, randomPercent: 0 }, roll: 0

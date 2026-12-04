@@ -1,12 +1,5 @@
-export const STABLE_FEATURE_POLICY = Object.freeze({
-  identityPilot: true,
-  incomingFriendRequest: true,
-  friendProposal: true,
-  friendRequestDispatch: true,
-  incidentPilot: true,
-  slangPilot: false
-});
-
+// 已退役功能的唯一真相是 applyStableFeaturePolicy 与 config.js 的开关函数；
+// 不要再维护一份并列的"策略表"——之前那份 STABLE_FEATURE_POLICY 无人引用且值与运行期相反。
 const RETIRED_SLANG_KEYS = new Set(['enabled', 'graduated']);
 
 function objectSection(parent, key) {

@@ -131,6 +131,17 @@ test('custom TTS Key 绑定主机：换地址不填新 Key 不会复用旧 Key',
   assert.equal(replaced.status, 200, JSON.stringify(replaced.body));
   assert.equal(getConfig().tts.apiKeyHost, 'gw-b.example');
   assert.equal(ttsKeyFor(getConfig().tts), 'sk-b');
+
+  // 自建网关带显式端口：写侧记的是 host:port，读侧必须同口径，否则保存完就"Key 丢了"
+  const ported = await request({ tts: {
+    enabled: true, service: 'custom', provider: 'openai', baseUrl: 'https://gw-c.example:8443/v1',
+    model: 'cosy', voice: 'c', apiKeyInput: 'sk-c'
+  } });
+  assert.equal(ported.status, 200, JSON.stringify(ported.body));
+  assert.equal(getConfig().tts.apiKeyHost, 'gw-c.example:8443');
+  assert.equal(ttsKeyFor(getConfig().tts), 'sk-c', '带端口的自建网关也要认自己的 Key');
+  // 老版本只存了裸主机名：同一 hostname 换端口不该把 Key 判丢
+  assert.equal(ttsKeyFor({ ...getConfig().tts, apiKeyHost: 'gw-c.example' }), 'sk-c');
 });
 
 test('TTS 单槽 Key 的归属：切到没存过 Key 的服务会清掉它，切回来能用自己那把（2026-10-03）', async (t) => {

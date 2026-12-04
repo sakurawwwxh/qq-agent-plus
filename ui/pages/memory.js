@@ -5,7 +5,7 @@
 
 // ── 记忆视图 ──
 
-import { closeModelModal, loadSettings, modelModalShell } from '../app.js';
+import { closeModelModal, modelModalShell } from '../app.js';
 import { api } from '../core/api.js';
 import { askForConfirmation, impressionMetaLabel } from '../core/dom-util.js';
 import { $, $$, esc } from '../core/dom.js';
@@ -88,7 +88,12 @@ function renderMemoryList() {
       </div>`;
   }).join('');
   $$('.chat-item', box).forEach((el) => {
-    const open = () => {
+    const open = async () => {
+      const next = String(el.dataset.key || '');
+      // 切到别的会话会重渲染 detail，正在填的交接草稿会被丢掉：先确认。
+      if (next !== state.currentMemoryChatKey && state.memoryHandoffDirty
+        && !await askForConfirmation('当前会话的交接内容还没保存，切换会丢弃，确定切换？')) return;
+      state.memoryHandoffDirty = false;
       state.currentMemoryChatKey = el.dataset.key;
       renderMemoryList();
       loadMemoryDetail(state.currentMemoryChatKey);
@@ -104,13 +109,64 @@ function renderMemoryList() {
   });
 }
 
+const HANDOFF_FIELDS = [
+  'mh-topic', 'mh-ttl', 'mh-summary', 'mh-hypotheses', 'mh-evidence',
+  'mh-facts', 'mh-decisions', 'mh-rejected', 'mh-questions', 'mh-next-step'
+];
+
+/** 刷新详情前快照交接表单：SSE 推送/整理完成会重渲染，不能把用户正在填的内容冲掉。 */
+function captureHandoffDraft(detail) {
+  const box = detail.querySelector('.memory-handoff');
+  if (!box) return null;
+  const values = {};
+  for (const id of HANDOFF_FIELDS) {
+    const el = detail.querySelector(`#${id}`);
+    if (el) values[id] = el.value;
+  }
+  const active = document.activeElement;
+  const focus = active && detail.contains(active) && active.id
+    ? { id: active.id, start: active.selectionStart, end: active.selectionEnd }
+    : null;
+  return {
+    open: box.open,
+    advancedOpen: Boolean(detail.querySelector('.memory-advanced')?.open),
+    values, focus
+  };
+}
+
+function restoreHandoffDraft(detail, draft) {
+  if (!draft) return;
+  for (const [id, value] of Object.entries(draft.values)) {
+    const el = detail.querySelector(`#${id}`);
+    if (el) el.value = value;
+  }
+  const box = detail.querySelector('.memory-handoff');
+  if (box) box.open = draft.open;
+  const advanced = detail.querySelector('.memory-advanced');
+  if (advanced) advanced.open = draft.advancedOpen;
+  if (draft.focus) {
+    const el = detail.querySelector(`#${draft.focus.id}`);
+    if (el) {
+      el.focus({ preventScroll: true });
+      try {
+        if (draft.focus.start != null) el.setSelectionRange(draft.focus.start, draft.focus.end);
+      } catch { /* number input 等不支持 selection 的控件忽略 */ }
+    }
+  }
+}
+
 async function loadMemoryDetail(chatKey) {
   const detail = $('#memory-detail');
   // 竞态守卫：快速切群、或"整理 A 群"的推送触发的刷新与用户点击切到 B 群并发时，
   // 先发后到的响应会把右侧详情覆盖成另一个群的内容（2026-09-29 审查 P2）。
   // 与资产页 requestId、会话详情 currentSessionId 的写法同一口径。
   const seq = (state.memoryDetailSeq = (state.memoryDetailSeq || 0) + 1);
-  detail.innerHTML = '<div class="empty-hint">加载中…</div>';
+  // 只有刷新同一个会话时才保留现有 DOM/草稿；切到别的会话必须重新渲染。
+  const sameChat = state.memoryDetailChatKey === chatKey;
+  // 已有内容时不要先清成“加载中…”：那一下就会把正在填的交接表单和焦点一起抹掉。
+  if (!sameChat || !detail.querySelector('.memory-handoff, .memory-summary')) {
+    detail.innerHTML = '<div class="empty-hint">加载中…</div>';
+  }
   try {
     const [mem, cfg] = await Promise.all([
       api(`/api/memory-files/${chatKey.replace(':', '_')}`),
@@ -233,6 +289,8 @@ async function loadMemoryDetail(chatKey) {
     } else {
       consolidateStatusHtml = `<span id="mem-consolidate-status" class="muted"></span>`;
     }
+    // 只有用户真的改过交接内容才保住草稿；否则采用服务端的新值（模型可能刚写过 handoff）。
+    const draft = sameChat && state.memoryHandoffDirty ? captureHandoffDraft(detail) : null;
     detail.innerHTML = `
       <div class="detail-header">
         <div class="memory-title-row">
@@ -251,6 +309,12 @@ async function loadMemoryDetail(chatKey) {
       ${membersHtml}
       ${rows || '<div class="muted memory-members-empty" style="padding:10px">还没有任何群友印象（可点右上角「＋ 添加印象」手动记，或点「整理本群记忆」让模型从聊天记录里提炼）。</div>'}
     `;
+    restoreHandoffDraft(detail, draft);
+    state.memoryDetailChatKey = chatKey;
+    const handoffBox = detail.querySelector('.memory-handoff');
+    if (handoffBox) {
+      handoffBox.addEventListener('input', () => { state.memoryHandoffDirty = true; });
+    }
     const handoffPath = `/api/memory-files/${chatKey.replace(':', '_')}/handoff`;
     const lines = (id) => ($(id)?.value || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     $('#mh-save')?.addEventListener('click', async () => {
@@ -274,6 +338,7 @@ async function loadMemoryDetail(chatKey) {
             ttlMinutes: Number($('#mh-ttl')?.value) || 1440
           })
         });
+        state.memoryHandoffDirty = false;
         await loadMemoryView();
       } catch (e) {
         btn.disabled = false;
@@ -286,6 +351,7 @@ async function loadMemoryDetail(chatKey) {
       btn.disabled = true;
       try {
         await api(handoffPath, { method: 'DELETE', body: '{}' });
+        state.memoryHandoffDirty = false;
         await loadMemoryView();
       } catch (e) {
         btn.disabled = false;
@@ -549,6 +615,13 @@ function openMemoryModelPicker() {
   });
   const left = overlay.querySelector('#mm-left');
   const right = overlay.querySelector('#mm-right');
+  overlay.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const item = e.target?.closest?.('.mm-prov, .mm-model');
+    if (!item) return;
+    e.preventDefault();
+    item.click();
+  });
   // 从 DOM 的隐藏字段读当前值（而非 state.config）：
   // 用户可能刚选过但还没保存，或 state 还没刷新，DOM 才是最新真相。
   const currentProvider = $('#cfg-mem-provider')?.value || state.config?.memory?.provider || '';
@@ -556,7 +629,7 @@ function openMemoryModelPicker() {
   let activePid = currentProvider || providers[0].id;
   function renderLeft() {
     left.innerHTML = providers.map((p) =>
-      `<div class="mm-prov ${p.id === activePid ? 'active' : ''}" data-pid="${esc(p.id)}">${esc(p.displayName || p.id)}</div>`).join('');
+      `<div class="mm-prov ${p.id === activePid ? 'active' : ''}" data-pid="${esc(p.id)}" tabindex="0" role="button" aria-pressed="${p.id === activePid}">${esc(p.displayName || p.id)}</div>`).join('');
     left.querySelectorAll('.mm-prov').forEach((el) => {
       el.addEventListener('click', () => { activePid = el.dataset.pid; renderLeft(); renderRight(); });
     });
@@ -566,7 +639,7 @@ function openMemoryModelPicker() {
     if (!p) { right.innerHTML = ''; return; }
     const names = p.modelNames || {};
     right.innerHTML = p.models.map((m) => `
-      <div class="mm-model" data-pid="${esc(p.id)}" data-model="${esc(m)}">
+      <div class="mm-model" data-pid="${esc(p.id)}" data-model="${esc(m)}" tabindex="0" role="button">
         <span class="mm-check">${m === currentModel && p.id === currentProvider ? '✓' : ''}</span>
         <span>${esc(names[m] || m)}</span>
         <span class="muted" style="font-size: var(--fs-xs)">${esc(m)}</span>
@@ -587,8 +660,17 @@ function openMemoryModelPicker() {
             method: 'POST',
             body: JSON.stringify({ memory: { provider: pid, model, useChatModel } })
           });
+          // 就地回填，不整页 loadSettings()：那会冲掉记忆分区里其它未保存的输入。
+          state.config.memory = { ...(state.config.memory || {}), provider: pid, model, useChatModel };
+          const providerInput = $('#cfg-mem-provider');
+          if (providerInput) providerInput.value = pid;
+          const modelInput = $('#cfg-mem-model');
+          if (modelInput) modelInput.value = model;
+          const pick = $('#cfg-mem-model-pick');
+          if (pick) pick.value = (p.modelNames || {})[model] || model;
+          const hint = $('#mem-model-hint');
+          if (hint) hint.textContent = `当前：${p.displayName || p.id} @ ${p.baseURL}`;
           closeModelModal(overlay);
-          loadSettings();
         } catch (e) {
           $('#mem-model-hint').textContent = `选择失败：${e.message}`;
           closeModelModal(overlay);

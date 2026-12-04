@@ -137,6 +137,7 @@ function openSessionPicker({ title = '选择会话', allowFriends = true, select
       </div>
     </div>`;
   document.body.appendChild(overlay);
+  const returnFocus = typeof document.activeElement?.focus === 'function' ? document.activeElement : null;
 
   const listEl = overlay.querySelector('.session-picker-list');
   const searchEl = overlay.querySelector('.session-picker-search');
@@ -151,12 +152,29 @@ function openSessionPicker({ title = '选择会话', allowFriends = true, select
   const close = (result) => {
     overlay.remove();
     document.removeEventListener('keydown', onKey);
+    // 关闭后把焦点还给触发按钮：否则键盘用户会掉回 body，Tab 从页首重来。
+    if (returnFocus && returnFocus.isConnected) returnFocus.focus({ preventScroll: true });
     resolve(result);
   };
   let resolve;
   const done = new Promise((r) => { resolve = r; });
-  const onKey = (event) => { if (event.key === 'Escape') close(null); };
+  const onKey = (event) => {
+    if (event.key === 'Escape') { event.preventDefault(); close(null); return; }
+    if (event.key !== 'Tab') return;
+    // 焦点圈在弹层里：Tab/Shift+Tab 不能在背后的页面上游走。
+    const focusables = [...overlay.querySelectorAll(
+      'button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])'
+    )].filter((el) => !el.disabled && el.offsetParent !== null);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (!overlay.contains(document.activeElement)) { event.preventDefault(); (event.shiftKey ? last : first).focus(); return; }
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  };
   document.addEventListener('keydown', onKey);
+  // 打开即把焦点放到搜索框：键盘用户可以直接输入筛选，而不是从 body 开始 Tab。
+  searchEl.focus({ preventScroll: true });
   overlay.addEventListener('click', (event) => { if (event.target === overlay) close(null); });
   overlay.querySelector('.session-picker-cancel').addEventListener('click', () => close(null));
   overlay.querySelector('.session-picker-ok').addEventListener('click', () => close([...chosen]));

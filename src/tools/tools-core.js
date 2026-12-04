@@ -1,11 +1,7 @@
-// 原生工具集（OpenAI function calling 格式）。
-// 与原版 MCP 工具的关键区别：每个工具自动绑定本次运行对应的会话（chatKey），
-// 不再需要 key/token 参数 —— 模型物理上无法把消息发到别的群/私聊，安全性反而更强。
-//
-// 工具命名去掉了 qq_ 前缀（更短，省 token）。
+// 原生工具集（OpenAI function calling）：工具自动绑定本次会话，模型无法发到别的群/私聊；命名去掉 qq_ 前缀省 token。
 import crypto from 'node:crypto';
 import { getConfig, imageGenAvailable, imageGenMaxPerHour } from '../core/config.js';
-import { classifyTransportFailure } from '../onebot/sender.js';
+import { classifyTransportFailure, isPreflightSendError, definitelyNotSent } from '../onebot/sender.js';
 import { imageType } from '../core/image-type.js';
 import { MAX_REMINDER_TEXT, nextAtFromHHMM, normalizeRepeat, nextOccurrenceAt } from '../core/reminders.js';
 import { synthesizeSpeech, ttsConfigured } from '../llm/tts.js';
@@ -20,6 +16,7 @@ import { getSkillRegistry } from '../skills/registry.js';
 import { preparePrivateTextFile, privateTextFileError } from '../onebot/private-text-file.js';
 import { adminToolDefs } from '../admin/tools.js';
 import { muteToolDefs } from './mute.js';
+import { dailySignedDay, markDailySigned, clearDailySigned, reserveDailyTodo, releaseDailyTodo, resetDailyMarks } from './daily-marks.js';
 
 // 生图闸门（按张计费，全局；#9 那套双闸在这里只用全局侧 —— 一张图的钱与"哪个群要的"无关，
 // 但额度按会话记账便于排查，且 perChat 不设限）
@@ -52,10 +49,7 @@ const recurringRemindersByContext = new WeakMap();
 const reminderSnapshot = (item) => JSON.stringify([
   item.chatKey, item.text, item.createdBy, item.targetName, item.repeat, item.quiet
 ]);
-// "每群每天一次"类动作的去重表（群签到：重复签没有意义；群待办：同一条消息重复设也没意义）。
-// dayKey 是上海自然日，跨日自然失效，不需要定时器。resetPlatformQuotasForTest 会一起清。
-const signedDayByChat = new Map();     // chatKey -> 'YYYY-MM-DD'
-const todoDayByChat = new Map();       // chatKey -> { day, mids:Set<string>, count }
+// "每群每天一次"类动作的去重状态在 ./daily-marks.js 里落盘（进程重启后当天也认账）。
 const TODO_PER_GROUP_PER_DAY = 3;
 
 /** 仅供测试：清空平台互动闸门与去重表。 */
@@ -67,8 +61,7 @@ export function resetPlatformQuotasForTest() {
   albumWriteQuota.reset();
   privateFileQuota.reset();
   voiceQuota.reset();
-  signedDayByChat.clear();
-  todoDayByChat.clear();
+  resetDailyMarks();
 }
 
 // 平台能力开关（控制台「平台能力」页）：映射表、默认取向、按群覆盖、配额上限都在
@@ -110,10 +103,7 @@ export function platformQuotaUsage(now = Date.now()) {
   };
 }
 
-// 消息 id 归一化：模型常把聊天记录里的 "#123" 连 # 一起传进来，而 OneBot 只认纯数字 id。
-// store.js 里有一份同名函数但没导出，所以这里保留 tools 层自用的一份。
-// **导出**：orchestrator 记录"续接线索参与者"时读的是工具调用的原始参数，
-// 不归一化就会把 '#42' 当成参与者 id 永久存进线程（2026-09-29 审查）。
+// 消息 id 归一化（模型会把 "#123" 连 # 传进来；导出给 orchestrator 记参与者用）。
 export function normalizeMid(value) {
   return String(value ?? '').trim().replace(/^(?:#+|collected_)+/, '').trim();
 }
@@ -185,8 +175,8 @@ import { searchKnowledge } from '../knowledge/store.js';
 import { assertPublicUrlLiteral, validateImageUrl } from '../llm/safe-fetch.js';
 import { webSearch } from '../llm/web-search.js';
 import { fetchWebPage } from '../llm/web-page.js';
-import { expandForwardNodes, extractMediaFromSegments } from '../onebot/onebot.js';
-import { readForwardMessages, readForwardNodesById } from '../onebot/forward-reader.js';
+import { expandForwardNodes, resolveOneBotImageUrl } from '../onebot/onebot.js';
+import { readForwardMessages, readForwardNodesById, refreshMessageMedia } from '../onebot/forward-reader.js';
 import { convertGifToStillStrip, convertVideoToFrameStrip, convertStillImageToJpeg, fetchOversizedImageAsJpeg } from './image-downsample.js';
 import { transcribeMessageAudio } from './audio-transcribe.js';
 import { normalizePokeName, resolvePokeTarget } from './poke-target.js';
@@ -378,11 +368,9 @@ async function trackDirectWrite(ctx, kind, detail, run) {
       // 与发送队列同一分类（classifyTransportFailure）：协议端明确拒绝/连接被拒/DNS 失败
       // 这类**确定没发出去**的算 failed；超时/连接重置/5xx 可能已经生效的才算 unknown。
       const { definite, uncertain } = classifyTransportFailure(error);
-      // 发送前的闸门（禁言/限频/被 abort）也属于"确定没发出去"：sender 抛的是普通 Error，
-      // 没有 outcome/beforeWrite，只能按稳定错误码识别（2026-10-31 交叉审查 P2）。
-      const preflight = error?.beforeWrite === true
-        || error?.code === 'GROUP_MUTED' || error?.code === 'SEND_RATE_LIMITED'
-        || error?.name === 'AbortError';
+      // 发送前的闸门（禁言/限频/暂停/非活跃/被 abort）也属于"确定没发出去"：sender 抛的是
+      // 普通 Error，没有 outcome/beforeWrite，按稳定错误码识别（2026-10-31 交叉审查 P2）。
+      const preflight = isPreflightSendError(error);
       deliveryState = error?.outcome === 'failed' || preflight
         || (definite && !uncertain) ? 'failed' : 'unknown';
       effects.settle(began.id, deliveryState, { error: String(error?.message ?? error).slice(0, 200) });
@@ -550,29 +538,18 @@ function resolveMessageTarget(ctx, { replyToMessageId, atUserId } = {}) {
  * 返回描述符数组（{kind, url}），由调用方按 kind 选下载方式。最多 4 个。
  */
 async function currentMessageImageUrls(ctx, entry) {
-  let media = entry.media || [];
-  if (entry.mid != null && typeof ctx.onebot?.getMsg === 'function') {
-    try {
-      const data = await ctx.onebot.getMsg(entry.mid);
-      const segments = Array.isArray(data?.message) ? data.message : [];
-      const fresh = extractMediaFromSegments(segments)
-        // file-only 会顶掉 stickerId 兜底，validateImageUrl 也不接受裸文件名（Issue #99）。
-        .filter((item) => ['image', 'video'].includes(item.kind) && /^(https?:\/\/|base64:\/\/)/i.test(String(item.url || '')));
-      if (fresh.length) {
-        media = fresh;
-        ctx.store?.updateByMid?.(ctx.chatKey, entry.mid, { appendMedia: fresh });
-      }
-    } catch {
-      // Stored URLs remain a best-effort fallback when the source message expired.
-    }
-  }
+  const blacklist = getConfig().store?.blacklistKeywords;
+  const media = await refreshMessageMedia({
+    onebot: ctx.onebot, store: ctx.store, chatKey: ctx.chatKey, entry,
+    isBlocked: (text) => matchesBlacklistKeyword(text, blacklist),
+    strictUnverified: Array.isArray(blacklist) && blacklist.length > 0   // 黑名单下截断存档不能当完整依据
+  });
   const viewable = [];
   for (const item of media) {
     if (item?.kind !== 'image' && item?.kind !== 'video') continue;
     let url = String(item.url || item.file || '').trim();   // 自发图只存 stickerId（Issue #99）
-    if (!url && item.stickerId && typeof ctx.stickers?.findForSend === 'function') {
-      try { url = String((await ctx.stickers.findForSend(item.stickerId))?.url || '').trim(); } catch { /* 无图 */ }
-    }
+    if (!url && item.stickerId && typeof ctx.stickers?.findForSend === 'function') try { url = String((await ctx.stickers.findForSend(item.stickerId))?.url || '').trim(); } catch { /* 无图 */ }
+    url = await resolveOneBotImageUrl(ctx.onebot, item.kind, url, ctx.signal);
     if (url && viewable.push({ kind: item.kind, url }) >= 4) break;
   }
   return viewable;
@@ -669,7 +646,7 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           });
           afterSent(() => {
             ctx.session.sent.push(...result.sent.map((s) => ({
-              type: 'text', text: s.text, at: s.at, messageId: s.messageId
+              type: 'text', text: s.text, at: s.at, atMs: s.atMs, messageId: s.messageId
             })));
             ctx.emit('session-update', ctx.session.id);
           });
@@ -688,8 +665,11 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           });
           // 顶层标记：编排器的 finish 屏障要看得到"部分失败"，不能只写在给模型看的 JSON 文本里。
           if (result.failed.length) response.partialFailure = true;
+          // 发送前闸门被拒（暂停/禁言/限频）：确定没发出去，但提醒结算不能把它当投递失败。
+          if (result.failed.some((f) => isPreflightSendError(f))) ctx.session.sendBlocked = true;
           return response;
         } catch (error) {
+          if (isPreflightSendError(error)) ctx.session.sendBlocked = true;
           return sendErr(error);
         }
       }
@@ -1036,6 +1016,7 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           });
           return ok({ sent: true, faceId: hit.face.id, name: hit.face.name, messageId: result?.message_id ?? null, note: '系统表情已发送。' });
         } catch (error) {
+          if (isPreflightSendError(error)) ctx.session.sendBlocked = true;
           return sendErr(error);
         }
       }
@@ -1362,11 +1343,18 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           // 每个群每天一次：重复签没有意义，而且这是对外写（2026-10-07 审计：此前既不走队列
           // 也没有任何闸门）。跨日自然失效（上海自然日，与存档/日报同一口径）。
           const day = todayKey();
-          if (signedDayByChat.get(ctx.chatKey) === day) {
+          if (dailySignedDay(ctx.chatKey) === day) {
             return ok({ signed: false, note: '今天这个群已经签过了，不用再签。' });
           }
-          await trackDirectWrite(ctx, 'group-sign', { groupId: Number(ctx.chatId) }, () => ctx.onebot.call('set_group_sign', { group_id: Number(ctx.chatId) }, 15000, ctx.signal));
-          signedDayByChat.set(ctx.chatKey, day);
+          // 先落占位再外发：进程在"成功→落盘"之间重启不会重复签；占位写不进去就不发。
+          if (!markDailySigned(ctx.chatKey, day)) return err('签到占位写入失败，已停止本次外发；请检查数据目录权限或磁盘空间。');
+          try {
+            await trackDirectWrite(ctx, 'group-sign', { groupId: Number(ctx.chatId) }, () => ctx.onebot.call('set_group_sign', { group_id: Number(ctx.chatId) }, 15000, ctx.signal));
+          } catch (error) {
+            // 确定没送达才释放占位；结果未知（超时/连接重置）保留，避免重试造成两次签到。
+            if (definitelyNotSent(error) && !clearDailySigned(ctx.chatKey, day)) return err(`签到失败，且占位释放失败（今天的签到可能被锁定，请检查数据目录）：${error?.message ?? error}`);
+            return err(`签到失败：${error?.message ?? error}`);
+          }
           return ok({ signed: true, note: '已签到。' });
         } catch (error) {
           return err(`签到失败：${error?.message ?? error}`);
@@ -1393,19 +1381,21 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           // 两层兜底（2026-10-07 审计：此前既不走队列也没有任何闸门）：
           // ① 同一条消息今天设过就不再调（重复设没有任何效果）；
           // ② 每个群每天最多 TODO_PER_GROUP_PER_DAY 条，防一轮里连设不同消息刷屏。
-          const day = todayKey();
-          const rec = todoDayByChat.get(ctx.chatKey);
-          const today = rec && rec.day === day ? rec : { day, mids: new Set(), count: 0 };
-          if (today.mids.has(mid)) {
-            return ok({ todo: false, messageId: mid, note: '这条消息今天已经设过群待办了。' });
+          const reservation = reserveDailyTodo(ctx.chatKey, mid, TODO_PER_GROUP_PER_DAY);
+          if (!reservation.ok) {
+            if (reservation.reason === 'duplicate') return ok({ todo: false, messageId: mid, note: '这条消息今天已经设过群待办了。' });
+            if (reservation.reason === 'limit') return err(`今天这个群的群待办已经设了 ${TODO_PER_GROUP_PER_DAY} 条，够多了，明天再说。`);
+            return err('群待办占位写入失败，已停止本次外发；请检查数据目录权限或磁盘空间。');
           }
-          if (today.count >= TODO_PER_GROUP_PER_DAY) {
-            return err(`今天这个群的群待办已经设了 ${TODO_PER_GROUP_PER_DAY} 条，够多了，明天再说。`);
+          try {
+            await trackDirectWrite(ctx, 'group-todo', { groupId: Number(ctx.chatId), mid }, () => ctx.onebot.call('set_group_todo', { group_id: Number(ctx.chatId), message_id: Number(mid) }, 15000, ctx.signal));
+          } catch (error) {
+            if (definitelyNotSent(error)) {
+              const released = releaseDailyTodo(ctx.chatKey, mid);
+              if (!released) return err(`设群待办失败，且占位释放失败（今天的待办额度可能被锁定，请检查数据目录）：${error?.message ?? error}`);
+            }
+            return err(`设群待办失败：${error?.message ?? error}`);
           }
-          await trackDirectWrite(ctx, 'group-todo', { groupId: Number(ctx.chatId), mid }, () => ctx.onebot.call('set_group_todo', { group_id: Number(ctx.chatId), message_id: Number(mid) }, 15000, ctx.signal));
-          today.mids.add(mid);
-          today.count += 1;
-          todoDayByChat.set(ctx.chatKey, today);
           return ok({ todo: true, messageId: mid, note: '已设成群待办。' });
         } catch (error) {
           return err(`设群待办失败：${error?.message ?? error}`);
@@ -1499,6 +1489,7 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           });
           return ok({ sent: true, character, note: pinned ? '语音已发送（音色按控制台固定的）。' : '语音已发送。' });
         } catch (error) {
+          if (isPreflightSendError(error)) ctx.session.sendBlocked = true;
           return sendErr(error, {}, `发 QQ 语音失败：${error?.message ?? error}`);
         }
       }
@@ -1646,16 +1637,10 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           if (text && url) return err('text 和 url 只能给一个');
           const stamp = new Date().toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' }).replace(/\//g, '');
           const name = safeSlice(String(args.name ?? '').trim(), 60) || `文本${stamp}.txt`;
-          // ⚠️ url 是模型给的（可能被群消息/网页内容里的提示词注入带偏），而它会被**原样交给
-          // 协议端**去下载 —— 那个请求发生在我们的网络层之外，safe-fetch 的内网/SSRF 防护
-          // 一点也盖不到。不挡的话就是一条现成的 SSRF：诱导模型传 http://169.254.169.254/…
-          // 或 docker bridge 网关上的宿主服务，响应被当文件发进群 = 数据外带
-          //（2026-10-09 全面审查）。text 走 base64 那条路没有外部地址，不需要校验。
-          //
-          // ⚠️ 协议端把 file 字段当"URL / base64 / **协议端能读到的本地路径**"三态都收
-          // （见 onebot.js setAvatar 的注释），所以"只校验 http 形态"等于没防：`/app/data/config.json`、
-          // `file:///etc/passwd` 这类非 http 前缀会原样透传，让协议端读本机文件发进群
-          //（2026-10-09 审查 P1）。非 http(s) 一律拒；本机内容用 text 参数走 base64。
+          // ⚠️ url 由模型给、原样交给协议端下载（在 safe-fetch 之外），不挡就是 SSRF：
+          // 169.254.169.254/内网服务会被当文件发进群；协议端还把 file 当本地路径，
+          // /app/data/config.json、file:///etc/passwd 会原样透传。非 http(s) 一律拒，
+          // 本机内容走 text 的 base64 路径（2026-10-09 审查 P1）。
           if (url && !/^https?:\/\//i.test(url)) {
             return err('文件地址只支持 http(s) 直链；要发本机生成的内容请用 text 参数');
           }
@@ -2126,13 +2111,14 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           return ok({ sent: result.sent.length, cover: coverSent, note: '已发标题链接和封面；不要再重复发同一条。' });
         } catch (error) {
           const { definite, uncertain } = classifyTransportFailure(error);
-          // 还没进发送链路，或协议端明确拒绝/连接未建立 → 可以安全退回；
+          const preflight = isPreflightSendError(error);
+          // 发送前被暂停/非活跃/禁言/限频挡下，或协议端明确拒绝/连接未建立 → 可以安全退回；
           // 已进入发送链路但结果不确定（超时/连接重置/5xx）→ 保留占位，禁止重复分享。
-          if (reservation && (!enteredSend || (definite && !uncertain))) {
+          if (reservation && (preflight || !enteredSend || (definite && !uncertain))) {
             try { reservation.feed.releaseShare?.(reservation.id); } catch { /* 忽略 */ }
             return sendErr(error);
           }
-          if (enteredSend && !definite) {
+          if (enteredSend && !preflight && !definite) {
             return sendErr(error, {}, '分享发送结果未知，已保留额度占位；不要重试同一条，先去群里核对。');
           }
           return sendErr(error);
@@ -2436,19 +2422,27 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           }
           // 存档里已是展开文本（收消息时已展开/之前展开过）→ 直接给，不再请求 QQ
           if (String(entry.text || '').startsWith('[合并转发 共')) {
-            return ok({ messageId: entry.mid, text: entry.text, note: '该转发已展开（读的是存档）' });
+            if (matchesBlacklistKeyword(entry.text, getConfig().store?.blacklistKeywords)) return err('转发内容命中消息关键词黑名单，已拦截。', { reportIncident: false });
+            // 存档已展开只代表文字齐了；图还在 media 里，不提示的话模型会把 [图片] 当成空内容。
+            const images = (Array.isArray(entry.media) ? entry.media : []).filter((m) => m?.kind === 'image').length;
+            const videos = (Array.isArray(entry.media) ? entry.media : []).filter((m) => m?.kind === 'video').length;
+            const mediaHint = images || videos
+              ? `该转发已展开（读的是存档），里有 ${images} 张图${videos ? `、${videos} 条视频` : ''}；`
+                + `只读文字只会看到占位符，要真正看图必须调用 get_message_images 并传 #${entry.mid}`
+              : '该转发已展开（读的是存档）';
+            return ok({ messageId: entry.mid, text: entry.text, images, videos, note: mediaHint });
           }
           const nodes = await readForwardMessages(ctx.onebot, entry.mid);
           const ex = await expandForwardNodes(nodes, { fetchNested: (rid) => readForwardNodesById(ctx.onebot, rid) });
           if (!ex || !ex.text) return err('转发内容为空或已被 QQ 服务端丢弃（发送时间太久）');
           // 自动展开关闭时正文只在这里取回：写入/返回模型前必须补一次黑名单检查，
           // 否则“合并转发里的广告”会绕过入站过滤（2026-11-02 全项目审查 P2）。
-          if (matchesBlacklistKeyword(ex.text, getConfig().store?.blacklistKeywords)) {
+          if (matchesBlacklistKeyword(ex.fullText || ex.text, getConfig().store?.blacklistKeywords)) {
             return err('转发内容命中消息关键词黑名单，已拦截，不写入存档。', { reportIncident: false });
           }
           // 写回存档：一次展开，永久升级这条记录（模型/存档页/金句墙都受益）
           ctx.store.updateByMid(ctx.chatKey, entry.mid, { text: ex.text, appendMedia: ex.media || [] });
-          return ok({ messageId: entry.mid, text: ex.text, images: (ex.media || []).length });
+          return ok({ messageId: entry.mid, text: ex.text, images: (ex.media || []).filter((m) => m?.kind === 'image').length, note: '转发里的图片（如有）可用 get_message_images + 这条消息的 #id 查看' });
         } catch (error) {
           return err(`展开失败：${error?.message ?? error}`);
         }
@@ -2676,13 +2670,16 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           const pending = previous && store.list?.(ctx.chatKey).find((item) =>
             item.id === previous.id && item.chatKey === ctx.chatKey && item.status === 'pending'
             && reminderSnapshot(item) === previous.snapshot);
+          // “明天/今天”以用户发言时间为锚：工具可能过午夜才执行，用执行时刻会算错一天。
+          const refAt = (ctx.triggerEntries || []).filter((m) => !m?.self).reduce((max, m) => Math.max(max, Number(m?.ts) || 0), 0) || 0;
           const { id, at: actualAt } = pending || store.add({
             chatKey: ctx.chatKey, at,
             text: String(args.text ?? ''),
             createdBy,
             targetName: String(args.to ?? ''),
             repeat: hasRepeat ? repeatArg : null,
-            quiet: quietCfg
+            quiet: quietCfg,
+            refAt
           });
           if (requestKey && !pending) {
             const item = store.list?.(ctx.chatKey).find((entry) => entry.id === id);
@@ -2781,10 +2778,14 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           // 改成发同一段文字，模型与用户都还能收到内容；错误只回给模型，避免群里出现报错。
           const why = String(error?.message ?? error).slice(0, 120);
           try {
-            await ctx.sender.sendTextBatch(ctx.chatKey, [text], {
+            const textSent = await ctx.sender.sendTextBatch(ctx.chatKey, [text], {
               runId: ctx.session?.leaseId,
               signal: ctx.signal
             });
+            // 文字兜底也算“说出来了”：提醒结算要能看到这条回执，否则会重复提醒。
+            if (Array.isArray(ctx.session?.sent)) ctx.session.sent.push(...(textSent.sent || []).map((s) => ({
+              type: 'text', text: s.text, at: s.at, atMs: s.atMs, messageId: s.messageId
+            })));
             actionDone(ctx, 'voice');
             if (ctx.session) ctx.session.visibleReply = true;
             return ok({
@@ -2793,6 +2794,7 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
               warning: `语音合成失败（${why}），已改用文字发出；不需要再回复这条结果。`
             });
           } catch (sendError) {
+            if (isPreflightSendError(sendError)) ctx.session.sendBlocked = true;
             return sendErr(sendError, {}, `${why}；改发文字也失败了：${String(sendError?.message ?? sendError).slice(0, 120)}`);
           }
         }
@@ -2803,10 +2805,13 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
             seconds,
             label: text.slice(0, 40)
           }, { runId: ctx.session?.leaseId, signal: ctx.signal });
+          // TTS 语音也是回执：结算只认 session.sent，不记就会把同一提醒重复说一遍。
+          if (Array.isArray(ctx.session?.sent)) ctx.session.sent.push({ type: 'voice', text, atMs: Date.now(), at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
           actionDone(ctx, 'voice');
           if (ctx.session) ctx.session.visibleReply = true;   // 语音也是"回过了"，回复兜底据此判断
           return ok({ sent: true, seconds, note: '语音已发出；不需要再回复这条结果。' });
         } catch (error) {
+          if (isPreflightSendError(error)) ctx.session.sendBlocked = true;
           return sendErr(error, {}, `${String(error?.message ?? error).slice(0, 120)}（若协议端不支持 record 段，请改用 send_message）`);
         }
       }

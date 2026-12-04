@@ -143,7 +143,9 @@ systemctl --user show -p MainPID --value qq-agent-linux.service   # 部署前后
   设备文件，本次备份直接失败并提示移除，避免留下"备份成功但 restore/drill 必拒绝"的包。
 - `restore` 停服后会再读一次 `<数据目录>/.server.lock`：仍被活实例占用（自定义服务名、
   容器、WSL 等）就拒绝覆盖并尝试把服务拉回。确认旧进程已退出后再恢复。
-- 恢复会清掉归档里的旧 `.server.lock`（跨主机恢复不会被上一个 pid/hostname 挡住）。
+- `restore` 与实例启动共用数据目录外的 `<数据目录>.restore.lock.sqlite`（SQLite 排他事务）：
+  检查实例锁、替换目录和启动交接都在同一把锁内完成；进程崩溃时由内核释放。
+- 恢复会清掉归档里的旧 `.server.lock` / `.server.lock.guard.sqlite*`（跨主机恢复不会被上一个 pid/hostname 挡住）。
 
 ## 单实例锁
 
@@ -155,7 +157,7 @@ systemctl --user show -p MainPID --value qq-agent-linux.service   # 部署前后
 边界：共享盘上"其它机器写的完整锁"一律拒绝；但**内容损坏且超过 5 秒**的锁会被当作
 崩溃残留接管（无法确认是别的机器正在写）。容器/K8s 重建后 hostname 会变，若上次是
 SIGKILL/OOM 留下的锁，新容器会因 hostname 不同被拒——确认旧容器已退出后删除
-`.server.lock`，或在该部署显式关闭单实例锁（自行保证只跑一个实例）。
+`.server.lock`（以及并发接管时短暂使用的 `.server.lock.guard.sqlite*`），或在该部署显式关闭单实例锁（自行保证只跑一个实例）。
 
 ## 常用示例
 

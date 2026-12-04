@@ -24,6 +24,11 @@ export function registerManagerRoutes(router, deps = {}) {
     return json(res, 200, { ok: true });
   });
   router.add('POST', '/api/group-digest/run', async (req, res) => {
+    const body = await readBody(req).catch(() => ({}));
+    // forceUnknown 会把"上次结果未知"改判后重发：可能让群里出现两份日报，必须显式确认。
+    if (body?.confirm !== true) {
+      return json(res, 409, { ok: false, error: '手动试跑可能在群里重复发送，需要显式确认' });
+    }
     try {
       // 控制台手点是明确的人工重试：允许把"上次结果未知"改判后重发（自动补跑不会）
       const result = await groupDigest.runOnce({ forceUnknown: true });
@@ -49,10 +54,28 @@ export function registerManagerRoutes(router, deps = {}) {
     }
   });
   router.add('POST', '/api/admin-briefing/run', async (req, res) => {
+    const body = await readBody(req).catch(() => ({}));
+    // 手动试跑可能重复私聊管理员：与群日报同一口径，需要显式确认。
+    if (body?.confirm !== true) {
+      return json(res, 409, { ok: false, error: '手动试跑会重复私聊管理员，需要显式确认' });
+    }
     try {
       const result = await adminBriefing.runOnce();
+      auditWrite('admin-briefing.run', 'admin-briefing', {
+        req,
+        ok: true,
+        after: {
+          skipped: result.skipped || '',
+          chars: result.chars || 0,
+          groups: result.groups || 0,
+          totalMessages: result.totalMessages || 0
+        }
+      });
       return json(res, 200, { ok: true, ...result });
     } catch (error) {
+      auditWrite('admin-briefing.run', 'admin-briefing', {
+        req, ok: false, error: String(error?.message ?? error).slice(0, 200)
+      });
       return json(res, 400, { ok: false, error: String(error?.message ?? error) });
     }
   });

@@ -17,11 +17,14 @@ function entry(row) {
   let reply = null;
   // reply 是历史里写入的 JSON 文本：一行坏数据不应该让整个会话读取抛错（threadEntry 同款护栏）
   if (row.reply) { try { reply = JSON.parse(row.reply); } catch { reply = null; } }
+  let media = [];
+  // 与 reply 同口径：坏 media 只丢附件，不能把整段会话/入站写库一起带崩。
+  try { media = JSON.parse(row.media || '[]'); } catch { media = []; }
   return {
     ...row, chatKey: String(row.chat_key || ''), senderId: row.sender_id, senderName: row.sender_name,
     self: !!row.self, read: row.state === 'acked',
     reply,
-    media: JSON.parse(row.media || '[]'),
+    media,
     mentionsSelf: Boolean(row.mentions_self),
     targetUserId: String(row.target_user_id || ''),
     eventKind: String(row.event_kind || 'message')
@@ -71,8 +74,7 @@ function normalizeMid(value) {
   return String(value ?? '').trim().replace(/^(?:#+|collected_)+/, '').trim();
 }
 
-// WAL 下 synchronous=NORMAL 仍然保证崩溃一致性，只是掉电可能丢最近几条提交；
-// 默认 FULL 保持原口径，磁盘 IOPS 紧张时由 store.sqliteSynchronous 切到 NORMAL（Issue #45）。
+// WAL 下 synchronous=NORMAL 仍然保证崩溃一致性，只是掉电可能丢最近几条提交；默认 FULL 保持原口径，磁盘 IOPS 紧张时由 store.sqliteSynchronous 切到 NORMAL（Issue #45）。
 function normalizeSynchronous(value) {
   return String(value || '').toUpperCase() === 'NORMAL' ? 'NORMAL' : 'FULL';
 }
@@ -82,15 +84,13 @@ export class ChatStore {
     this.maxPerChat = Math.max(0, Number(maxPerChat) || 0);
     this.transactionDepth = 0;
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-    // filename 只用于测试隔离：给相对名时按 dataDir 解析，避免落到进程 CWD（2026-09-28 踩过：
-    // 相对名把测试库建进了仓库根目录，残留文件让后续运行读到旧行、排查绕了一大圈）。
+    // filename 只用于测试隔离：给相对名时按 dataDir 解析，避免落到进程 CWD（2026-09-28 踩过：相对名把测试库建进了仓库根目录，残留文件让后续运行读到旧行、排查绕了一大圈）。
     this.db = openDatabase(
       filename
         ? (path.isAbsolute(filename) ? filename : path.join(dataDir, filename))
         : path.join(dataDir, 'messages.sqlite')
     );
-    // journal_mode/synchronous 是本库既有持久化口径（WAL 会产生 -wal/-shm，manage.sh backup
-    // 对本库走一致性快照）；busy_timeout/foreign_keys 由 core/sqlite.js 统一设置
+    // journal_mode/synchronous 是本库既有持久化口径（WAL 会产生 -wal/-shm，manage.sh backup 对本库走一致性快照）；busy_timeout/foreign_keys 由 core/sqlite.js 统一设置
     this.db.exec(`
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=${normalizeSynchronous(synchronous)};
@@ -117,6 +117,9 @@ export class ChatStore {
       CREATE INDEX IF NOT EXISTS messages_chat_ts ON messages(chat_key, ts DESC, id DESC);
       -- 成员表/@昵称解析按 sender 取最新一条；没有它会在会话历史里反复求 MAX(id)。
       CREATE INDEX IF NOT EXISTS messages_member_latest ON messages(chat_key, sender_id, id DESC) WHERE self=0;
+      -- 机器人自己发的消息很稀疏：lastSelfMessageAt / hasSelfSince 没这条 partial 索引时
+      -- 只能沿 ts 倒序逐行过滤 self=1，活跃群会回扫大量历史（每轮唤醒都会调）。
+      CREATE INDEX IF NOT EXISTS messages_self_latest ON messages(chat_key, ts DESC, id DESC) WHERE self=1;
       -- 群聊/私聊共用上下文按 ts 跨会话取最新 N 条；不加这条会每次唤醒全表扫描 + 排序
       -- （messages_chat_ts 以 chat_key 开头，跨会话的 ORDER BY ts 用不上）。
       CREATE INDEX IF NOT EXISTS messages_ts ON messages(ts DESC, id DESC);
@@ -201,24 +204,20 @@ export class ChatStore {
     ensureColumn(this.db, 'messages', 'mentions_self', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn(this.db, 'messages', 'target_user_id', "TEXT NOT NULL DEFAULT ''");
     ensureColumn(this.db, 'messages', 'event_kind', "TEXT NOT NULL DEFAULT 'message'");
-    // 延迟富化（Issue #85）：入站先落占位、后台展开/解析后再放行。
-    // release_state 记住放行时该回 pending 还是 acked（静默段/补历史只存档，不触发唤醒）。
+    // 延迟富化（Issue #85）：入站先落占位、后台展开/解析后再放行。release_state 记住放行时该回 pending 还是 acked（静默段/补历史只存档，不触发唤醒）。
     // deferred_at 用于长跑进程的兜底清扫：富化任务异常/停机竞态留下的行，不能被永久藏起来。
     ensureColumn(this.db, 'messages', 'release_state', "TEXT NOT NULL DEFAULT ''");
     ensureColumn(this.db, 'messages', 'deferred_at', 'INTEGER NOT NULL DEFAULT 0');
     ensureColumn(this.db, 'outbox', 'created_at', 'INTEGER NOT NULL DEFAULT 0');
     this.db.exec(`CREATE INDEX IF NOT EXISTS messages_deferred
       ON messages(deferred_at) WHERE state='deferred'`);
-    // /api/metrics 的 queueStats 按 state 聚合、取 MIN(ts/deferred_at)；默认保留期 0 时
-    // 消息表无界，不能每次抓指标都线性扫全历史（2026-11-02 全项目审查 P2）。
+    // /api/metrics 的 queueStats 按 state 聚合、取 MIN(ts/deferred_at)；默认保留期 0 时消息表无界，不能每次抓指标都线性扫全历史（2026-11-02 全项目审查 P2）。
     this.db.exec(`CREATE INDEX IF NOT EXISTS messages_queue_stats
       ON messages(state, ts, deferred_at)
       WHERE state IN ('pending','leased','held','deferred')`);
-    // getChatMeta 的 total 不能再用 COUNT(*) 扫全历史（每条入站消息 + 5 秒 tick 都调），
-    // 但也不能用 next_id-1：保留期清理会删掉旧行，那样会虚报"还有 N 条没加载"。
+    // getChatMeta 的 total 不能再用 COUNT(*) 扫全历史（每条入站消息 + 5 秒 tick 都调），但也不能用 next_id-1：保留期清理会删掉旧行，那样会虚报"还有 N 条没加载"。
     // 维护一个随插入/清理增减的计数，老库首次启动按现有行数回填一次。
-    // 两进程同时首启时 ALTER/标记都可能撞车：ALTER 的 duplicate column 视为已加，
-    // 标记与回填放进同一个 BEGIN IMMEDIATE，避免一个进程先写标记、另一个读到 0。
+    // 两进程同时首启时 ALTER/标记都可能撞车：ALTER 的 duplicate column 视为已加，标记与回填放进同一个 BEGIN IMMEDIATE，避免一个进程先写标记、另一个读到 0。
     try {
       ensureColumn(this.db, 'chats', 'message_count', 'INTEGER NOT NULL DEFAULT 0');
     } catch (error) {
@@ -232,8 +231,7 @@ export class ChatStore {
       this.db.exec(`UPDATE chats SET message_count=(
         SELECT COUNT(*) FROM messages WHERE messages.chat_key=chats.chat_key)`);
     });
-    // runs 是全仓唯一没有回收纪律的账本（每次带租约的运行 +1，常驻不删，5 秒全表扫）：
-    // 进程启动时清掉终态且早已过期的行。expires_at 记的是"租约到期时刻"，用它当近似创建时间，
+    // runs 是全仓唯一没有回收纪律的账本（每次带租约的运行 +1，常驻不删，5 秒全表扫）：进程启动时清掉终态且早已过期的行。expires_at 记的是"租约到期时刻"，用它当近似创建时间，
     // 90 天前的终态行已无诊断价值（2026-10-07 复审 P3）。
     // ⚠️ 2026-10-09 审查：原先只有这一次启动清理 —— 服务连跑数月不重启就等于永不清理
     //（与三个台账踩过同一个坑，a465539 修了它们却漏了本表）。清理由 pruneRuns() 承担，
@@ -254,8 +252,7 @@ export class ChatStore {
       committed = true;
       return result;
     } catch (error) {
-      // 回滚失败（COMMIT 已抛出 / 连接坏了）不能把原始错误吞掉：附在 cause 上再抛原错误
-      //（2026-10-12 审查：原先裸 ROLLBACK 抛出会顶替掉真正的失败原因）。
+      // 回滚失败（COMMIT 已抛出 / 连接坏了）不能把原始错误吞掉：附在 cause 上再抛原错误（2026-10-12 审查：原先裸 ROLLBACK 抛出会顶替掉真正的失败原因）。
       if (!committed) {
         try { this.db.exec('ROLLBACK'); } catch (rollbackError) { error.cause ??= rollbackError; }
       }
@@ -270,8 +267,7 @@ export class ChatStore {
     if (!fs.existsSync(dir)) return;
     for (const name of fs.readdirSync(dir).filter((s) => /^(group|private)_\d+\.json$/.test(s))) {
       if (this.db.prepare('SELECT 1 FROM migrations WHERE name=?').get(name)) continue;
-      // Fail closed on corrupt legacy files; never replace them with an empty database.
-      // 解析失败必须带上文件名：这条错误会让构造失败 → createApp 抛 → 进程退出，
+      // Fail closed on corrupt legacy files; never replace them with an empty database. 解析失败必须带上文件名：这条错误会让构造失败 → createApp 抛 → 进程退出，
       // 而 systemd 只会反复重启；不带文件名的话线上根本看不出是哪个归档坏了
       // （2026-09-29 审查 P2）。修法：把那份 json 改名/移走后重启即可跳过该文件。
       let state;
@@ -298,15 +294,13 @@ export class ChatStore {
       if (existing) {
         let row = existing;
         let marked = false;
-        // 首次落库与"后来才知道它是引擎私聊"可能竞速（发送端先写、回显后到，或反之）：
-        // 命中重复时把 game-secret 补上，避免这行永远留在模型可见的历史里（2026-09-29 审查）
+        // 首次落库与"后来才知道它是引擎私聊"可能竞速（发送端先写、回显后到，或反之）：命中重复时把 game-secret 补上，避免这行永远留在模型可见的历史里（2026-09-29 审查）
         if (m.eventKind === 'game-secret' && existing.event_kind !== 'game-secret') {
           this.db.prepare("UPDATE messages SET event_kind='game-secret' WHERE chat_key=? AND mid=?").run(chatKey, mid);
           row = { ...existing, event_kind: 'game-secret' };
           marked = true;
         }
-        // 发送回执与 message_sent 回显竞速时，谁先落库谁说了算；后来的 media
-        // （比如自发图片的 stickerId）合并进去，别因为 duplicate 丢掉看图兜底（Issue #99）。
+        // 发送回执与 message_sent 回显竞速时，谁先落库谁说了算；后来的 media（比如自发图片的 stickerId）合并进去，别因为 duplicate 丢掉看图兜底（Issue #99）。
         const added = Array.isArray(m.media) ? m.media.filter(Boolean) : [];
         if (added.length) {
           const current = entry(row);
@@ -425,8 +419,7 @@ export class ChatStore {
 
   /** 富化后命中黑名单：这条还没被模型看到，按"从未落库"处理，并同步总数。 */
   dropDeferredMessage(chatKey, id) {
-    // 先把正文改成拦截占位并标记 acked，再删行：万一 DELETE 失败/进程正好退出，
-    // 留下的行也不会把黑名单正文带进后续提示词（启动清扫只会按 acked 放行）。
+    // 先把正文改成拦截占位并标记 acked，再删行：万一 DELETE 失败/进程正好退出，留下的行也不会把黑名单正文带进后续提示词（启动清扫只会按 acked 放行）。
     const marked = this.db.prepare(`UPDATE messages
       SET release_state='acked', text='[内容已拦截]', reply=NULL, media='[]'
       WHERE chat_key=? AND id=? AND state='deferred'`).run(chatKey, id).changes;
@@ -509,8 +502,7 @@ export class ChatStore {
   close() { this.db.close(); }
 
   getChatMeta(chatKey) {
-    // total 走 chats 上维护的计数（插入/保留期清理同步增减），不再对整段历史做 COUNT(*)；
-    // 其余状态各走自己的窄索引。这个函数在每条入站消息和 5 秒 tick 上都会调用。
+    // total 走 chats 上维护的计数（插入/保留期清理同步增减），不再对整段历史做 COUNT(*)；其余状态各走自己的窄索引。这个函数在每条入站消息和 5 秒 tick 上都会调用。
     const total = Number(this.db.prepare('SELECT message_count FROM chats WHERE chat_key=?').get(chatKey)?.message_count) || 0;
     const unread = Number(this.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE chat_key=? AND state IN ('pending','leased')").get(chatKey)?.n) || 0;
     const failed = Number(this.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE chat_key=? AND state='failed'").get(chatKey)?.n) || 0;
@@ -821,9 +813,7 @@ export class ChatStore {
   resolveHeld(chatKey) {
     return this.#transaction(() => {
       const messages = this.db.prepare("UPDATE messages SET state='acked' WHERE chat_key=? AND state='held'").run(chatKey).changes;
-      // ⚠️ 'sending'/'unknown'/'sent' 都是 failLease 里 hasEffects 的判据：按 chat_key
-      // 无差别删，正在运行租约的在途证据也被清掉，该运行随后可重试收尾时
-      // hasEffects=false → 整批消息回 pending 重跑，群里重复发言（2026-10-04 复审 P1/P2）。
+      // ⚠️ 'sending'/'unknown'/'sent' 都是 failLease 里 hasEffects 的判据：按 chat_key 无差别删，正在运行租约的在途证据也被清掉，该运行随后可重试收尾时 hasEffects=false → 整批消息回 pending 重跑，群里重复发言（2026-10-04 复审 P1/P2）。
       // ⚠️ 但只按 `runs` 里的终态行取交集也不行：**主动唤醒没有 runs 行**（#wake 里
       // proactive → lease=null，runId 是合成值），它的 unknown 残骸 run_id 在 runs 里
       // 根本不存在，永远清不掉、控制台一直显示"待核对"
@@ -1431,11 +1421,20 @@ export class ChatStore {
     return Number(row?.ts) || 0;
   }
 
+  /** 每轮唤醒都调：只取一列/只计数，不要 recent() 整批读出来再 filter。 */
+  lastMessageTs(chatKey) {
+    return Number(this.db.prepare('SELECT ts FROM messages WHERE chat_key=? ORDER BY ts DESC, id DESC LIMIT 1')
+      .get(String(chatKey || ''))?.ts) || 0;
+  }
+
+  countSince(chatKey, ts) {
+    return Number(this.db.prepare('SELECT COUNT(*) AS n FROM messages WHERE chat_key=? AND ts>=?')
+      .get(String(chatKey || ''), Number(ts) || 0)?.n) || 0;
+  }
+
   recent(chatKey, { limit = 80, offset = 0, includeSelf = true, readOnly = false, afterId = 0, beforeId = 0, fromId = null, scope = 'chat' } = {}) {
-    // afterId：增量消费按 id **升序**取"游标之后最早的一批"；积压超过 limit 时下一轮继续，
-    // 不能按 DESC 取最新 N 条再 reverse —— 那会把落在窗口外的最老消息静默跳过（游戏丢票）。
-    // beforeId：控制台向上翻页，取"比这个 id 更老的最新 N 条"，仍按时间正序返回。
-    // 非增量调用仍保持"最新 N 条、按时间正序返回"的既有语义。
+    // afterId：增量消费按 id **升序**取"游标之后最早的一批"；积压超过 limit 时下一轮继续，不能按 DESC 取最新 N 条再 reverse —— 那会把落在窗口外的最老消息静默跳过（游戏丢票）。
+    // beforeId：控制台向上翻页，取"比这个 id 更老的最新 N 条"，仍按时间正序返回。非增量调用仍保持"最新 N 条、按时间正序返回"的既有语义。
     // fromId：显式从"最老一条"开始正向取（全量导出用）；与 afterId 不同，0 也有意义。
     // scope='private'：只给"私聊共享上下文"用，读所有 private:*，按 ts 排序（跨会话没有可比 id）。
     // scope='all'：群聊与私聊共用上下文（issue #14 第二项），读所有会话，同样按 ts 排序。

@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { DATA_DIR, getConfig } from '../core/config.js';
 import { displayNameOf } from '../core/display-name.js';
 import { sanitizeUserText, ZONE_OFFSET_MS, settleWithDeadline } from '../core/util.js';
-import { classifyTransportFailure } from '../onebot/sender.js';
+import { classifyTransportFailure, isPreflightSendError } from '../onebot/sender.js';
 import * as numberBomb from './games/number-bomb.js';
 import * as undercover from './games/undercover.js';
 import * as werewolf from './games/werewolf.js';
@@ -65,7 +65,12 @@ export class GroupGameManager {
     const g = getConfig().groupGame || {};
     return {
       enabled: g.enabled === true,
-      chats: Array.isArray(g.chats) ? g.chats.map((x) => String(x || '').trim()).filter(Boolean) : [],
+      // 老配置/手写配置可能只有裸群号（会话选择器也承认这种历史形态）：统一成 group:<id>，
+      // 否则控制台/行为卡按"已开"展示、引擎却因 chats.includes('group:1') 不命中而拒绝开局。
+      chats: Array.isArray(g.chats) ? g.chats.map((x) => {
+        const s = String(x || '').trim();
+        return /^\d+$/.test(s) ? `group:${s}` : s;
+      }).filter(Boolean) : [],
       allowPrivateInvite: g.allowPrivateInvite === true,
       // 游戏期间私聊豁免（默认关）：开启后，引擎发给**本局在册玩家**的私聊不再要求对方
       // 在 allow.private 白名单里（报名=同意接收）；deny 仍然优先。模型自己的发送永远受白名单。
@@ -1267,13 +1272,17 @@ export class GroupGameManager {
       return { ok: true, terminal: true, userId: uid };
     } catch (error) {
       const transport = classifyTransportFailure(error);
+      const preflight = isPreflightSendError(error);
       const uncertain = effectId ? this.store.hasUncertainEffects(effectId) : transport.uncertain;
       this.#settleEffect(effectId, uncertain ? 'unknown' : 'failed', {
         error: String(error?.message ?? error).slice(0, 200)
       });
       this.log('[group-game] 私聊效果发送失败:', error);
-      // 只有"能证明没送达"的传输错误才留在队列里下轮重试；白名单/权限/未知结果都不重发。
-      return { ok: false, terminal: !(transport.definite && !uncertain), userId: uid };
+      // 发送前闸门分两类：暂停/观察/非活跃是暂时的，留在队列里退避重试；
+      // 被管理员屏蔽是永久拒绝，继续重试只会每 tick 刷日志、终局永远收不了尾。
+      const permanentBlock = /屏蔽/.test(String(error?.message ?? error));
+      const retryable = (preflight && !permanentBlock) || (transport.definite && !uncertain);
+      return { ok: false, terminal: uncertain ? true : !retryable, userId: uid };
     }
   }
 }

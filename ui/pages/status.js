@@ -87,7 +87,8 @@ function renderLifecycleOverviewImpl(s) {
 async function resumePause({ skipBacklog = false } = {}) {
   try {
     if (skipBacklog) {
-      await api('/api/pause', { method: 'DELETE', body: '{}' });
+      if (!await askForConfirmation('恢复运行，并把暂停期间积压的所有未读消息全部标记为已读？这些消息不会再被处理。')) return;
+      await api('/api/pause', { method: 'DELETE', body: JSON.stringify({ confirm: true }) });
     } else {
       await api('/api/pause', { method: 'POST', body: JSON.stringify({ paused: false }) });
     }

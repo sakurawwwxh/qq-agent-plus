@@ -658,14 +658,17 @@ async function runRecallTest(button) {
   button.disabled = true;
   lm().query = query;
   try {
-    lm().recallResult = await api('/api/living-memory/recall-test', { method: 'POST', body: JSON.stringify({ chatKey, query }) });
+    const result = await api('/api/living-memory/recall-test', { method: 'POST', body: JSON.stringify({ chatKey, query }) });
+    // 请求期间切换了范围：结果属于旧会话，不能留在新范围的界面上
+    if (selectedScope() !== chatKey) return;
+    lm().recallResult = result;
     lm().pageError = '';
   } catch (error) {
-    lm().recallResult = { error: error.message };
+    if (selectedScope() === chatKey) lm().recallResult = { error: error.message };
   } finally {
     button.disabled = false;
     const host = $('#lm-recall-result');
-    if (host) host.innerHTML = renderRecall(lm().recallResult);
+    if (host && selectedScope() === chatKey) host.innerHTML = renderRecall(lm().recallResult);
   }
 }
 
@@ -679,14 +682,15 @@ async function runLastRecall(button) {
   button.disabled = true;
   try {
     const data = await api(`/api/living-memory/last-recall?chatKey=${encodeURIComponent(chatKey)}`);
+    if (selectedScope() !== chatKey) return;
     lm().recallResult = data?.result || { entries: [], injectedText: '', mode: '', error: '' };
     lm().pageError = '';
   } catch (error) {
-    lm().recallResult = { error: error.message };
+    if (selectedScope() === chatKey) lm().recallResult = { error: error.message };
   } finally {
     button.disabled = false;
     const host = $('#lm-recall-result');
-    if (host) host.innerHTML = renderRecall(lm().recallResult);
+    if (host && selectedScope() === chatKey) host.innerHTML = renderRecall(lm().recallResult);
   }
 }
 
@@ -898,6 +902,7 @@ function bindPage(box) {
       lm().selectedMemoryId = '';
       lm().detail = null;
       lm().page = 1;
+      lm().recallResult = null;   // 召回结果属于旧会话，不能显示在新范围下
       void loadLivingMemoryPage();
       return;
     }
@@ -953,6 +958,10 @@ function bindPage(box) {
 async function loadLivingMemoryPage() {
   const box = $('#living-memory-page');
   if (!box) return;
+  // 切范围会再发一轮请求：慢的旧响应回来后不能把 A 会话的数据写进 B 的界面
+  // （列表/概览/图都是按 scope 取的，2026-11-29 盲审）。
+  const token = (lm().loadToken || 0) + 1;
+  lm().loadToken = token;
   try {
     const [status, chatData] = await Promise.all([
       api('/api/living-memory/status'),
@@ -973,6 +982,7 @@ async function loadLivingMemoryPage() {
       api(`/api/living-memory/memories?scopeKey=${encodeURIComponent(scope)}&limit=200&status=${encodeURIComponent(lm().statusFilter || '')}`),
       api(`/api/living-memory/graph?scopeKey=${encodeURIComponent(scope)}&limit=160`)
     ]) : [emptyList, emptyList, { nodes: [], edges: [] }];
+    if (token !== lm().loadToken || selectedScope() !== scope) return;   // 范围已切换，旧结果作废
     lm().overviewList = overview;
     lm().list = list;
     lm().graph = graph;
@@ -987,6 +997,8 @@ async function loadLivingMemoryPage() {
     }
     renderPage();
   } catch (error) {
+    // 过期请求失败也不能把错误盖到新范围的页面上（与成功路径同一个 token 口径）。
+    if (token !== lm().loadToken) return;
     lm().pageError = `读取长期记忆失败：${error.message}`;
     if (!lm().status) {
       setBoxError(box, `<div class="pane-head lm-head"><div><span class="skills-eyebrow">实验功能 · 本地优先</span><h2>长期记忆</h2><p class="skills-claim">读取失败，请确认服务仍在运行。</p></div></div><div class="skills-error">${esc(lm().pageError)}</div>`);

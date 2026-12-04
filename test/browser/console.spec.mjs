@@ -1,11 +1,11 @@
-/* global document, getComputedStyle */
+/* global document, getComputedStyle, EventSource */
 import { test, expect } from '@playwright/test';
 import { E2E_PLUGIN_ID, E2E_TOKEN } from './constants.mjs';
 import { collectPageErrors, login, switchTo, tabNames } from './helpers.mjs';
 
 test.describe.configure({ mode: 'serial' });
 
-test('登录：错 Token 留在登录框，对 Token 进入总览，?token= 自动登录后清理 URL', async ({ page }) => {
+test('登录：错 Token 留在登录框，对 Token 进入总览，#token= 自动登录后清理 URL', async ({ page }) => {
   await page.goto('/');
   await expect(page.locator('#console-login')).toBeVisible();
 
@@ -19,13 +19,26 @@ test('登录：错 Token 留在登录框，对 Token 进入总览，?token= 自�
   await expect(page.locator('#console-login')).toBeHidden();
 });
 
-test('?token= 自动登录后把 Token 从地址栏移除', async ({ page }) => {
-  await page.goto(`/?token=${encodeURIComponent(E2E_TOKEN)}`);
+test('#token= 自动登录后把 Token 从地址栏移除', async ({ page }) => {
+  await page.goto(`/#token=${encodeURIComponent(E2E_TOKEN)}`);
   await expect(page.locator('#view-overview')).toHaveClass(/active/);
-  await expect.poll(() => new URL(page.url()).searchParams.get('token')).toBeNull();
+  await expect.poll(() => new URL(page.url()).hash).toBe('');
+  // 刷新后靠 HttpOnly Cookie 保持登录（地址栏已没有令牌）
+  await page.reload();
+  await expect(page.locator('#view-overview')).toHaveClass(/active/);
+  await expect(page.locator('#console-login')).toBeHidden();
 });
 
-test('?token= 登录比启动请求慢时也不弹登录框（远程/隧道场景回归）', async ({ page }) => {
+test('#token= 自动登录失败：清掉地址栏并显示登录框', async ({ page }) => {
+  const loginResponse = page.waitForResponse((res) => res.url().includes('/api/login') && res.request().method() === 'POST');
+  await page.goto('/#token=definitely-wrong-token');
+  expect((await loginResponse).status()).toBe(401);
+  await expect(page.locator('#console-login')).toBeVisible();
+  await expect(page.locator('#console-login-error')).toContainText(/Token|不正确/);
+  await expect.poll(() => new URL(page.url()).hash).toBe('');
+});
+
+test('#token= 登录比启动请求慢时也不弹登录框（远程/隧道场景回归）', async ({ page }) => {
   // 真实复现：经 SSH 隧道访问时，登录 POST 的往返比页面启动的第一批 API 请求慢，
   // 那些请求先拿到 401 就会把登录框弹出来；登录成功后旧实现也不会把它关掉，
   // 用户明明带了令牌却要再输一遍。
@@ -37,12 +50,33 @@ test('?token= 登录比启动请求慢时也不弹登录框（远程/隧道场�
   page.on('response', (response) => {
     if (response.status() === 401) unauthorized.push(new URL(response.url()).pathname);
   });
-  await page.goto(`/?token=${encodeURIComponent(E2E_TOKEN)}`);
-  // 等自动登录真正落地：地址栏令牌被抹掉 = POST /api/login 已经成功
-  await expect.poll(() => new URL(page.url()).searchParams.get('token'), { timeout: 10000 }).toBeNull();
+  await page.goto(`/#token=${encodeURIComponent(E2E_TOKEN)}`);
+  // 等自动登录真正落地：地址栏片段被抹掉 = POST /api/login 已经成功
+  await expect.poll(() => new URL(page.url()).hash, { timeout: 10000 }).toBe('');
   await expect(page.locator('#view-overview')).toHaveClass(/active/);
   await expect(page.locator('#console-login')).toBeHidden();
   expect(unauthorized, `启动期不应出现 401：${unauthorized.join(', ')}`).toEqual([]);
+});
+
+test('查询串令牌已停用：?token= 不再放行，SSE 依赖登录 Cookie', async ({ page }) => {
+  const config = await page.request.get(`/api/config?token=${encodeURIComponent(E2E_TOKEN)}`);
+  expect(config.status(), '普通端点不能再用查询串令牌').toBe(401);
+  const sseQuery = await page.request.get(`/api/events?token=${encodeURIComponent(E2E_TOKEN)}`, { timeout: 3000 });
+  expect(sseQuery.status(), 'SSE 也不能再用查询串令牌').toBe(401);
+
+  const loginResponse = page.waitForResponse((res) => res.url().includes('/api/login') && res.request().method() === 'POST');
+  await page.goto(`/#token=${encodeURIComponent(E2E_TOKEN)}`);
+  expect((await loginResponse).status(), '自动登录要成功').toBe(200);
+  await expect(page.locator('#view-overview')).toHaveClass(/active/);
+  await expect.poll(() => new URL(page.url()).hash).toBe('');
+  const sseOk = await page.evaluate(() => new Promise((resolve) => {
+    const es = new EventSource('/api/events');
+    const done = (ok) => { try { es.close(); } catch { /* ignore */ } resolve(ok); };
+    es.onopen = () => done(true);
+    es.onerror = () => done(false);
+    setTimeout(() => done(false), 3000);
+  }));
+  expect(sseOk, '登录 Cookie 要能让 SSE 连上').toBe(true);
 });
 
 test('config.json 外部修改提示：显示备份横幅，点击可关闭', async ({ page }) => {
@@ -394,7 +428,47 @@ test('设置 → 实验功能：长期记忆卡片显示状态并可进入/取�
   await expect(page.locator('#launch-living-memory-feature')).toHaveText('固化上线');
   await expect(page.locator('#tabs .tab[data-tab="living-memory"]')).toHaveClass(/hidden/);
 
+  // 刷新后也必须按后端状态显示“固化上线”，不能靠内存里一次偶然的重绘。
+  await page.reload();
+  await switchTo(page, 'settings');
+  await page.click('button[data-section="experiments"]');
+  await expect(page.locator('#launch-living-memory-feature')).toHaveText('固化上线');
+
   // 还原，避免影响同一服务器上的后续用例。
+  await page.request.post('/api/config', { data: { livingMemory: { enabled: true, graduated: true } } });
+});
+
+test('取消固化与设置页旧加载并发：旧配置不能把「固化上线」盖回「取消固化」', async ({ page }) => {
+  await login(page);
+  await page.request.post('/api/config', { data: { livingMemory: { enabled: true, graduated: true } } });
+  await page.goto('/');
+  await switchTo(page, 'settings');
+  await page.click('button[data-section="experiments"]');
+  await expect(page.locator('#lm-ungraduate')).toBeVisible();
+
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let startedResolve;
+  const started = new Promise((resolve) => { startedResolve = resolve; });
+  await page.route('**/api/config', async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch(); // 先取到“固化中”的旧配置，压在手里
+    startedResolve();
+    await held;
+    await route.fulfill({ response });
+  });
+  await page.click('#tabs .tab[data-tab="settings"]'); // 触发一次设置页旧加载
+  await started;
+  await page.click('#lm-ungraduate');
+  await page.click('[data-confirm-accept]');
+  await expect(page.locator('#launch-living-memory-feature')).toBeVisible();
+  release(); // 旧加载此时才回来
+  await page.waitForTimeout(500);
+  await expect(page.locator('#launch-living-memory-feature')).toBeVisible();
+  const lm = (await (await page.request.get('/api/config')).json()).livingMemory;
+  expect(lm.enabled).toBe(false);
+  expect(lm.graduated).toBe(false);
+  await page.unroute('**/api/config');
   await page.request.post('/api/config', { data: { livingMemory: { enabled: true, graduated: true } } });
 });
 
@@ -831,6 +905,54 @@ test('窄屏 390×844：15 个页签都没有横向溢出', async ({ page }) => 
     await page.locator(`.settings-menu-item[data-section="${section}"]`).click();
     await page.waitForTimeout(150);
     await assertNoOverflow(`settings/${section}`);
+  }
+});
+
+test('窄屏 320×844：好友/印象/资产/用量的工具栏与表格不撑宽内容区', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 844 });
+  await login(page);
+  await page.goto('/');
+  for (const tab of ['friends', 'identity', 'assets', 'usage']) {
+    await switchTo(page, tab);
+    await page.waitForTimeout(300);
+    const metrics = await page.evaluate(() => {
+      const pane = document.querySelector('.view.active .asset-pane, .view.active .usage-pane');
+      return {
+        docWidth: document.documentElement.scrollWidth,
+        viewWidth: document.documentElement.clientWidth,
+        paneWidth: pane?.scrollWidth || 0,
+        paneClient: pane?.clientWidth || 0,
+        unwrapped: pane ? [...pane.querySelectorAll('.usage-table')].filter((t) => !t.closest('.table-wrap')).length : 0
+      };
+    });
+    expect(metrics.docWidth, `${tab} 页面整体横向溢出`).toBeLessThanOrEqual(metrics.viewWidth + 1);
+    expect(metrics.paneWidth, `${tab} 内容区被工具栏/表格撑宽`).toBeLessThanOrEqual(metrics.paneClient + 1);
+    expect(metrics.unwrapped, `${tab} 宽表要用 .table-wrap 承担横向滚动`).toBe(0);
+  }
+});
+
+test('控制页：服务入口 1280/1024 排 3+2、390 单列，密钥行操作贴右', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await login(page);
+  await page.goto('/');
+  await switchTo(page, 'control');
+  await expect(page.locator('#view-control')).toHaveClass(/active/);
+
+  for (const [width, firstRow] of [[1280, 3], [1024, 3], [390, 1]]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.waitForTimeout(250);
+    const metrics = await page.evaluate(() => {
+      const tiles = [...document.querySelectorAll('#view-control .control-service')];
+      const tops = tiles.map((t) => Math.round(t.getBoundingClientRect().top));
+      const row = document.querySelector('#view-control .control-key-row');
+      const action = row?.querySelector('b');
+      return {
+        firstRow: tops.filter((top) => top === tops[0]).length,
+        actionGap: row && action ? Math.round(row.getBoundingClientRect().right - action.getBoundingClientRect().right) : 999
+      };
+    });
+    expect(metrics.firstRow, `${width} 首行服务入口数`).toBe(firstRow);
+    expect(metrics.actionGap, `${width} 密钥行的「管理」要贴右`).toBeLessThanOrEqual(20);
   }
 });
 

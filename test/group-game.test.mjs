@@ -1359,3 +1359,15 @@ test('重启后继续重试已落盘的阶段播报，送达后不重复', async
   assert.equal(pendingFile().length, 0);
   assert.equal(w.store.db.prepare("SELECT COUNT(*) AS n FROM effects WHERE kind='game-broadcast' AND state='sent'").get().n, 2, '第二条是重启后的重试');
 });
+
+test('白名单里的裸群号（老配置形态）也认，与控制台/行为卡同口径', async () => {
+  const { mgr } = makeWorld();
+  updateConfig({
+    groupGame: {
+      enabled: true, chats: ['1'], allowPrivateInvite: true, recruitSeconds: 0,
+      games: ['number-bomb'], dailyLimitPerChat: 6, maxDurationMin: 60
+    }
+  });
+  const r = await mgr.start({ chatKey: 'group:1', gameId: 'number-bomb' });
+  assert.equal(r.ok, true, r.error);
+});

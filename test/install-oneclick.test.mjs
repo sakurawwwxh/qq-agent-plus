@@ -73,7 +73,7 @@ test('零问答装配：--yes + 默认跳过模型配置，装完打印接下来
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.deepEqual(stubArgs(f), ['--yes', '--skip-model-config'], '默认应当零问答且把模型配置留到控制台');
   // 三步清单里的真实值：带令牌的控制台链接、扫码入口与密码、白名单、安全组、日志命令
-  assert.match(r.stdout, /http:\/\/10\.0\.0\.5:43210\/\?token=tok-123/, '控制台链接要带令牌（点开即进）');
+  assert.match(r.stdout, /http:\/\/10\.0\.0\.5:43210\/#token=tok-123/, '控制台链接要带令牌（点开即进，放 URL 片段）');
   assert.match(r.stdout, /http:\/\/10\.0\.0\.5:46081/);
   assert.match(r.stdout, /12345678/);
   assert.match(r.stdout, /聊天白名单/);
@@ -110,7 +110,7 @@ test('--check-only：只预检就把"预检通过"说成"安装完成"是错的�
 
 test('install.sh 依赖的输出标签仍在 deploy-all.sh 里（改标签即红，别静默取空）', { skip }, () => {
   // install.sh 的 read_field 按这些标签从安装输出/凭据文件取值；deploy-all.sh 改名后
-  // install.sh 会静默取到空串（最坏打出 ?token= 的空令牌链接），这里把契约钉死。
+  // install.sh 会静默取到空串（最坏打出 #token= 的空令牌链接），这里把契约钉死。
   const src = fs.readFileSync(path.join(repo, 'deploy-all.sh'), 'utf8');
   for (const needle of ["printf 'Credentials: %s\\n'", 'Agent console:', 'Agent token:',
     'SnowLuma WebUI:', 'QQ login/noVNC:', 'noVNC password:', 'Mode: ']) {

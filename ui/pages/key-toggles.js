@@ -231,4 +231,12 @@ async function handleKeyToggle({ btn: btnId, input: inputId, hideTo = '******', 
   btn.dataset.revealed = '0';
 }
 
-export { bindKeyToggles, fetchRealKey };
+/**
+ * 这个值是不是「显示」按钮回填的已保存明文（而不是用户自己敲进去的）。
+ * 调用方据此判断：换主机时不能把旧家的明文当"用户新输入"发出去。
+ */
+function isRevealedSecret(inputId, value) {
+  const raw = String(value || '');
+  return raw !== '' && revealedValues.get(inputId) === raw;
+}
+export { bindKeyToggles, fetchRealKey, isRevealedSecret };

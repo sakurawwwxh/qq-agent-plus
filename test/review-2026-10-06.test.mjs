@@ -82,11 +82,20 @@ test('console：运行中绑非回环时拒绝 server 整节替换，令牌不�
   });
   assert.equal(rep.status, 409, `server.__replace__ 应被拒 409，实际 ${rep.status}：${rep.body.slice(0, 160)}`);
 
-  // b) 查询串令牌收窄：普通端点 ?token= 不再放行；/api/events（EventSource 发不了头）保留
+  // b) 查询串令牌停用：所有端点都不再吃 ?token=；SSE 走登录后的 Cookie
   const viaQuery = await request(port, `127.0.0.1:${port}`, { path: `/api/config?token=${encodeURIComponent(token)}` });
-  assert.equal(viaQuery.status, 401, `普通端点不许再吃 ?token=，实际 ${viaQuery.status}`);
-  const sse = await sseProbe(port, '127.0.0.1', `/api/events?token=${encodeURIComponent(token)}`, { host: `127.0.0.1:${port}` });
-  assert.equal(sse.status, 200, '/api/events 的 ?token= 通道要保留');
+  assert.equal(viaQuery.status, 401, `查询串令牌不许再放行，实际 ${viaQuery.status}`);
+  const sseQuery = await sseProbe(port, '127.0.0.1', `/api/events?token=${encodeURIComponent(token)}`, { host: `127.0.0.1:${port}` });
+  assert.equal(sseQuery.status, 401, '/api/events 也不许再用查询串令牌');
+  const login = await request(port, `127.0.0.1:${port}`, {
+    method: 'POST', path: '/api/login', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token })
+  });
+  assert.equal(login.status, 200, '登录接口要正常下发 Cookie');
+  const cookie = String(login.headers['set-cookie']?.[0] || '').split(';')[0];
+  assert.match(cookie, /^qq_agent_token=/);
+  const sse = await sseProbe(port, '127.0.0.1', '/api/events', { host: `127.0.0.1:${port}`, Cookie: cookie });
+  assert.equal(sse.status, 200, '/api/events 要用登录 Cookie 鉴权');
   assert.match(sse.contentType, /text\/event-stream/);
   const viaHeader = await request(port, `127.0.0.1:${port}`, { path: '/api/config', headers: { 'x-console-token': token } });
   assert.equal(viaHeader.status, 200, '正常的头鉴权不受影响');

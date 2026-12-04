@@ -7,7 +7,7 @@
 //
 // 但老适配器/老版本只认 message_id，所以资源 id 这条路失败（报错或空结果）时一律
 // 回落 message_id —— 回落也失败才把错误抛出去，不至于把能读的场景读坏。
-import { forwardIdFromData } from './onebot.js';
+import { expandForwardNodes, extractMediaFromSegments, forwardIdFromData, normalizeMessageSegments } from './onebot.js';
 
 function nodes(result) {
   return Array.isArray(result?.messages) ? result.messages
@@ -26,7 +26,9 @@ export async function readForwardMessages(onebot, messageId, segments) {
     // 取不到不算错误 —— 老适配器可能不支持 get_msg，直接走下面的兼容路径。
     try {
       const result = await onebot.call('get_msg', { message_id: Number(messageId) });
-      message = result?.message ?? result?.data?.message;
+      // message_format=string 时 get_msg 返回 CQ 字符串：不解析就取不到卡片资源 id，
+      // 只能走会 payload is empty 的旧路径。
+      message = normalizeMessageSegments(result?.message ?? result?.data?.message);
     } catch { /* 兼容路径见文件头 */ }
   }
   const id = Array.isArray(message)
@@ -74,4 +76,104 @@ export async function readForwardNodesById(onebot, resId) {
   //（2026-10-14 复审 P3）。
   if (!/^\d+$/.test(id)) return [];
   return nodes(await onebot.call('get_forward_msg', { message_id: Number(id) }));
+}
+
+/** 同一媒体的去重键：优先用作稳定标识 file，其次 url。 */
+function mediaKey(item) {
+  return `${item.kind}|${item.file || item.url || item.stickerId || ''}`;
+}
+
+/** 看图工具只关心图片/视频；按 kind + file/url 去重，同图的新鲜地址优先。 */
+export function mergeViewableMedia(...lists) {
+  const out = [];
+  const index = new Map();
+  for (const list of lists) {
+    for (const item of (Array.isArray(list) ? list : [])) {
+      if (!item || (item.kind !== 'image' && item.kind !== 'video')) continue;
+      const key = mediaKey(item);
+      if (!index.has(key)) {
+        index.set(key, out.length);
+        out.push(item);
+        continue;
+      }
+      // 新查到的记录可能只有 file、没有可用地址：不能把缓存里同一张图的 url 盖掉。
+      const at = index.get(key);
+      if (!String(out[at].url || '').trim() && String(item.url || '').trim()) out[at] = item;
+    }
+  }
+  return out;
+}
+
+/** 旧存档可能只剩展开后的文字（media 里没有转发内图）：按消息 id/资源 id 重新展开补图。
+ *  isBlocked(text) 用于复用消息关键词黑名单：命中的转发正文不能把图交给模型或写回存档。 */
+export async function expandForwardMedia(onebot, messageId, segments, media = [], text = '', { isBlocked = null } = {}) {
+  const looksForward = /\[(?:合并转发|转发消息|卡片聊天记录)/.test(String(text || ''))
+    || (Array.isArray(segments) && segments.some((seg) => seg?.type === 'forward'));
+  if (!looksForward) return { media, added: [], blocked: false, complete: true };
+  const nodesList = await readForwardMessages(onebot, messageId, segments);
+  const ex = await expandForwardNodes(nodesList, {
+    fetchNested: (rid) => readForwardNodesById(onebot, rid)
+  });
+  if (ex.text && typeof isBlocked === 'function' && isBlocked.call(null, ex.fullText || ex.text)) {
+    return { media: [], added: [], blocked: true, text: ex.text, complete: ex.complete !== false };
+  }
+  const added = mergeViewableMedia(ex.media);
+  return {
+    media: mergeViewableMedia(added, media),
+    added,
+    blocked: false,
+    text: ex.text || '',
+    complete: ex.complete !== false
+  };
+}
+
+/**
+ * 看图/听音前刷新一条消息的媒体：
+ * - 当前消息段里的直发图优先，但不能覆盖存档（转发卡片内的图不在段里）；
+ * - 旧存档只剩展开文字时，重新展开转发把内图补回来。
+ * 返回合并后的媒体数组，并把新拿到的地址写回存档。
+ */
+export async function refreshMessageMedia({ onebot, store, chatKey, entry, isBlocked = null, strictUnverified = false } = {}) {
+  let media = Array.isArray(entry?.media) ? entry.media.slice() : [];
+  let direct = [];
+  // 存档已是展开正文且命中关键词：旧媒体不能再被返回（管理员可能是在入库后才加的规则）。
+  if (entry?.text && typeof isBlocked === 'function' && isBlocked.call(null, entry.text)) return [];
+  let segments = [];
+  if (entry?.mid != null && typeof onebot?.getMsg === 'function') {
+    try {
+      const data = await onebot.getMsg(entry.mid);
+      segments = normalizeMessageSegments(data?.message) || [];
+      // 只有 file 的图也是可取的（后面 resolveOneBotImageUrl 会用 get_image 换地址），
+      // 不能因为暂时没有 http/base64 地址就从"本轮已核实"里漏掉。
+      const fresh = extractMediaFromSegments(segments)
+        .filter((item) => ['image', 'video'].includes(item.kind)
+          && (/^(https?:\/\/|base64:\/\/)/i.test(String(item.url || '')) || String(item.file || '').trim()));
+      if (fresh.length) {
+        // 本轮段里确认的媒体才算 direct；同一张图若存档里已有可用 url，
+        // 先从缓存补全地址，避免后面命中黑名单/部分展开时把能看的地址丢掉。
+        const freshKeys = new Set(fresh.map(mediaKey));
+        direct = mergeViewableMedia(fresh, media).filter((item) => freshKeys.has(mediaKey(item)));
+        media = mergeViewableMedia(direct, media);
+        store?.updateByMid?.(chatKey, entry.mid, { appendMedia: fresh });
+      }
+    } catch { /* 源消息过期时用存档媒体兜底 */ }
+  }
+  try {
+    // getMsg 失败时 segments 是空数组；不能把空数组当成"已提供段"传下去，
+    // 否则 readForwardMessages 会跳过 get_msg 直接拿 message_id 去请求转发资源。
+    const expanded = await expandForwardMedia(onebot, entry?.mid, segments.length ? segments : null, media, entry?.text, { isBlocked });
+    // 命中黑名单只丢转发内图；本次从当前消息段确认的直发图仍属于这条消息，可以保留。
+    // 部分展开（内层取不到/被截断）时旧缓存无法核实，只能返回本轮确认的直发图 + 新读到的媒体。
+    if (expanded.blocked) media = direct;
+    else if (expanded.complete === false) media = mergeViewableMedia(direct, expanded.added);
+    else media = expanded.media;
+    if (expanded.added.length) store?.updateByMid?.(chatKey, entry.mid, { appendMedia: expanded.added });
+  } catch {
+    // 展开失败：正文已展开过的缓存有过滤依据，可以保留；占位符缓存来源无法核实，
+    // 只保留本次从当前消息段确认的直发图。
+    // strictUnverified：配置了黑名单时，"已展开"的缓存也只扫过截断文本，
+    // 无法重新展开就不能再当成已核实媒体交给模型。
+    if (!String(entry?.text || '').startsWith('[合并转发 共') || strictUnverified) media = direct;
+  }
+  return media;
 }

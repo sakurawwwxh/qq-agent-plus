@@ -9,8 +9,9 @@ import { api } from '../core/api.js';
 import { ASR_SERVICES } from '../core/constants.js';
 import { esc } from '../core/dom.js';
 import { extraBodyText } from '../core/dom-util.js';
-import { asrServiceOf, asrServiceOptions, normalizeAsrMax } from '../core/format.js';
+import { asrServiceOf, asrServiceOptions, hostOfUrl, normalizeAsrMax } from '../core/format.js';
 import { state } from '../core/state.js';
+import { isRevealedSecret } from './key-toggles.js';
 /**
  * 语音转文字（ASR）独立分区：Key 与服务属于"外部服务配置"，跟聊天行为（聊天设置）分开放，
  * 与「搜索服务」相邻 —— 两者都是外部服务 + Key 那一类。
@@ -267,7 +268,8 @@ function renderAsrSection(c) {
       <label for="cfg-img-autosend">生成后直接发到当前会话（关掉则只存入表情库）</label></div>
     <div class="hint">开启后群友说「画一张」时，机器人会调用服务商的生图接口生成图片。默认生成后直接发出；
       关掉自动发送后，图片只进表情库，模型需要时再调 send_sticker。这是<strong>按张计费</strong>的，
-      每小时上限是唯一的闸门，模型不会主动生成，仅在收到请求时调用。</div>
+      只受下面独立的每小时张数限制；<strong>费用不计入每日金额预算</strong>，预算耗尽也不会自动停生图。
+      模型不会主动生成，仅在收到请求时调用。</div>
     <div class="field"><label for="cfg-img-send-as">生成后发送格式</label>
       <select id="cfg-img-send-as">
         <option value="sticker" ${c.imageGen?.sendAs === 'image' ? '' : 'selected'}>表情包（默认，与以前一致）</option>
@@ -291,7 +293,7 @@ function renderAsrSection(c) {
     </div>
     <div class="field-row">      <div class="field"><label for="cfg-img-max">每小时最多生成（张）</label>
         <input type="number" id="cfg-img-max" min="1" max="100" value="${esc(c.imageGen?.maxPerHour ?? 6)}" />
-        <div class="hint">按张计费服务的硬闸门（全局共享）。默认 6；不确定就填小一点。</div></div>
+        <div class="hint">独立的全局每小时张数闸门（默认 6；不参与每日金额预算）。不确定就填小一点。</div></div>
       <div class="field"><label for="cfg-img-response-format">返回格式</label>
         <select id="cfg-img-response-format">
           <option value="" ${!c.imageGen?.responseFormat ? 'selected' : ''}>服务商默认（最兼容）</option>
@@ -689,11 +691,16 @@ async function bindTtsControls() {
     try {
       const keyNode = q('#cfg-tts-key');
       const rawKey = keyNode?.value?.trim() || '';
+      const targetHost = hostOfUrl(baseUrlInput?.value?.trim() || '');
+      const savedHost = hostOfUrl(state.config?.tts?.baseUrl || '');
+      // 「显示」出来的旧主机明文 + 地址换主机：不能当新 Key 发给新家。
+      const carriedOldKey = Boolean(savedHost && targetHost && savedHost !== targetHost
+        && rawKey && isRevealedSecret('cfg-tts-key', rawKey));
       const r = await api('/api/tts/models', {
         method: 'POST',
         body: JSON.stringify({
           baseUrl: baseUrlInput?.value?.trim() || '',
-          apiKey: rawKey === '******' ? '' : rawKey,
+          apiKey: (rawKey === '******' || carriedOldKey) ? '' : rawKey,
           provider: currentService()?.provider || 'openai'
         })
       });

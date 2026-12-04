@@ -44,8 +44,29 @@ export async function sendOwnerText({ httpPort = 3390, httpUrl = '', token = '',
       signal: AbortSignal.timeout(8000)
     });
     if (!res.ok) return { ok: false, detail: `OneBot HTTP ${res.status}` };
-    const data = await readJsonBounded(res, 256 * 1024).catch(() => ({}));
-    if (data?.status && data.status !== 'ok') return { ok: false, detail: `OneBot retcode ${data.retcode ?? data.status}` };
+    let data;
+    try {
+      data = await readJsonBounded(res, 256 * 1024);
+    } catch {
+      // 空响应/HTML/截断 JSON 都可能是网关或代理的错误页，绝不能当成"已送达"。
+      return { ok: false, detail: 'OneBot 响应不是有效 JSON（空响应或非 JSON 内容）' };
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, detail: 'OneBot 响应格式不正确' };
+    }
+    // 与主 OneBot 客户端同一口径（onebot.js:430-431）：有 status 就按 status 判，
+    // 只有没有 status 时才看 retcode。status='async' 是协议端已受理（不能判失败，
+    // 否则健康告警每 5 分钟重发一次）。status 和 retcode 都没有 = 无法确认送达。
+    const hasStatus = data.status != null;
+    const hasRetcode = data.retcode != null;
+    const retcodeFailed = hasRetcode && Number(data.retcode) !== 0;
+    const statusFailed = hasStatus && data.status !== 'ok' && data.status !== 'async';
+    if (retcodeFailed || statusFailed) {
+      return { ok: false, detail: `OneBot retcode ${data.retcode ?? data.status}` };
+    }
+    if (!hasStatus && !hasRetcode) {
+      return { ok: false, detail: 'OneBot 响应缺少 status/retcode，无法确认已送达' };
+    }
     return { ok: true, detail: '' };
   } catch (error) {
     return { ok: false, detail: error?.message ?? String(error) };

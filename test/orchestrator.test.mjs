@@ -23,7 +23,7 @@ const { ChatStore } = await import('../src/core/store.js');
 const { EffectLedger } = await import('../src/core/effects.js');
 const { SessionRegistry } = await import('../src/core/sessions.js');
 const { setRuntimeConfig, DEFAULT_CONFIG } = await import('../src/core/config.js');
-const { ReminderStore } = await import('../src/core/reminders.js');
+const { ReminderStore, reminderSpoken } = await import('../src/core/reminders.js');
 const { timeControlState } = await import('../src/core/time-control.js');
 const { canRun } = await import('../src/core/access.js');
 const { todayKey } = await import('../src/core/util.js');
@@ -36,6 +36,22 @@ const { currentTraceId, lastTraceId } = await import('../src/core/logger.js');
  * 顺延到"即将打开的窗口"本身是正确行为，但用例里"必须晚于 now+4min"的断言会误报
  *（2026-10-13 凌晨实测踩中；边界时刻的回归见本文件末尾那条用例）。
  */
+/** 与提醒日期事实一致的“最近年份”，给省略年份的月日用例算期望年份。 */
+function nearestYearForMonthDay(month, day, now = Date.now()) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: 'numeric', day: 'numeric'
+  }).formatToParts(new Date(now)).filter((part) => part.type !== 'literal').map((part) => [part.type, part.value]));
+  const refTs = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day));
+  let best = null;
+  for (let year = Number(parts.year) - 1; year <= Number(parts.year) + 1; year += 1) {
+    const diff = Date.UTC(year, month - 1, day) - refTs;
+    if (!best || Math.abs(diff) < Math.abs(best.diff) || (Math.abs(diff) === Math.abs(best.diff) && diff >= 0)) {
+      best = { year, diff };
+    }
+  }
+  return best.year;
+}
+
 function farWindowFor(date = new Date()) {
   const today = ((date.getDay() + 6) % 7) + 1;
   const otherDay = today === 7 ? 1 : today + 1;
@@ -199,6 +215,16 @@ describe('Orchestrator', () => {
     assert.equal(delays.at(-1), 0, '0 必须原样生效');
   });
 
+  it('群名查询失败也要短期缓存，避免存档页轮询反复打协议端', async (t) => {
+    const { runner } = fixture(t);
+    let calls = 0;
+    runner.onebot.connected = true;   // 断线时不缓存，这条用例针对在线但查询失败
+    runner.onebot.getGroupInfo = async () => { calls += 1; throw new Error('timeout'); };
+    assert.equal(await runner.getChatName('999'), '');
+    assert.equal(await runner.getChatName('999'), '');
+    assert.equal(calls, 1, '在线时的失败结果压 60 秒，不能每轮都重新发起慢查询');
+  });
+
   it('records why a batch was skipped for the console', async (t) => {
     const { runner, cfg, append } = fixture(t);
     cfg.store.randomPercent = 0;
@@ -209,6 +235,20 @@ describe('Orchestrator', () => {
     assert.equal(decision.percent, 0);
     assert.equal(typeof decision.reason, 'string');
     assert.ok(decision.at > 0);
+  });
+
+  it('records the per-group probability instead of the global one (issue #121)', async (t) => {
+    const { runner, cfg, append } = fixture(t);
+    cfg.store.unifiedTier = false;
+    cfg.store.sliderMode = 'probability';
+    cfg.store.randomPercent = 30;
+    cfg.store.groupSliderPos = { 1: 0 };   // 群 1 = 0%，本应永不主动接话
+    append(1, '普通群消息');
+    await runner.wake('group:1');
+    const decision = runner.decisionFor('group:1');
+    assert.equal(decision.outcome, 'skipped');
+    assert.equal(decision.percent, 0, '按群 0% 不能被记成全局 30%');
+    assert.ok(Number.isFinite(decision.roll), '骰子结果应一并记录，便于复盘');
   });
 
   it('only acknowledges the claimed batch after successful model processing', async (t) => {
@@ -1436,8 +1476,10 @@ describe('Orchestrator', () => {
     cfg.conversation.mode = 'legacy';
     cfg.conversation.unifiedMode = false;
     cfg.conversation.groupModes = { 1: 'lifecycle' };
-    cfg.store.contextTier = 1;
-    cfg.store.randomPercent = 0;
+    // 按群档位：全局 30%，本群 0% —— 续接批次必回，但快照里的概率仍要记本群的 0
+    cfg.store.unifiedTier = false;
+    cfg.store.randomPercent = 30;
+    cfg.store.groupSliderPos = { 1: 0 };
     const requests = [];
     globalThis.fetch = async (_url, options) => {
       const body = JSON.parse(options.body);
@@ -1525,6 +1567,9 @@ describe('Orchestrator', () => {
       requests[2].messages,
       'Session 应保存当前轮发送给模型的完整 messages'
     );
+    const decision = runner.decisionFor('group:1');
+    assert.equal(decision.percent, 0, '生命周期续接的决策快照也要用按群概率，不能回落到全局 30%');
+    assert.ok(Number.isFinite(decision.roll), '续接路径也要记录骰子');
   });
 
   it('rolls a lifecycle generation before the next request when actual input reaches 32K', async (t) => {
@@ -1868,6 +1913,81 @@ it('换卡后 24 小时内，历史与交接口径会说明"旧口癖不作数"'
 
   // ── 定时提醒的派发闸门（2026-09-29 审查 P1：标成"已触发"却从没派发过）──
 
+  it('提醒回执匹配：时间/对象/数量说错不能算播报', () => {
+    const cases = [
+      ['下午三点开会', ['下午两点开会'], false],
+      ['下午三点开会', ['三点开会'], false],
+      ['下午三点开会', ['下午三点开会'], true],
+      ['下午三点开会', ['下午三点吃饭'], false],
+      ['给张三带伞', ['给李四带伞'], false],
+      ['买两瓶水', ['买三瓶水'], false],
+      ['买两瓶水', ['买2瓶水'], true],
+      ['提醒701喝水', ['该喝水了'], true],
+      ['提醒我喝水', ['该喝水了'], true],
+      ['15:00开会', ['03:00开会'], false],
+      ['15:00开会', ['凌晨3:00开会'], false],
+      ['07:00吃药', ['晚上七点吃药'], false],
+      ['下午三点开会', ['下午两点开会', '下午三点喝水'], false],
+      ['下午三点开会', ['下午两点开会，下午三点喝水'], false],
+      ['下午三点开会', ['下午两点开会和下午三点喝水'], false],
+      ['下午三点开会', ['下午三点，开会'], true],
+      ['给张三交工作总结', ['给李四交工作总结'], false],
+      ['周三开会', ['周四开会和周三喝水'], false],
+      ['周三开会', ['下周三开会'], false],
+      ['下周三开会', ['下周三开会'], true],
+      ['这周三开会', ['本周三开会'], true],
+      ['下周三开会', ['下个星期三开会'], true],
+      ['买两瓶水', ['买三瓶水和两瓶牛奶'], false],
+      ['给张三交工作总结', ['不给张三交工作总结，给李四交工作总结'], false],
+      ['周三开会', ['周三开会'], true],
+      ['明天开会', ['后天开会，明天喝水'], false],
+      ['周三开会', ['周三去喝水，开会改期'], false],
+      ['3月5日交报告', ['2027年3月5日交报告'], true],
+      ['3月5日交报告', ['2099年3月5日交报告'], false],
+      ['15:00开会', ['15:00不开会'], false],
+      ['15:00开会', ['15:00不开会，15:00开会'], true],
+      ['周日开会', ['星期天开会'], true],
+      ['15:00开会', ['下午三点开会'], true],
+      ['下午三点开会', ['15:00开会'], true],
+      ['15:00开会', ['凌晨三点开会'], false],
+      ['下午三点开会', ['下午三点半开会'], false],
+      ['3月5日交报告', ['3月6日交报告'], false],
+      ['周三开会', ['周四开会'], false],
+      ['三个人吃饭', ['两个人吃饭'], false]
+    ];
+    const now = Date.parse('2026-12-01T12:00:00+08:00');
+    for (const [text, sent, expected] of cases) {
+      assert.equal(reminderSpoken({ text, at: now }, sent, { now }), expected, `${text} -> ${sent.join(' / ')}`);
+    }
+  });
+
+  it('提醒相对日期按创建时区的实际日期解析，跨午夜也不串日', () => {
+    const created = Date.parse('2026-12-01T23:30:00+08:00');
+    const now = Date.parse('2026-12-02T00:10:00+08:00');
+    assert.equal(reminderSpoken({ text: '明天开会', createdAt: created }, ['今天开会'], { now }), true,
+      '前一天 23:30 设的“明天”，次日 00:10 说“今天”应算同一场');
+    assert.equal(reminderSpoken({ text: '明天开会', createdAt: created }, ['明天开会'], { now }), false,
+      '次日再说“明天”指的是下一天，不能结清');
+    assert.equal(reminderSpoken({ text: '明天开会', createdAt: created }, ['12月2日开会'], { now }), true,
+      '相对日期和回执里的绝对月日应能对上');
+    assert.equal(reminderSpoken({ text: '明天开会', createdAt: created }, ['今天停止开会'], { now }), false,
+      '“停止开会”是取消语义，不能因为日期对上就结清');
+  });
+
+  it('提醒相对日期以用户发言时间为锚：工具跨午夜执行也不会算错一天', () => {
+    const userAt = Date.parse('2026-12-01T23:59:00+08:00');
+    const createdAt = Date.parse('2026-12-02T00:01:00+08:00');
+    const dueAt = Date.parse('2026-12-02T09:00:00+08:00');
+    const now = Date.parse('2026-12-02T09:01:00+08:00');
+    const item = { text: '明天9点开会', at: dueAt, createdAt, refAt: userAt };
+    assert.equal(reminderSpoken(item, ['12月2日 9点开会'], { now }), true,
+      'note 已改写成绝对日期，回执说 12月2日 应能结清');
+    assert.equal(reminderSpoken(item, ['明天9点开会'], { now, sentAtMs: now }), false,
+      '次日上午再说“明天”指的是 12月3日，不能结清');
+    assert.equal(reminderSpoken({ ...item, refAt: 0 }, ['12月2日 9点开会'], { now }), false,
+      '没有发言时间锚点时（旧数据）仍按 createdAt 算，不能把跨午夜悄悄放过');
+  });
+
   it('定时提醒：会话还留着未回收租约时本轮不派发，也不标记已触发', async (t) => {
     // 每个用例一份独立的提醒文件：默认文件是 DATA_DIR/reminders.json，同文件共用会让
     // 用例之间通过磁盘互相影响（一条用例把提醒标成 fired，另一条的断言就跟着变）
@@ -1912,7 +2032,7 @@ it('换卡后 24 小时内，历史与交接口径会说明"旧口癖不作数"'
     runner.wake = async (chatKey) => {
       woke++;
       store.appendSelf(chatKey, { mid: `self-budget-${woke}`, ts: Date.now(), text: '提醒' });
-      return { sent: [{ text: '提醒' }] };
+      return { sent: [{ text: '该喝水了' }] };
     };
     // 今天已花超 + 策略「停止」：#wake 的预算闸门会直接丢弃这次唤醒，派发侧必须先接住
     setRuntimeConfig({ ...cfg, api: { ...cfg.api, budget: { enabled: true, dailyYuan: 0.01, onExceed: 'block' } } });
@@ -2010,6 +2130,164 @@ it('换卡后 24 小时内，历史与交接口径会说明"旧口癖不作数"'
     assert.equal(woke, 0, '已结算的提醒不能再唤醒');
   });
 
+  it('定时提醒：两条只播报一条时，只结清被播报的那条', async (t) => {
+    const { runner, store } = fixture(t, { reminders: new ReminderStore(path.join(root, 'rem-ledger-partial.json')) });
+    const effects = new EffectLedger(store.db);
+    runner.effects = effects;
+    const at = Date.now() - 1000;
+    runner.reminders.items.push(
+      { id: 'r-water', chatKey: 'group:1', at, text: '喝水', status: 'pending', createdBy: '42' },
+      { id: 'r-meet', chatKey: 'group:1', at, text: '三点开会', status: 'pending', createdBy: '42' }
+    );
+    runner.wake = async () => ({ sent: [{ type: 'text', text: '该喝水了' }] });
+    runner.fireDueReminders();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const water = runner.reminders.items.find((x) => x.id === 'r-water');
+    const meet = runner.reminders.items.find((x) => x.id === 'r-meet');
+    assert.equal(water.status, 'fired', '说过的喝水要结清');
+    assert.equal(meet.status, 'pending', '没说的开会不能跟着结清');
+    assert.ok(meet.deliveryAttempts >= 1, '没说的那条要走原重试逻辑');
+    assert.equal(effects.get('reminder', `reminder:r-water:${water.occurrenceId}`).state, 'sent');
+    assert.equal(effects.get('reminder', `reminder:r-meet:${meet.occurrenceId}`).state, 'failed');
+  });
+
+  it('定时提醒：星期/数量/否定从别的事项借来时不进入 fired', async (t) => {
+    const { runner, store } = fixture(t, { reminders: new ReminderStore(path.join(root, 'rem-ledger-borrowed.json')) });
+    const effects = new EffectLedger(store.db);
+    runner.effects = effects;
+    const at = Date.now() - 1000;
+    runner.reminders.items.push(
+      { id: 'r-borrow-week', chatKey: 'group:1', at, text: '周三开会', status: 'pending', createdBy: '42' },
+      { id: 'r-borrow-qty', chatKey: 'group:1', at, text: '买两瓶水', status: 'pending', createdBy: '42' },
+      { id: 'r-borrow-person', chatKey: 'group:1', at, text: '给张三交工作总结', status: 'pending', createdBy: '42' }
+    );
+    runner.wake = async () => ({ sent: [
+      { type: 'text', text: '周四开会和周三喝水' },
+      { type: 'text', text: '买三瓶水和两瓶牛奶' },
+      { type: 'text', text: '不给张三交工作总结，给李四交工作总结' }
+    ] });
+    runner.fireDueReminders();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    for (const id of ['r-borrow-week', 'r-borrow-qty', 'r-borrow-person']) {
+      const item = runner.reminders.items.find((x) => x.id === id);
+      assert.equal(item.status, 'pending', `${id} 不能因为别的事项的星期/数量/肯定说法被结清`);
+      assert.ok(item.deliveryAttempts >= 1, `${id} 要保留补发机会`);
+      assert.equal(effects.get('reminder', `reminder:${id}:${item.occurrenceId}`).state, 'failed');
+    }
+    assert.equal(runner.reminders.items.some((x) => x.status === 'fired'), false);
+  });
+
+  it('定时提醒：星期/数量/对象都在同一回执内说对时正常结清', async (t) => {
+    const { runner, store } = fixture(t, { reminders: new ReminderStore(path.join(root, 'rem-ledger-correct.json')) });
+    const effects = new EffectLedger(store.db);
+    runner.effects = effects;
+    const at = Date.now() - 1000;
+    runner.reminders.items.push(
+      { id: 'r-correct-week', chatKey: 'group:1', at, text: '周三开会', status: 'pending', createdBy: '42' },
+      { id: 'r-correct-qty', chatKey: 'group:1', at, text: '买两瓶水', status: 'pending', createdBy: '42' },
+      { id: 'r-correct-person', chatKey: 'group:1', at, text: '给张三交工作总结', status: 'pending', createdBy: '42' }
+    );
+    runner.wake = async () => ({ sent: [
+      { type: 'text', text: '周三开会' },
+      { type: 'text', text: '买两瓶水' },
+      { type: 'text', text: '给张三交工作总结' }
+    ] });
+    runner.fireDueReminders();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    for (const id of ['r-correct-week', 'r-correct-qty', 'r-correct-person']) {
+      const item = runner.reminders.items.find((x) => x.id === id);
+      assert.equal(item.status, 'fired', `${id} 的内容在同一回执里说对了，应当结清`);
+      assert.equal(effects.get('reminder', `reminder:${id}:${item.occurrenceId}`).state, 'sent');
+    }
+  });
+
+  it('定时提醒：相对日期/改期不结清，补年份和绝对月日可以结清', async (t) => {
+    const { runner, store } = fixture(t, { reminders: new ReminderStore(path.join(root, 'rem-ledger-relative.json')) });
+    const effects = new EffectLedger(store.db);
+    runner.effects = effects;
+    const at = Date.now() - 1000;
+    runner.reminders.items.push(
+      { id: 'r-relative', chatKey: 'group:1', at, text: '明天开会', status: 'pending', createdBy: '42' },
+      { id: 'r-reschedule', chatKey: 'group:1', at, text: '周三开会', status: 'pending', createdBy: '42' },
+      { id: 'r-year', chatKey: 'group:1', at, text: '3月5日交报告', status: 'pending', createdBy: '42' },
+      { id: 'r-absolute', chatKey: 'group:1', at, text: '明天开会', status: 'pending', createdBy: '42', createdAt: Date.now() - 86400000 }
+    );
+    const expectedYear = nearestYearForMonthDay(3, 5, at);
+    const todayParts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric'
+    }).formatToParts(new Date()).filter((part) => part.type !== 'literal').map((part) => [part.type, part.value]));
+    runner.wake = async () => ({ sent: [
+      { type: 'text', text: '后天开会，明天喝水' },
+      { type: 'text', text: '周三去喝水，开会改期' },
+      { type: 'text', text: `${expectedYear}年3月5日交报告` },
+      { type: 'text', text: `${todayParts.month}月${todayParts.day}日开会` }
+    ] });
+    runner.fireDueReminders();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    for (const id of ['r-relative', 'r-reschedule']) {
+      const item = runner.reminders.items.find((x) => x.id === id);
+      assert.equal(item.status, 'pending', `${id} 的日期/改期说法不对，不能结清`);
+      assert.ok(item.deliveryAttempts >= 1, `${id} 要保留补发机会`);
+      assert.equal(effects.get('reminder', `reminder:${id}:${item.occurrenceId}`).state, 'failed');
+    }
+    const year = runner.reminders.items.find((x) => x.id === 'r-year');
+    assert.equal(year.status, 'fired', '补全年份但月日相同，不能误判成没说');
+    assert.equal(effects.get('reminder', `reminder:r-year:${year.occurrenceId}`).state, 'sent');
+    const absolute = runner.reminders.items.find((x) => x.id === 'r-absolute');
+    assert.equal(absolute.status, 'fired', '相对日期与绝对月日是同一天，不能误判成没说');
+    assert.equal(effects.get('reminder', `reminder:r-absolute:${absolute.occurrenceId}`).state, 'sent');
+    assert.equal(runner.reminders.items.filter((x) => x.status === 'fired').length, 2);
+  });
+
+  it('定时提醒：下周/任意年份/停止/缺时段都不结清', async (t) => {
+    const { runner, store } = fixture(t, { reminders: new ReminderStore(path.join(root, 'rem-ledger-hard-cases.json')) });
+    const effects = new EffectLedger(store.db);
+    runner.effects = effects;
+    const at = Date.now() - 1000;
+    runner.reminders.items.push(
+      { id: 'r-next-week', chatKey: 'group:1', at, text: '周三开会', status: 'pending', createdBy: '42' },
+      { id: 'r-year-wrong', chatKey: 'group:1', at, text: '3月5日交报告', status: 'pending', createdBy: '42' },
+      { id: 'r-stop', chatKey: 'group:1', at, text: '明天开会', status: 'pending', createdBy: '42', createdAt: Date.now() - 86400000 },
+      { id: 'r-period-missing', chatKey: 'group:1', at, text: '下午三点开会', status: 'pending', createdBy: '42' }
+    );
+    runner.wake = async () => ({ sent: [
+      { type: 'text', text: '下周三开会' },
+      { type: 'text', text: '2099年3月5日交报告' },
+      { type: 'text', text: '今天停止开会' },
+      { type: 'text', text: '三点开会' }
+    ] });
+    runner.fireDueReminders();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    for (const id of ['r-next-week', 'r-year-wrong', 'r-stop', 'r-period-missing']) {
+      const item = runner.reminders.items.find((x) => x.id === id);
+      assert.equal(item.status, 'pending', `${id} 的星期/年份/取消/时段说法不对，不能结清`);
+      assert.ok(item.deliveryAttempts >= 1, `${id} 要保留补发机会`);
+      assert.equal(effects.get('reminder', `reminder:${id}:${item.occurrenceId}`).state, 'failed');
+    }
+    assert.equal(runner.reminders.items.some((x) => x.status === 'fired'), false);
+  });
+
+  it('定时提醒：表情和无关文本不能当回执', async (t) => {
+    const { runner, store } = fixture(t, { reminders: new ReminderStore(path.join(root, 'rem-ledger-nontext.json')) });
+    runner.effects = new EffectLedger(store.db);
+    const at = Date.now() - 1000;
+    runner.reminders.items.push(
+      { id: 'r-water2', chatKey: 'group:1', at, text: '喝水', status: 'pending', createdBy: '42' },
+      { id: 'r-meet2', chatKey: 'group:1', at, text: '三点开会', status: 'pending', createdBy: '42' }
+    );
+    runner.wake = async () => ({ sent: [
+      { type: 'sticker', text: '[表情包:该喝水了]' },
+      { type: 'text', text: '好的' }
+    ] });
+    runner.fireDueReminders();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    for (const id of ['r-water2', 'r-meet2']) {
+      const item = runner.reminders.items.find((x) => x.id === id);
+      assert.equal(item.status, 'pending', `${id} 不能拿表情/无关文本当回执`);
+      assert.ok(item.deliveryAttempts >= 1);
+    }
+  });
+
   it('定时提醒：本轮没发出（可证明未送达）→ 账本 failed，提醒按 5 分钟重试', async (t) => {
     const { runner, store } = fixture(t, { reminders: new ReminderStore(path.join(root, 'rem-ledger-nosend.json')) });
     const effects = new EffectLedger(store.db);
@@ -2077,7 +2355,7 @@ it('换卡后 24 小时内，历史与交接口径会说明"旧口癖不作数"'
       deliveryAttempts: 3,
       repeat: { kind: 'daily', hour: 9, minute: 0, tz: 'Asia/Shanghai' }
     });
-    runner.wake = async () => {};
+    runner.wake = async () => ({ sent: [] });
     runner.fireDueReminders();
     await new Promise((resolve) => setTimeout(resolve, 10));
     const item = runner.reminders.items.find((x) => x.id === 'r-repeat-exhausted');
@@ -2116,7 +2394,7 @@ it('换卡后 24 小时内，历史与交接口径会说明"旧口癖不作数"'
     runner.wake = async (chatKey) => {
       woke++;
       store.appendSelf(chatKey, { mid: `self-time-${woke}`, ts: Date.now(), text: '提醒' });
-      return { sent: [{ text: '提醒' }] };
+      return { sent: [{ text: '该喝水了' }] };
     };
     // 时间控制开着、当前落在静默段（farWindowFor：窗口在"不是今天"的星期几，任何时刻跑都成立）：
     // #wakePreflight 的 canRun 会拒掉这次唤醒 —— 派发侧必须先接住并顺延，不能 markFired。
@@ -2147,7 +2425,7 @@ it('换卡后 24 小时内，历史与交接口径会说明"旧口癖不作数"'
     runner.wake = async (chatKey) => {
       woke++;
       store.appendSelf(chatKey, { mid: `self-observe-${woke}`, ts: Date.now(), text: '提醒' });
-      return { sent: [{ text: '提醒' }] };
+      return { sent: [{ text: '该喝水了' }] };
     };
     setRuntimeConfig({ ...cfg, runtime: { ...cfg.runtime, mode: 'observe' } });
     runner.fireDueReminders();
@@ -2232,7 +2510,7 @@ it('换卡后 24 小时内，历史与交接口径会说明"旧口癖不作数"'
     runner.wake = async (chatKey) => {
       woke++;
       store.appendSelf(chatKey, { mid: `self-degrade-${woke}`, ts: Date.now(), text: '提醒' });
-      return { sent: [{ text: '提醒' }] };
+      return { sent: [{ text: '该喝水了' }] };
     };
     setRuntimeConfig({ ...cfg, api: { ...cfg.api, budget: { enabled: true, dailyYuan: 0.01, onExceed: 'degrade' } } });
     runner.sessions.todayUsage = () => ({ estimatedYuan: 5 });   // 已超限，但 degrade 只丢"没 @"的那批
@@ -2242,6 +2520,36 @@ it('换卡后 24 小时内，历史与交接口径会说明"旧口癖不作数"'
 
     assert.equal(woke, 1, '@ 在 100 条窗口里 → #wake 不会丢这次唤醒，预检不该拦');
     assert.equal(runner.reminders.items.find((x) => x.id === 'r-degrade').status, 'fired');
+  });
+
+  it('degrade 领取扫描窗外的队尾 @ 时，按实际批次重算档位，不能带 0 条历史', async (t) => {
+    // 预判只看队首 100 条；@ 在第 120 条时，闸门会从队尾那条开始领。
+    // 旧实现把队首的 tier0 直接带进运行，@ 批次读到 0 条历史、快照还记成"未触发"（2026-11-29 盲审）。
+    const { runner, store, cfg } = fixture(t);
+    for (let i = 1; i <= 120; i += 1) {
+      store.appendIncoming('group:1', {
+        mid: i, text: i === 120 ? '@bot 出来' : `m${i}`, senderId: '42', senderName: 'member-42',
+        mentionsSelf: i === 120
+      });
+    }
+    setRuntimeConfig({ ...cfg, api: { ...cfg.api, budget: { enabled: true, dailyYuan: 0.01, onExceed: 'degrade' } } });
+    runner.sessions.todayUsage = () => ({ estimatedYuan: 5 });
+    globalThis.fetch = async () => Response.json({
+      choices: [{ message: { content: '在' } }], usage: { total_tokens: 10 }
+    });
+
+    await runner.wake('group:1');
+
+    // 剩余 119 条还会排出一个"等待中"会话；这里要看的是刚跑完的那次
+    const runSummary = runner.sessions.listSummaries(10).find((item) => item.status !== 'waiting');
+    const session = runner.sessions.get(runSummary.id);
+    assert.equal(session.triggerReason, '被艾特', '队尾 @ 要按实际批次判成被艾特');
+    assert.ok(session.contextLimit > 0, `队尾 @ 不能带 0 条历史，实际 ${session.contextLimit}`);
+    const decision = runner.decisionFor('group:1');
+    assert.equal(decision.reason, '被艾特', '快照不能记成"未触发"');
+    assert.equal(decision.shouldRespond, true, '队尾 @ 已经确认要回，不能被重算改回不响应');
+    assert.equal(decision.pendingCount, 1, '快照要记实际进模型的批次，不是队首 100 条');
+    assert.equal(decision.hits.atMe, true, '快照的命中项也要跟着实际批次');
   });
 
   it('定时提醒：一次只派发装得进提示词的条数，装不下的留到下一轮（标记与内容一致）', async (t) => {
@@ -2258,7 +2566,7 @@ it('换卡后 24 小时内，历史与交接口径会说明"旧口癖不作数"'
     runner.wake = async (chatKey, opts = {}) => {
       notes.push(String(opts.wakeNote || ''));
       store.appendSelf(chatKey, { mid: `self-merge-${Date.now()}-${notes.length}`, ts: Date.now(), text: '提醒' });
-      return { sent: [{ text: '提醒' }] };
+      return { sent: [{ text: String(opts.wakeNote || '该喝水了') }] };
     };
 
     runner.fireDueReminders();
@@ -2299,7 +2607,7 @@ it('换卡后 24 小时内，历史与交接口径会说明"旧口癖不作数"'
     runner.wake = (chatKey) => {
       woke++;
       store.appendSelf(chatKey, { mid: `self-inflight-${woke}`, ts: Date.now(), text: '提醒' });
-      return new Promise((resolve) => { release = () => resolve({ sent: [{ text: '提醒' }] }); });
+      return new Promise((resolve) => { release = () => resolve({ sent: [{ text: '该喝水了' }] }); });
     };
     runner.fireDueReminders();
     runner.fireDueReminders();

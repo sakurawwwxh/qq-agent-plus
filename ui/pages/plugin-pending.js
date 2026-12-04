@@ -15,8 +15,8 @@ async function refreshPendingBadge() {
     document.querySelectorAll('[data-pending-badge]').forEach((node) => {
       node.textContent = n > 99 ? '99+' : String(n);
       node.style.display = n > 0 ? '' : 'none';
-      node.setAttribute('aria-label', n > 0 ? `有 ${n} 条插件待批` : '没有插件待批');
-      node.setAttribute('title', n > 0 ? `${n} 条插件待批，点击查看` : '');
+      node.setAttribute('aria-label', n > 0 ? `有 ${n} 条插件待处理（待批或待核对）` : '没有插件待处理');
+      node.setAttribute('title', n > 0 ? `${n} 条插件待处理，点击查看` : '');
     });
   } catch { /* 计数失败不影响页面 */ }
 }
@@ -56,10 +56,29 @@ function bindBannerActions(box, list) {
     const approve = event.target?.closest?.('[data-pending-approve]');
     const reject = event.target?.closest?.('[data-pending-reject]');
     const all = event.target?.closest?.('[data-pending-reject-all]');
-    if (!approve && !reject && !all) return;   // 其余点击交给 plugins.js 的 data-plugin-open
+    const op = event.target?.closest?.('[data-op-resolve]');
+    if (!approve && !reject && !all && !op) return;   // 其余点击交给 plugins.js 的 data-plugin-open
     event.preventDefault();
     event.stopPropagation();
-    if (all) {
+    if (op) {
+      const executed = op.dataset.opExecuted === '1';
+      if (!await askForConfirmation(executed
+        ? '确认对方已经收到这次写操作？不会退批准与配额。'
+        : '确认这次写操作没有执行？会退回批准与当天配额。')) return;
+      try {
+        await api('/api/plugins/write-op/resolve', {
+          method: 'POST',
+          body: JSON.stringify({
+            id: op.dataset.opPlugin || '',
+            opId: op.dataset.opId || '',
+            executed
+          })
+        });
+        bannerStatus = executed ? '已标记为对方收到' : '已标记为未执行';
+      } catch (error) {
+        bannerStatus = `核对失败：${String(error?.message || error)}`;
+      }
+    } else if (all) {
       if (!await askForConfirmation(`拒绝全部 ${list.length} 条待批请求？`)) return;
       for (const item of list) await decidePending(item.pluginId, item.id, 'reject');
     } else if (approve) {
@@ -79,7 +98,11 @@ async function loadPendingBanner() {
   try {
     const data = await api('/api/plugins/pending');
     const list = Array.isArray(data?.pending) ? data.pending : [];
-    if (!list.length) {
+    // 卸载后归档的“结果未知”写操作没有插件详情页可进，必须保留全局核对入口。
+    const opData = await api('/api/plugins/write-ops').catch(() => ({ ops: [] }));
+    const ops = Array.isArray(opData?.ops) ? opData.ops : [];
+    const opsTotal = Math.max(ops.length, Number(opData?.total) || 0);
+    if (!list.length && !ops.length) {
       box.hidden = true;
       box.innerHTML = '';
       return [];
@@ -98,12 +121,20 @@ async function loadPendingBanner() {
         <button type="button" class="ppb-act" data-pending-reject="${esc(item.id)}" data-pending-plugin="${esc(item.pluginId)}">拒绝</button>
       </div>`;
     }).join('');
+    const opRows = ops.map((op) => `<div class="ppb-row">
+        <span class="ppb-open"><strong>${esc(op.pluginId)}</strong>
+          <span>${esc(op.action || '写操作')}${op.target ? ` → ${esc(op.target)}` : ''}（结果未确认）</span></span>
+        <button type="button" class="ppb-act" data-op-resolve="1" data-op-plugin="${esc(op.pluginId)}" data-op-id="${esc(op.id)}" data-op-executed="1">已收到</button>
+        <button type="button" class="ppb-act ppb-act-danger" data-op-resolve="1" data-op-plugin="${esc(op.pluginId)}" data-op-id="${esc(op.id)}" data-op-executed="0">未执行</button>
+      </div>`).join('');
     box.hidden = false;
-    box.innerHTML = `<div class="ppb-head"><b>${list.length} 条待批</b>
-      <span>可直接批准/拒绝；点条目进入插件详情</span>
+    box.innerHTML = `<div class="ppb-head"><b>${list.length ? `${list.length} 条待批` : ''}${list.length && opsTotal ? ' · ' : ''}${opsTotal ? `${opsTotal} 条待核对写操作` : ''}</b>
+      <span>可直接批准/拒绝或核对；点待批条目进入插件详情</span>
       ${list.length > 1 ? '<button type="button" class="ppb-act ppb-act-danger" data-pending-reject-all="1">全部拒绝</button>' : ''}</div>
-      <div class="ppb-rows">${rows}</div>
+      ${rows ? `<div class="ppb-rows">${rows}</div>` : ''}
+      ${opRows ? `<div class="ppb-rows">${opRows}</div>` : ''}
       ${list.length > 20 ? `<div class="ppb-more">还有 ${list.length - 20} 条，进入插件页查看</div>` : ''}
+      ${opsTotal > ops.length ? `<div class="ppb-more">还有 ${opsTotal - ops.length} 条待核对写操作未显示，清理较新的记录并刷新后继续</div>` : ''}
       ${bannerStatus ? `<div class="ppb-status">${esc(bannerStatus)}</div>` : ''}`;
     bindBannerActions(box, list);
     // 从侧栏徽标点进来：自动打开第一条待批所在插件（click 由 plugins.js 的委托处理）

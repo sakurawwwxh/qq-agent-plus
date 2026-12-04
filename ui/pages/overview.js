@@ -140,14 +140,21 @@ async function loadOverview() {
   const allowOk = asList(config?.allow?.groups).length > 0
     || asList(config?.allow?.private).length > 0
     || config?.allowAllWhenEmpty === true;
-  const modelOk = Boolean(config?.api?.baseUrl && config?.api?.model);
+  // 不仅看地址/模型名：没填 Key 时也打勾会让人以为已经能用（服务端只下发存在性，不发明文）。
+  const providerId = String(config?.api?.provider || '');
+  const presenceKnown = config?.api?.hasKey !== undefined || Boolean(config?.providerKeyPresence);
+  const modelKeyOk = !presenceKnown
+    || config?.api?.hasKey === true
+    || config?.providerKeyPresence?.[providerId] === true
+    || asList(config?.providers).some((p) => p.id === providerId && p.hasKey === true);
+  const modelOk = Boolean(config?.api?.baseUrl && config?.api?.model && modelKeyOk);
   const qqOk = Boolean(selfName || onebot?.self?.userId);
   const setupSteps = [
     {
       key: 'model',
       label: '模型 API',
       ok: modelOk,
-      detail: modelOk ? '已配置' : '还没填地址、Key 或模型名',
+      detail: modelOk ? '已配置' : (!config?.api?.baseUrl || !config?.api?.model ? '还没填地址或模型名' : '还没填这个提供商的 Key'),
       action: modelOk ? '' : '<button type="button" class="btn btn-small" data-open-settings="api">去配置</button>'
     },
     {
@@ -319,7 +326,9 @@ async function loadOverview() {
         icon: 'alert', label: '待处理异常',
         value: `${fmtNum(openCount)} <span class="kpi-unit">条</span>`,
         sub: `严重 ${criticalCount} · 已确认 ${ackedCount}`,
-        chip: criticalCount ? { text: '需要处理', cls: 'bad' } : (openCount ? null : { text: '干净', cls: 'ok' })
+        chip: !incidents
+          ? { text: '读取失败', cls: 'warn' }
+          : (criticalCount ? { text: '需要处理', cls: 'bad' } : (openCount ? null : { text: '干净', cls: 'ok' }))
       })}
       ${kpi({
         icon: 'globe', label: '协议端（SnowLuma）',
@@ -336,7 +345,7 @@ async function loadOverview() {
     <div class="grid-2">
       ${panel('连接与身份', '机器人接的是哪个协议端、用的哪个模型', `
         <dl class="kv">
-          <dt>OneBot</dt><dd>${onebot.connected ? '<span class="chip ok">已连接</span> 正向 WebSocket + HTTP API' : '<span class="chip">未连接</span>（地址与令牌在「OneBot」设置页）'}</dd>
+          <dt>OneBot</dt><dd>${!status ? '<span class="chip warn">状态读取失败</span>' : onebot.connected ? '<span class="chip ok">已连接</span> 正向 WebSocket + HTTP API' : '<span class="chip">未连接</span>（地址与令牌在「OneBot」设置页）'}</dd>
           <dt>机器人</dt><dd>${selfName ? `${esc(selfName)}${onebot.self?.userId ? ` · ${esc(onebot.self.userId)}` : ''}` : '（还没拿到登录信息）'}</dd>
           <dt>模型</dt><dd>${esc(status?.orchestrator?.model || '（未设置）')}</dd>
           <dt>协议端</dt><dd>${slVersion ? `v${esc(slVersion)}` : '—'} · <a href="#" id="overview-goto-onebot" class="panel-link" data-open-settings="onebot">去更新 / 看详情</a></dd>
@@ -346,7 +355,9 @@ async function loadOverview() {
     </div>
 
     ${panel('近 7 天用量', `共 ${fmtNum(calls7d)} 次调用 · ¥${(Number(usage?.totals?.cost) || 0).toFixed(3)}`,
-    dayRows.some((r) => r.calls) ? miniBars(dayRows) : '<div class="hint">这 7 天没有调用记录。</div>', { icon: 'activity' })}
+    !usage
+      ? '<div class="hint">用量读取失败，稍后自动重试。</div>'
+      : (dayRows.some((r) => r.calls) ? miniBars(dayRows) : '<div class="hint">这 7 天没有调用记录。</div>'), { icon: 'activity' })}
 
     ${panel('主机资源', host ? `${esc(host.hostname || '')}${host.cpuModel ? ` · ${esc(host.cpuModel)}` : ''}${host.cpuCount ? ` · ${host.cpuCount} 核` : ''}` : '没读到主机信息', host ? `
       <div class="grid-3">
@@ -368,7 +379,7 @@ async function loadOverview() {
           <div class="stat-sub">${disk ? `${fmtBytes(disk.used)} / ${fmtBytes(disk.total)}${disk.usedPercent >= 90 ? ' · 快满了' : ''}` : '读不到'}</div>
         </div>
       </div>
-      <div class="hint" style="margin-top:8px">本进程 ${host.process ? `RSS ${fmtBytes(host.process.rss)} · 堆 ${fmtBytes(host.process.heapUsed)} / ${fmtBytes(host.process.heapTotal)}` : '—'}${host.process?.nodeVersion ? ` · Node ${esc(host.process.nodeVersion)}` : ''} · 运行 ${Math.floor((host.uptimeSec || 0) / 3600)} 小时</div>
+      <div class="hint" style="margin-top:8px">本进程 ${host.process ? `RSS ${fmtBytes(host.process.rss)} · 堆 ${fmtBytes(host.process.heapUsed)} / ${fmtBytes(host.process.heapTotal)}` : '—'}${host.process?.nodeVersion ? ` · Node ${esc(host.process.nodeVersion)}` : ''}${host.process?.uptimeSec ? ` · 运行 ${Math.floor(host.process.uptimeSec / 3600)} 小时` : ''}</div>
       ${storageLine ? `<div class="hint" style="margin-top:4px">${storageLine}</div>` : ''}`
       : '<div class="hint">没读到主机信息（接口不可用）。</div>', { icon: 'cpu' })}
   `;

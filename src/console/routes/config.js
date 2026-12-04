@@ -47,6 +47,7 @@ export function registerConfigRoutes(router, deps = {}) {
   const configLog = deps.configLog;
   const mcpLog = deps.mcpLog;
   const stableJson = deps.stableJson;
+  const invalidateConsoleAuth = deps.invalidateConsoleAuth || (() => {});
   if (!router || !json || !readBody || !getConfig || !updateConfig || !auditWrite || !emit || !log
     || !store || !orchestrator || !sessions || !mcpManager || !pluginRegistry || !dailyMoments
     || !lifeFeed || !qzoneInteractions || !groupDigest || !adminBriefing || !safeConfigWithAsrStatus
@@ -234,6 +235,11 @@ export function registerConfigRoutes(router, deps = {}) {
 
   router.add('POST', '/api/config', serializeConfigWrite(async (req, res) => {
     const patch = await readBody(req);
+    // JSON 字面量 null / 数组 / 标量都是参数错误：后面 delete patch.runtime 会对 null 抛
+    // TypeError，被兜底成 500 并记一条本不该有的异常（2026-11-29 盲审）。
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      return json(res, 400, { ok: false, error: '请求体必须是 JSON 对象' });
+    }
     // readBody 可能很慢（设置页整包可达数 MB），期间别的保存/接口写入可能已经落盘。
     // 快照必须取在读完之后：下面 tts/imageGen/asr 的 keys、voices 都是"服务端维护的映射"，
     // 用旧快照重建会把并发请求刚写进去的 Key 静默抹掉。
@@ -959,6 +965,15 @@ export function registerConfigRoutes(router, deps = {}) {
       }
     }
     if (closedThreads) emit('chat-update', '*');
+
+    // 令牌变了：旧 SSE 连接必须立刻断开（旧凭据不能继续收事件），插件/MCP 的
+    // “空令牌 + 无隔离”门禁也要按新值重评 —— 这两段配置没变时原来的 diff 不会触发。
+    if (String(previous.server?.token ?? '') !== String(next.server?.token ?? '')) {
+      try { invalidateConsoleAuth(); } catch (error) { warn('断开旧控制台会话失败', error); }
+      Promise.resolve(pluginRegistry.reconfigure()).catch((error) => warn('令牌变更后插件重排失败', error));
+      try { await mcpManager.reload(); }
+      catch (error) { warn('令牌变更后 MCP 重载失败', error); }
+    }
 
     if (JSON.stringify(next.proactive || {}) !== JSON.stringify(previous.proactive || {})) {
       if (next.proactive?.enabled) orchestrator.startProactiveLoop();

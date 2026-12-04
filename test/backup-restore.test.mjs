@@ -26,7 +26,8 @@ function seedDataDir(dir) {
   fs.writeFileSync(path.join(dir, 'config.json'), '{"server":{"token":"restore-me"}}\n');
   const db = openDatabase(path.join(dir, 'messages.sqlite'));
   try {
-    db.exec('CREATE TABLE IF NOT EXISTS t (x INTEGER); INSERT INTO t VALUES (1);');
+    db.exec('CREATE TABLE IF NOT EXISTS messages ('
+      + 'chat_key TEXT, id INTEGER, mid TEXT, ts INTEGER, sender_id TEXT, text TEXT, self INTEGER, state TEXT)');
   } finally {
     db.close();
   }
@@ -119,6 +120,57 @@ test('备份演练：没有 SQLite 或 SQLite 损坏必须失败，不能假绿'
   const corruptDrill = runOps(['backup', '--drill', '--from', corrupt, '--no-encrypt', '--data', data]);
   assert.notEqual(corruptDrill.status, 0, corruptDrill.stdout + corruptDrill.stderr);
   assert.match(`${corruptDrill.stdout}${corruptDrill.stderr}`, /integrity_check 失败/);
+
+  // 正式恢复必须复用同一套校验：演练判失败的归档不能把生产目录换掉。
+  const target = path.join(root, 'target');
+  seedDataDir(target);
+  const sentinel = fs.readFileSync(path.join(target, 'config.json'), 'utf8');
+  for (const bad of [noDb, corrupt]) {
+    const restored = runOps(['restore', '--from', bad, '--no-encrypt', '--data', target, '--confirm']);
+    assert.notEqual(restored.status, 0, '坏归档正式恢复必须失败：' + restored.stdout + restored.stderr);
+    assert.equal(fs.readFileSync(path.join(target, 'config.json'), 'utf8'), sentinel, '失败时不能替换数据目录');
+  }
+  assert.equal(fs.readdirSync(root).some((name) => name.includes('.pre-restore-')), false,
+    '校验失败发生在停服/换目录之前，不能留下 pre-restore');
+});
+
+test('备份校验：零字节消息库失败，结构完整的空库通过', { skip: skipTar }, (t) => {
+  const root = tempDir(t);
+  const data = path.join(root, 'data');
+  fs.mkdirSync(data, { recursive: true });
+  const zero = path.join(root, 'zero-messages.tar.gz');
+  fs.writeFileSync(zero, buildTar([
+    { name: 'config.json', data: '{"server":{"token":"x"}}' },
+    { name: 'messages.sqlite', data: '' }
+  ]));
+  const zeroDrill = runOps(['backup', '--drill', '--from', zero, '--no-encrypt', '--data', data]);
+  assert.notEqual(zeroDrill.status, 0, zeroDrill.stdout + zeroDrill.stderr);
+  assert.match(`${zeroDrill.stdout}${zeroDrill.stderr}`, /messages 表|缺少 messages 表/);
+
+  const target = path.join(root, 'target');
+  seedDataDir(target);
+  const sentinel = fs.readFileSync(path.join(target, 'config.json'), 'utf8');
+  const zeroRestore = runOps(['restore', '--from', zero, '--no-encrypt', '--data', target, '--confirm']);
+  assert.notEqual(zeroRestore.status, 0, '零字节消息库的正式恢复必须失败');
+  assert.equal(fs.readFileSync(path.join(target, 'config.json'), 'utf8'), sentinel);
+
+  // 结构完整、只是没有记录的库仍然要允许。
+  const emptyDb = path.join(root, 'empty-messages.sqlite');
+  const db = openDatabase(emptyDb);
+  try {
+    db.exec('CREATE TABLE messages ('
+      + 'chat_key TEXT, id INTEGER, mid TEXT, ts INTEGER, sender_id TEXT, text TEXT, self INTEGER, state TEXT)');
+  } finally {
+    db.close();
+  }
+  const valid = path.join(root, 'valid-empty.tar.gz');
+  fs.writeFileSync(valid, buildTar([
+    { name: 'config.json', data: '{"server":{"token":"x"}}' },
+    { name: 'messages.sqlite', data: fs.readFileSync(emptyDb) }
+  ]));
+  const validDrill = runOps(['backup', '--drill', '--from', valid, '--no-encrypt', '--data', data]);
+  assert.equal(validDrill.status, 0, validDrill.stdout + validDrill.stderr);
+  assert.match(`${validDrill.stdout}${validDrill.stderr}`, /演练通过/);
 });
 
 test('--include-stack-creds 从部署路径取 snowluma/.env（不是源码父目录）', { skip: skipTar }, (t) => {
@@ -191,9 +243,12 @@ test('备份前发现数据目录仍被实例占用（锁存活）必须中止�
 
 test('恢复会清掉源主机遗留的运行态锁/中断标记', { skip: skipTar }, (t) => {
   const root = tempDir(t);
+  const seed = path.join(root, 'seed');
+  seedDataDir(seed);
   const arch = path.join(root, 'state.tar.gz');
   fs.writeFileSync(arch, buildTar([
     { name: 'config.json', data: '{"server":{"token":"x"}}' },
+    { name: 'messages.sqlite', data: fs.readFileSync(path.join(seed, 'messages.sqlite')) },
     { name: '.auto-update.lock', data: '{"pid":1}' },
     { name: '.deploy-in-progress', data: '{}' },
     { name: '.deploy.lock', type: '5' },

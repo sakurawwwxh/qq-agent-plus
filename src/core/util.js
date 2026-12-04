@@ -129,6 +129,10 @@ export function resolveSelfName(persona = {}, accountNickname = '') {
  */
 export function sanitizeUserText(text) {
   let s = String(text ?? '');
+  // U+2028/U+2029 是 Zl/Zp，不属于下面的 Cf/Cs，但渲染上就是换行：群友用它能把一条消息
+  // 在提示词里拆成两行，伪造下一条发言或 [管理员] 段头（2026-11-29 盲审发现，旧枚举表换
+  // Unicode 类别后把它漏了）。转成空格而不是删掉，避免把前后词粘在一起。
+  s = s.replace(/[\u2028\u2029]/g, ' ');
   // 第一道：剥掉零宽/不可见字符。**按 Unicode 类别来，不要枚举码点** —— 以前只列了
   // \u200b\u200c\u200d\u200e\u200f\u2028\u202f\u2060\u00ad\ufeff，于是 U+061C（阿拉伯字母标记）、
   // U+2066–U+2069（双向隔离）、U+180E、U+034F、U+115F/U+3164/U+FFA0 这些照样能把

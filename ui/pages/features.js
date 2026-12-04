@@ -832,6 +832,8 @@ function renderAssetObservatory() {
         await decideSlangResearch(entry, button.dataset.action);
       } catch (error) {
         alert(`操作失败：${error.message}`);
+      } finally {
+        // 确认框点取消时函数是正常返回（不抛错），catch 不会执行；不 finally 恢复就永远灰着
         button.disabled = false;
       }
     });
@@ -979,7 +981,8 @@ async function loadIncomingFriendRequests(status) {
       } catch (error) {
         const node = $('#friend-feature-state');
         if (node) node.textContent = `审批失败：${error.message}`;
-        button.disabled = false;
+      } finally {
+        button.disabled = false;   // 取消确认时函数正常返回，只有 finally 能恢复
       }
     });
   });
@@ -1055,7 +1058,8 @@ async function loadFriendProposals(status) {
       } catch (error) {
         const node = $('#friend-feature-state');
         if (node) node.textContent = `审批失败：${error.message}`;
-        button.disabled = false;
+      } finally {
+        button.disabled = false;   // 取消确认时函数正常返回，只有 finally 能恢复
       }
     });
   });

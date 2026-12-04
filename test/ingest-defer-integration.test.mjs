@@ -204,6 +204,32 @@ test('合并转发在后台展开并更新正文', { timeout: 10_000 }, async ()
   assert.equal(wakeCalls.length, 1);
 });
 
+test('转发关键词在 200 字展示截断之后，也要按完整正文丢弃', { timeout: 10_000 }, async () => {
+  const storeCfg = getConfig().store;
+  updateConfig({ store: { ...storeCfg, blacklistKeywords: ['广告'] } });
+  try {
+    app.onebot.call = async (action, args) => {
+      assert.equal(action, 'get_forward_msg');
+      assert.equal(args?.id, 'fwd-late-ad');
+      return { messages: [{
+        sender: { nickname: '甲' },
+        message: [
+          { type: 'text', data: { text: `${'正常内容'.repeat(60)}广告加群` } },
+          { type: 'image', data: { file: 'late-ad.jpg', url: 'base64://aGVsbG8=' } }
+        ]
+      }] };
+    };
+    wakeCalls.length = 0;
+    const event = groupEvent([{ type: 'forward', data: { id: 'fwd-late-ad' } }]);
+    await app.onebot.onEvent(event);
+    assert.equal(rowByMid(event.message_id)?.state, 'deferred');
+    await waitFor(() => rowByMid(event.message_id) === null);
+    assert.equal(wakeCalls.length, 0, '命中关键词的消息不能唤醒模型');
+  } finally {
+    updateConfig({ store: { ...getConfig().store, blacklistKeywords: [] } });
+  }
+});
+
 test('转发展开超时：保留占位符并放行，不永久卡住', async () => {
   app.onebot.call = () => new Promise(() => {});
   wakeCalls.length = 0;

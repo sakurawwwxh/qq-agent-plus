@@ -502,14 +502,14 @@ function setStatus(text, { tone = '', busy = false } = {}) {
     ? '<span class="loading-spinner" aria-hidden="true"></span>'
     : tone === 'success'
       ? iconSvg('check', { size: 14, cls: 'plugin-status-ico' })
-      : tone === 'error'
+      : tone === 'error' || tone === 'warning'
         ? iconSvg('alert', { size: 14, cls: 'plugin-status-ico' })
         : '<i class="plugin-status-dot" aria-hidden="true"></i>';
   node.innerHTML = `${icon}<span class="plugin-status-text">${esc(text)}</span>`;
   node.setAttribute('role', 'status');
   node.setAttribute('aria-live', 'polite');
   if (!busy) {
-    const ms = tone === 'error' ? 15000 : (tone === 'success' ? 10000 : 8000);
+    const ms = tone === 'error' || tone === 'warning' ? 15000 : (tone === 'success' ? 10000 : 8000);
     statusTimer = setTimeout(() => {
       if (statusText() !== node) return;
       node.className = 'gm-status plugins-status-bar';
@@ -1358,8 +1358,7 @@ async function refreshPlugins() {
     return state;
   } catch (error) {
     setStatus(`读取插件状态失败：${error?.message || error}`, { tone: 'error' });
-    renderInstalled(null);
-    renderTrust(null);
+    // 保留上一次成功渲染的台账/信任列表：传 null 会走空态，看起来像"插件全没了"。
     return null;
   }
 }
@@ -1590,6 +1589,8 @@ function bindPluginsSection() {
       const secretClear = event.target?.closest?.('[data-pd-secret-clear]');
       if (secretClear) {
         event.preventDefault();
+        // 清除凭据不可逆（Cookie/Token 只能重新扫码/重填）：与卸载同口径先确认。
+        if (!await askForConfirmation('清除这个插件已保存的凭据？清除后需要重新填写或扫码。')) return;
         const block = secretClear.closest?.('[data-pd-settings]');
         await clearPluginSecretField(block?.getAttribute?.('data-pd-settings') || '', secretClear.getAttribute('data-pd-secret-clear') || '');
         return;
@@ -1728,9 +1729,14 @@ function bindPluginsSection() {
       );
       button.disabled = true;
       try {
-        await post('/api/plugins/uninstall', { id, confirm: true, purgeData: purge });
-        setStatus(purge ? `已卸载 ${id}（代码与数据都已删除）` : `已卸载 ${id}（代码已移走，数据保留）`,
-          { tone: 'success' });
+        const result = await post('/api/plugins/uninstall', { id, confirm: true, purgeData: purge });
+        const warning = String(result?.warning || '').trim();
+        if (warning) {
+          setStatus(`已卸载 ${id}，但清理未完成：${warning}`, { tone: 'warning' });
+        } else {
+          setStatus(purge ? `已卸载 ${id}（代码与数据都已删除）` : `已卸载 ${id}（代码已移走，数据保留）`,
+            { tone: 'success' });
+        }
       } catch (error) { setStatus(`卸载失败：${error?.message || error}`, { tone: 'error' }); }
       await refreshPlugins();
       return;

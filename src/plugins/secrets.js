@@ -141,9 +141,39 @@ export function pluginSecretStatus(dataDir, pluginId, fields = []) {
   return { ok: true, configured };
 }
 
-/** 删除某个插件的全部凭据（卸载/重置用）。 */
+/** 删除某个插件的全部凭据（卸载/重置用）。删除失败必须让调用方看见，不能假装清理成功。 */
 export function clearPluginSecrets(dataDir, pluginId) {
-  try { fs.rmSync(secretFile(dataDir, pluginId)); } catch { /* 本来就不存在 */ }
+  try {
+    fs.rmSync(secretFile(dataDir, pluginId));
+  } catch (error) {
+    if (error?.code === 'ENOENT') return;
+    throw fail('E_SECRET_CLEAR', `凭据文件删除失败：${error?.message ?? error}`);
+  }
+}
+
+/** 设置保存前留一份原文件（原始密文，不解密）：普通配置写失败时按字节恢复。 */
+export function snapshotPluginSecrets(dataDir, pluginId) {
+  try {
+    return { existed: true, raw: fs.readFileSync(secretFile(dataDir, pluginId)) };
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { existed: false, raw: null };
+    throw fail('E_SECRET_FILE', `凭据文件读不了：${error?.message ?? error}`);
+  }
+}
+
+/** 回滚到 snapshotPluginSecrets 的快照；原本没有文件就删掉本次新建的。 */
+export function restorePluginSecrets(dataDir, pluginId, snapshot) {
+  if (!snapshot) return;
+  const file = secretFile(dataDir, pluginId);
+  if (!snapshot.existed) {
+    fs.rmSync(file, { force: true });
+    return;
+  }
+  fs.mkdirSync(secretsDir(dataDir), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.rollback.tmp`;
+  fs.writeFileSync(tmp, snapshot.raw, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+  try { fs.chmodSync(file, 0o600); } catch { /* Windows 上 chmod 基本无效，不阻断 */ }
 }
 
 /** manifest 里声明为 secret 的字段名（宿主据此做白名单）。 */

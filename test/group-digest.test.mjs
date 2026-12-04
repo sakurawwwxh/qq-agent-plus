@@ -13,6 +13,7 @@ process.on('exit', () => fs.rmSync(root, { recursive: true, force: true }));
 
 const { GroupDigestManager } = await import('../src/features/group-digest.js');
 const { updateConfig, DEFAULT_CONFIG } = await import('../src/core/config.js');
+const { todayKey } = await import('../src/core/util.js');
 const { ChatStore } = await import('../src/core/store.js');
 const { EffectLedger } = await import('../src/core/effects.js');
 
@@ -129,6 +130,65 @@ test('观察模式挡下的群不记当日完成，恢复后可以补跑', async
   assert.equal(f.stats.sent, 1, '恢复 active 后应补发，而不是被 already-sent-today 跳过');
 });
 
+test('发送前被暂停挡下：自动路径不记完成，安排补跑', async () => {
+  const stateFile = path.join(root, 'group-digest-state.json');
+  fs.rmSync(stateFile, { force: true });
+  const store = new ChatStore(0, { dataDir: fs.mkdtempSync(path.join(root, 'ledger-preflight-')) });
+  let f;
+  try {
+    const ledger = new EffectLedger(store.db);
+    const sender = {
+      sendTextBatch: async () => {
+        throw Object.assign(new Error('Send blocked: observe/paused mode or chat not allowed'), {
+          code: 'SEND_BLOCKED', beforeWrite: true
+        });
+      }
+    };
+    f = fixture({ effects: ledger, sender });
+    const out = await f.manager.runOnce({ skipDone: true });
+    assert.equal(out.results[0].ok, false);
+    const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : null;
+    assert.equal((state?.doneChats || []).includes('group:1'), false, '确定没发出去不能记成今天完成');
+    assert.ok(f.manager.deferTimer, `要安排 30 分钟后的补跑：${JSON.stringify(out)}`);
+  } finally {
+    f?.manager.stop();
+    store.close();
+    fs.rmSync(stateFile, { force: true });
+  }
+});
+
+test('非预期异常也安排补跑：不能把当天日报整天咽掉', async () => {
+  const stateFile = path.join(root, 'group-digest-state.json');
+  fs.rmSync(stateFile, { force: true });
+  const f = fixture({ mode: 'active', allow: ['1'] });
+  try {
+    f.manager.store.recent = () => { throw new Error('sqlite busy: disk image malformed'); };
+    const out = await f.manager.runOnce({ skipDone: true });
+    assert.equal(out.results[0].ok, false);
+    assert.equal(out.results[0].retryable, true, '非预期异常要标成可补跑');
+    assert.ok(f.manager.deferTimer, '要安排 30 分钟后的补跑');
+    const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : null;
+    assert.equal((state?.doneChats || []).includes('group:1'), false, '失败的群不能记成今天完成');
+  } finally {
+    f?.manager.stop();
+    fs.rmSync(stateFile, { force: true });
+  }
+});
+
+test('老状态只有 lastRanDay：自动路径整体跳过，升级当天不重发', async () => {
+  fs.rmSync(path.join(root, 'group-digest-state.json'), { force: true });
+  fs.writeFileSync(path.join(root, 'group-digest-state.json'), JSON.stringify({ lastRanDay: todayKey() }));
+  try {
+    const f = fixture({ mode: 'active', allow: ['1'] });
+    const out = await f.manager.runOnce({ skipDone: true });
+    assert.equal(out.skipped, 'already-sent-today');
+    assert.equal(f.stats.modelCalls, 0, '老状态已表示今天整体跑过，不该再调模型');
+    assert.equal(f.stats.sent, 0, '升级当天不能把已经发过的群再发一遍');
+  } finally {
+    fs.rmSync(path.join(root, 'group-digest-state.json'), { force: true });
+  }
+});
+
 test('关闭群日报后，自动补跑（skipDone）不再发送', async () => {
   const f = fixture({ mode: 'active' });
   updateConfig({
@@ -153,7 +213,88 @@ test('同一天同一个群只发一次（账本按归属日去重）', async ()
 
     const second = await f.manager.runOnce();   // 控制台"立即运行"手点一次
     assert.equal(f.stats.sent, 1, '同一天同一群不能再发一遍');
+    assert.equal(f.stats.modelCalls, 1, '已发送的日报重跑不能先调一遍模型再判 done');
     assert.ok(second.results.some((r) => r.skipped === 'effect-done'));
+  } finally { store.close(); }
+});
+
+test('日报分段部分成功：账本记部分失败，重跑只补失败段且不调模型', async () => {
+  const store = new ChatStore(0, { dataDir: fs.mkdtempSync(path.join(root, 'ledger-partial-')) });
+  try {
+    const ledger = new EffectLedger(store.db);
+    let calls = 0;
+    const batches = [];
+    const sender = {
+      sendTextBatch: async (_chatKey, messages) => {
+        calls += 1;
+        batches.push([...messages]);
+        if (calls === 1) {
+          return {
+            sent: [{ text: messages[0], messageId: 'm1' }],
+            failed: [{ index: 1, text: '后半段没发出去', error: 'boom' }]
+          };
+        }
+        return { sent: [{ text: messages[0], messageId: 'm2' }], failed: [] };
+      }
+    };
+    const f = fixture({ effects: ledger, sender });
+    const first = await f.manager.runOnce();
+    assert.equal(first.results[0].partial, true, '分段只发出第一部分时要如实报部分成功');
+    assert.deepEqual(first.results[0].failedSegments, ['后半段没发出去']);
+    assert.equal(ledger.stats().byState.failed, 1, '部分失败不能记 sent');
+    const key = `digest:group:1:${todayKey()}`;
+    assert.deepEqual(ledger.get('digest', key).detail.failedSegments, ['后半段没发出去']);
+    assert.equal(ledger.get('digest', key).detail.sentSegments[0].messageId, 'm1');
+
+    const second = await f.manager.runOnce();
+    assert.equal(calls, 2, '重跑要补发');
+    assert.deepEqual(batches[1], ['后半段没发出去'], '只补失败段，不能把整份日报再发一遍');
+    assert.equal(f.stats.modelCalls, 1, '重跑失败段不需要重新调模型');
+    assert.equal(ledger.stats().byState.sent, 1);
+    assert.equal(second.results[0].partialRetry, true);
+    assert.deepEqual(ledger.get('digest', key).detail.sentSegments.map((item) => item.messageId), ['m1', 'm2']);
+  } finally { store.close(); }
+});
+
+test('日报部分结果未知：人工强制重试只补剩余段，不重新生成整份', async () => {
+  fs.rmSync(path.join(root, 'group-digest-state.json'), { force: true });
+  const store = new ChatStore(0, { dataDir: fs.mkdtempSync(path.join(root, 'ledger-partial-unknown-')) });
+  try {
+    const ledger = new EffectLedger(store.db);
+    let calls = 0;
+    const batches = [];
+    const sender = {
+      sendTextBatch: async (_chatKey, messages) => {
+        calls += 1;
+        batches.push([...messages]);
+        if (calls === 1) {
+          return {
+            sent: [{ text: messages[0], messageId: 'm1' }],
+            failed: [{ index: 1, text: '结果未知的后半段', error: 'socket timeout' }]
+          };
+        }
+        return { sent: [{ text: messages[0], messageId: 'm2' }], failed: [] };
+      }
+    };
+    const f = fixture({ effects: ledger, sender, storeExtras: { hasUncertainEffects: () => true } });
+    const first = await f.manager.runOnce();
+    assert.equal(first.results[0].uncertain, true);
+    assert.equal(ledger.stats().byState.unknown, 1);
+    const key = `digest:group:1:${todayKey()}`;
+    assert.deepEqual(ledger.get('digest', key).detail.failedSegments, ['结果未知的后半段']);
+    assert.equal(ledger.get('digest', key).detail.sentSegments[0].messageId, 'm1');
+
+    const auto = await f.manager.runOnce({ skipDone: true });
+    assert.equal(auto.results[0].ok, false, '自动补跑不能重发');
+    assert.equal(calls, 1);
+    assert.equal(f.stats.modelCalls, 1);
+
+    const forced = await f.manager.runOnce({ forceUnknown: true });
+    assert.equal(forced.results[0].partialRetry, true, '人工确认后只补剩余段');
+    assert.deepEqual(batches[1], ['结果未知的后半段'], '不能把第一段已经送达的内容再发一遍');
+    assert.equal(f.stats.modelCalls, 1, '补剩余段不需要重新调模型');
+    assert.equal(ledger.stats().byState.sent, 1);
+    assert.deepEqual(ledger.get('digest', key).detail.sentSegments.map((item) => item.messageId), ['m1', 'm2']);
   } finally { store.close(); }
 });
 

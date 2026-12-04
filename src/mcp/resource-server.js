@@ -70,13 +70,40 @@ export function createResourceRegistry({ memory = null, getMemes = null, getRemi
     read: (uri) => {
       const read = readOf.get(String(uri || ''));
       if (!read) return null;
-      const body = read();
-      const text = JSON.stringify(sanitizeDeep(body));
+      const body = sanitizeDeep(read());
+      let text = JSON.stringify(body);
+      if (Buffer.byteLength(text, 'utf8') > MAX_RESOURCE_BYTES) {
+        // 按 UTF-8 字节限流（不是 UTF-16 length）；超限时按条目裁剪，保证返回的仍是
+        // 合法 JSON 并带 truncated 标记。直接 slice 字符串会切坏中文/转义，客户端解析不了。
+        const trimmed = { ...body, truncated: true };
+        const arrays = Object.keys(trimmed)
+          .filter((key) => Array.isArray(trimmed[key]))
+          .sort((a, b) => Buffer.byteLength(JSON.stringify(body[b] || [])) - Buffer.byteLength(JSON.stringify(body[a] || [])));
+        for (const key of arrays) {
+          const original = trimmed[key];
+          trimmed[`${key}Total`] = original.length;
+          let lo = 0;
+          let hi = original.length;
+          while (lo < hi) {
+            const mid = Math.ceil((lo + hi) / 2);
+            trimmed[key] = original.slice(0, mid);
+            if (Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= MAX_RESOURCE_BYTES) lo = mid;
+            else hi = mid - 1;
+          }
+          trimmed[key] = original.slice(0, lo);
+          if (Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= MAX_RESOURCE_BYTES) break;
+        }
+        text = JSON.stringify(trimmed);
+        // 没有可裁剪的数组 / 单条本身就超限：退回一个合法的极小对象，别把坏 JSON 发出去。
+        if (Buffer.byteLength(text, 'utf8') > MAX_RESOURCE_BYTES) {
+          text = JSON.stringify({ truncated: true, note: 'resource too large' });
+        }
+      }
       return {
         contents: [{
           uri: String(uri),
           mimeType: 'application/json',
-          text: text.length > MAX_RESOURCE_BYTES ? `${text.slice(0, MAX_RESOURCE_BYTES)}…(截断)` : text
+          text
         }]
       };
     }

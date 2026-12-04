@@ -84,6 +84,22 @@ test('getChatMeta 的最新消息查询有 (chat_key, ts) 索引', () => {
     const names = store.db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all()
       .map((row) => row.name);
     assert.ok(names.includes('messages_chat_ts'), '按 ts 取最新一条不能再全表排序');
+    assert.ok(names.includes('messages_self_latest'), '机器人自己发的话稀疏，lastSelfMessageAt 要有 partial 索引');
+  } finally {
+    store.close();
+  }
+});
+
+test('lastMessageTs/countSince：只取时间/只计数，不加载正文', () => {
+  const store = new ChatStore(0, { dataDir: dir, filename: 'meta-agg.sqlite' });
+  try {
+    store.appendIncoming('group:2', { mid: 'a', ts: 1000, senderId: '1', senderName: 'a', text: 'x' });
+    store.appendIncoming('group:2', { mid: 'b', ts: 2000, senderId: '1', senderName: 'a', text: 'y' });
+    assert.equal(store.lastMessageTs('group:2'), 2000);
+    assert.equal(store.countSince('group:2', 1500), 1);
+    assert.equal(store.countSince('group:2', 0), 2);
+    assert.equal(store.countSince('group:2', 2000), 1, 'ts 恰好等于边界也要算进去（>=）');
+    assert.equal(store.lastMessageTs('group:none'), 0, '空会话返回 0，由调用方决定默认值');
   } finally {
     store.close();
   }

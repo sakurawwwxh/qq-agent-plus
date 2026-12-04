@@ -85,7 +85,7 @@ async function makeFakes(t, { wsReplyDelayMs = 0, wsStatus = 'ok', holdActions =
     req.on('end', () => {
       httpRequests.push({ path: String(req.url || ''), body: Buffer.concat(chunks).toString('utf8') });
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { via: 'http', path: req.url } }));
+      res.end(JSON.stringify({ status: 'ok', retcode: 0, data: { via: 'http', path: req.url, message_id: 1 } }));
     });
   });
   await new Promise((r) => httpServer.listen(0, '127.0.0.1', r));

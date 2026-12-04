@@ -2212,6 +2212,9 @@ html[data-glass='liquid'] .chat-item.selected { padding-left: 17px; }
   gap: 12px;
   margin-bottom: 14px;
 }
+/* 通用 .muted 的取色规则在布局重排时被移除了，控制页的说明文字因此和正文同色，
+   层级看不出来；这里按本页范围补回（不动其它页面的既有观感）。 */
+.control-pane .muted { color: var(--muted); }
 .control-head h2 { margin: 0 0 3px; font-size: var(--fs-xl); }
 .control-head span { font-size: var(--fs-xs); }
 .control-service-grid {
@@ -2221,6 +2224,12 @@ html[data-glass='liquid'] .chat-item.selected { padding-left: 17px; }
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 9px;
   margin-bottom: 16px;
+}
+/* 5 个入口、auto-fit 220px：内容列 907–1135px 时只排得下 4 列，第 5 张会掉到第二行
+   成孤卡（1280 笔记本正好落在这档）。这一段固定 3 列（3+2）；内容列到 1136px 后
+   auto-fit 恢复 5 列一排排满。 */
+@media (min-width: 1180px) and (max-width: 1475px) {
+  .control-service-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 .control-service {
   display: grid;
@@ -2320,22 +2329,6 @@ html[data-glass='liquid'] .chat-item.selected { padding-left: 17px; }
 .control-result { min-height: 18px; margin-top: 8px; font-size: var(--fs-xs); }
 .control-result.success { color: var(--green); }
 .control-result.error { color: var(--red); }
-.update-deploy-summary {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  margin-top: 12px;
-  border-top: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
-  /* 四格各自有 --bg-2 底色：不给外层圆角就是一条方角白条，与旁边的圆角卡片同屏很扎眼 */
-  border-radius: var(--r-card);
-  overflow: hidden;
-}
-.update-deploy-summary > div { min-width: 0; padding: 12px 14px; }
-.update-deploy-summary > div + div { border-left: 1px solid var(--border); }
-.update-deploy-summary span,
-.update-deploy-summary strong { display: block; overflow-wrap: anywhere; }
-.update-deploy-summary span { color: var(--muted); font-size: var(--fs-2xs); }
-.update-deploy-summary strong { margin-top: 4px; font-family: var(--mono); font-size: var(--fs-xs); }
 /* 更新进度行：更新在跑时显示当前阶段与已耗时，避免"点了立即更新没反应"的观感 */
 .update-deploy-progress {
   display: flex; align-items: center; gap: 8px;
@@ -2364,9 +2357,6 @@ html[data-glass='liquid'] .chat-item.selected { padding-left: 17px; }
   .control-pane { padding: 16px; }
   .control-service-grid { grid-template-columns: 1fr; }
   .control-password-form { grid-template-columns: 1fr; }
-  .update-deploy-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .update-deploy-summary > div:nth-child(3) { border-left: 0; border-top: 1px solid var(--border); }
-  .update-deploy-summary > div:nth-child(4) { border-top: 1px solid var(--border); }
   .update-deploy-settings { grid-template-columns: 1fr; }
   .control-section-title {
     align-items: stretch;
@@ -2464,6 +2454,14 @@ html[data-glass='liquid'] .chat-item.selected { padding-left: 17px; }
 .asset-kinds button.active { background: var(--active); color: var(--accent); }
 .asset-search { display: flex; gap: 6px; min-width: 0; }
 .asset-search input { width: min(240px, 32vw); }
+/* 601–760px：标题块 + 两个按钮 + 搜索框横排会顶出卡片（700px 实测搜索按钮被裁掉），
+   这一档把操作区折成两行；≤600px 仍走下面现有的整列堆叠。 */
+@media (min-width: 601px) and (max-width: 760px) {
+  .asset-toolbar { flex-direction: column; align-items: stretch; }
+  .asset-toolbar-actions { flex-wrap: wrap; justify-content: flex-start; }
+  .asset-toolbar-actions .asset-search { flex: 1 1 100%; }
+  .asset-search input { flex: 1; width: auto; min-width: 0; }
+}
 .sticker-batch-list { display: grid; gap: 12px; max-height: 58vh; overflow: auto; margin-top: 12px; }
 .sticker-batch-progress { display: grid; gap: 6px; position: sticky; top: 0; z-index: 2; padding: 8px 0; background: var(--bg-2); }
 .sticker-batch-progress progress, .sticker-bulk-toolbar progress { width: 100%; min-height: 10px; accent-color: var(--accent); }
@@ -2592,7 +2590,7 @@ html[data-glass='liquid'] .chat-item.selected { padding-left: 17px; }
 
 @media (max-width: 600px) {
   .asset-head { flex-wrap: wrap; }
-  .asset-head-actions { width: 100%; }
+  .asset-head-actions { width: 100%; flex-wrap: wrap; }
   .asset-toolbar-actions { width: 100%; align-items: stretch; flex-direction: column; }
   .asset-toolbar-actions .asset-search { width: 100%; }
   .asset-actions { justify-content: flex-start; }
@@ -2601,7 +2599,7 @@ html[data-glass='liquid'] .chat-item.selected { padding-left: 17px; }
 .usage-wrap { max-width: 940px; margin: 0 auto; }
 .usage-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; gap: 12px; flex-wrap: wrap; }
 .usage-head h2 { font-size: var(--fs-xl); font-weight: 600; }
-.usage-days { display: flex; gap: 6px; }
+.usage-days { display: flex; gap: 6px; flex-wrap: wrap; }
 /* 五张统计卡片固定一行排开（估算成本 / 调用 / 搜索 / 输入 / 缓存命中率）。
    minmax(0,1fr) 防止长数字把列撑爆；曾经第一张跨两列、五张卡占两行，
    空间利用率低，已按需求改为一行。 */
@@ -3795,6 +3793,13 @@ input[type=checkbox], input[type=radio] {
 }
 .update-deploy-summary span { font-size: var(--fs-xs); color: var(--muted); }
 .update-deploy-summary strong { font-family: var(--mono); font-size: var(--fs-md); font-weight: 600; }
+.update-deploy-summary span,
+.update-deploy-summary strong { overflow-wrap: anywhere; }
+/* 这一节排在文件后部，会盖掉前面 @media（max-width:600px）里的 2×2：窄屏在这里再声明一次，
+   四格按两行两列排，不再一列拉到底。 */
+@media (max-width: 600px) {
+  .update-deploy-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 
 /* ── 区块标题与说明 ── */
 .control-section-title h3 { font-size: var(--fs-lg); font-weight: 650; letter-spacing: .2px; }
@@ -3805,8 +3810,10 @@ input[type=checkbox], input[type=radio] {
 
 /* ── 操作条：按钮成组出现时统一间距与对齐 ── */
 .settings-actions { gap: 10px; margin: 16px 0; }
-.control-password-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 300px)); gap: 12px 16px; align-items: end; }
-.control-key-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 300px)); gap: 12px 16px; align-items: end; }
+/* .control-key-row 是整行按钮（名称 / 操作两列），不是表单网格；这里曾有一条把它改成
+   auto-fit 表单列的规则，导致「管理」停在一行三分之一处、右边空一大片。
+   .control-password-form 同理：它在控制页已有专用规则（三格密钥 + 提交按钮），
+   这里不要再叠一条 auto-fit（max 300px 会把轨道数压成 2，确认框和按钮被迫换行）。 */
 
 /* ── 登录对话框 ── */
 #console-login { border: 1px solid var(--border); border-radius: var(--r-xl); padding: 22px 24px; background: var(--bg-2); box-shadow: var(--shadow-lg); }
@@ -3857,6 +3864,14 @@ body, #sidebar, #topbar, #tabs, .view, .list-pane, .detail-pane, .chat-item, .se
 }
 @media (max-width: 760px) {
   .top-status > .muted { max-width: 42vw; }
+}
+
+/* 窄屏恢复换成多行：上面"锁死 54px + 不换行"是为宽屏防跳动写的，在 390px 宽会把四个状态
+   全裁成 OneB…/模型…/今日…/搜…；移动端顶栏本来就是堆叠布局，变高不会挡住内容。 */
+@media (max-width: 760px) {
+  #topbar { height: auto; flex-wrap: wrap; overflow: visible; }
+  .top-status { flex-wrap: wrap; justify-content: flex-start; overflow: visible; }
+  .top-status > .muted { max-width: 100%; flex: 0 1 auto; }
 }
 
 /* ── 发现新版本弹窗 ── */
@@ -5444,6 +5459,13 @@ html[data-motion='reduced'] .view.active { animation-duration: .01ms; }
     scrollbar-width: none;
   }
   #tabs::-webkit-scrollbar { display: none; }
+  /* 页签条两端留出与渐隐同宽的空位：首尾页签滚到端点时整块都在渐隐区外，
+     中间被截断的相邻页签则淡出，不再露出半截文字（如「花费与 token」只剩 "ken"）。 */
+  #tabs::before, #tabs::after { content: ''; flex: 0 0 16px; }
+  #tabs {
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
+    mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
+  }
   .tab { width: auto; flex-shrink: 0; }
   .side-foot { margin-top: 0; padding-top: 4px; border-top: 0; }
   /* 窄屏这一条横着铺满整屏：不给下拉框限宽的话它会拉成几百像素宽（里面只有"观察/启用"两个字） */
@@ -5888,6 +5910,15 @@ html[data-glass='liquid'] .list-pane::after {
   html[data-glass='liquid'] .plugins-pane,
   html[data-glass='liquid'] .detail-pane,
   html[data-glass='liquid'] #view-settings .settings-pane { padding-top: 88px; }
+  /* 横幅本身（margin-top 72px）已经把顶栏让出的空间占了；再叠 88px 会在横幅与正文之间
+     空出一大块（1280 实测约 100px）。仅横幅可见时把正文顶部间距恢复到常规值。 */
+  html[data-glass='liquid'] #banner:not(.hidden) + #layout .overview-pane,
+  html[data-glass='liquid'] #banner:not(.hidden) + #layout .control-pane,
+  html[data-glass='liquid'] #banner:not(.hidden) + #layout .asset-pane,
+  html[data-glass='liquid'] #banner:not(.hidden) + #layout .usage-pane,
+  html[data-glass='liquid'] #banner:not(.hidden) + #layout .plugins-pane,
+  html[data-glass='liquid'] #banner:not(.hidden) + #layout .detail-pane,
+  html[data-glass='liquid'] #banner:not(.hidden) + #layout #view-settings .settings-pane { padding-top: 22px; }
   /* 顶栏脱离流后，横幅会顶到 workspace 的最上沿、右半截被顶栏盖住 —— 让它从顶栏下面开始 */
   html[data-glass='liquid'] #banner:not(.hidden) { margin-top: 72px; }
 }
@@ -6603,6 +6634,11 @@ html[data-motion='off'] .chat-item.leaving { animation: none; }
   background: color-mix(in srgb, var(--red) 7%, var(--bg-2));
 }
 .plugins-status-bar.is-error .plugin-status-ico { color: var(--red); }
+.plugins-status-bar.is-warning {
+  border-color: color-mix(in srgb, var(--orange) 38%, var(--border));
+  background: color-mix(in srgb, var(--orange) 9%, var(--bg-2));
+}
+.plugins-status-bar.is-warning .plugin-status-ico { color: var(--orange); }
 [data-glass] .plugins-status-bar {
   background: var(--glass-fill, var(--bg-2));
   border-color: var(--glass-edge, var(--border));

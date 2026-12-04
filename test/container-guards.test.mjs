@@ -178,3 +178,58 @@ test('owner 通知通道支持完整 OneBot URL（容器内 snowluma:3000）', a
   assert.equal(calls[0].url, 'http://snowluma:3000/send_private_msg');
   assert.equal(calls[0].options.headers.authorization, 'Bearer secret');
 });
+
+test('owner 通知：没有 status 的 retcode 失败要判失败（不能 fail-open）', async () => {
+  const result = await sendOwnerText({
+    ownerUin: '123456',
+    text: 'hi',
+    fetchImpl: async () => ({
+      ok: true, status: 200,
+      text: async () => JSON.stringify({ retcode: 120, wording: '账号被禁言' })
+    })
+  });
+  assert.equal(result.ok, false, 'status 缺失时 retcode 非 0 仍必须是失败');
+  assert.match(result.detail, /120/);
+});
+
+test('owner 通知：status=async 视为协议端已受理', async () => {
+  const result = await sendOwnerText({
+    ownerUin: '123456',
+    text: 'hi',
+    fetchImpl: async () => ({
+      ok: true, status: 200,
+      text: async () => JSON.stringify({ status: 'async', retcode: 0 })
+    })
+  });
+  assert.equal(result.ok, true, 'async 不是失败，否则健康告警会每 5 分钟重发');
+});
+
+test('owner 通知：空响应/HTML/空 JSON 都不能当成已送达', async () => {
+  const cases = [
+    ['空响应', ''],
+    ['HTML 错误页', '<html><body>502 Bad Gateway</body></html>'],
+    ['空 JSON', '{}']
+  ];
+  for (const [label, body] of cases) {
+    const result = await sendOwnerText({
+      ownerUin: '123456',
+      text: 'hi',
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => body })
+    });
+    assert.equal(result.ok, false, label + ' 必须判失败');
+    assert.ok(result.detail, label + ' 要带失败原因');
+  }
+});
+
+test('owner 通知：status=ok 但 retcode 非 0 仍要判失败', async () => {
+  const result = await sendOwnerText({
+    ownerUin: '123456',
+    text: 'hi',
+    fetchImpl: async () => ({
+      ok: true, status: 200,
+      text: async () => JSON.stringify({ status: 'ok', retcode: 120 })
+    })
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.detail, /120/);
+});

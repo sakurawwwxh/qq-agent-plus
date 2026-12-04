@@ -3,7 +3,7 @@
 ## 自动化到哪一层（2026-10 更新）
 
 - **真浏览器**：`npm run test:browser`（Playwright + 真 Chromium，CI 有独立 `browser` job）。
-  起真实控制台服务，覆盖：登录（错/对/`?token=`）、15 个页签切换 + console error/pageerror、
+  起真实控制台服务，覆盖：登录（错/对/`#token=`）、15 个页签切换 + console error/pageerror、
   设置保存、好友保存、插件待批审批、390×844 窄屏横向溢出。
 - **vm / happy-dom**：`test/render-test.mjs`、`test/scroll-test.mjs`、`test/usage-e2e.mjs`、
   `test/ui-smoke.test.mjs`、`test/ui-module-graph.test.mjs`、`test/ui-real-modules.test.mjs`、

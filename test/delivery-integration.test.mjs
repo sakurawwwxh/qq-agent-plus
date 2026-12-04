@@ -385,4 +385,103 @@ it('classifies a parsed OneBot retcode as failed but keeps malformed responses u
     client.call('send_group_msg', { group_id: 1, message: [] }),
     (error) => error instanceof OneBotActionError && error.outcome === 'unknown'
   );
+
+  // 空对象/空数组、字段类型错误、status/retcode 矛盾、无 status 的 retcode:0、
+  // 发送成功但 message_id 缺失或不是有效非零整数：都必须 unknown。
+  for (const body of [
+    {}, [],
+    { retcode: '' },
+    { retcode: false },
+    { status: 'ok', retcode: 100 },
+    { status: 'failed', retcode: 1 },
+    { status: 'ok', retcode: 0, data: {} },
+    { retcode: 0 },
+    { retcode: 0, data: { message_id: false } },
+    { retcode: 0, data: { message_id: 'false' } },
+    { status: 'ok', retcode: 0, data: { message_id: 0 } },
+    { status: 'ok', retcode: 0, data: { message_id: '0' } },
+    { status: 'ok', retcode: 0, data: { message_id: '-0' } },
+    { status: 'ok', retcode: 0, data: { message_id: '9007199254740993' } },
+    { retcode: 0, data: { message_id: '9007199254740993' } },
+    { retcode: 0, data: { message_id: Number.MAX_SAFE_INTEGER + 1 } },
+    { status: 'ok', retcode: 0, data: { message_id: 'abc' } }
+  ]) {
+    globalThis.fetch = async () => Response.json(body);
+    await assert.rejects(
+      client.call('send_group_msg', { group_id: 1, message: [] }),
+      (error) => error instanceof OneBotActionError && error.outcome === 'unknown',
+      JSON.stringify(body)
+    );
+  }
+
+  // 只回 retcode:0 的适配器也能成功；QQ 消息 id 是有符号 int32，负数同样合法。
+  for (const messageId of [123, '456', -57, '-58']) {
+    globalThis.fetch = async () => Response.json({ retcode: 0, data: { message_id: messageId } });
+    const data = await client.call('send_group_msg', { group_id: 1, message: [] });
+    assert.equal(data.message_id, messageId);
+  }
+
+  // status:'async' 是已受理、最终结果未知：不是矛盾回执，也不能当已送达。
+  for (const retcode of [1, 0]) {
+    globalThis.fetch = async () => Response.json({ status: 'async', retcode });
+    await assert.rejects(
+      client.call('send_group_msg', { group_id: 1, message: [] }),
+      (error) => error instanceof OneBotActionError
+        && error.outcome === 'unknown'
+        && /异步|受理/.test(error.message)
+        && !/回执无效/.test(error.message),
+      `async retcode=${retcode}`
+    );
+  }
+
+  // 只回 retcode 的适配器：retcode=1 也是异步受理，不能判成确定失败去重试。
+  globalThis.fetch = async () => Response.json({ retcode: 1 });
+  await assert.rejects(
+    client.call('send_group_msg', { group_id: 1, message: [] }),
+    (error) => error instanceof OneBotActionError
+      && error.outcome === 'unknown'
+      && /异步|受理/.test(error.message)
+  );
+
+  // 预检漏掉禁言时，协议端 retcode 120 也要能被工具层识别成发送前闸门。
+  globalThis.fetch = async () => Response.json({ status: 'failed', retcode: 120, wording: '群禁言' });
+  await assert.rejects(
+    client.call('send_group_msg', { group_id: 1, message: [] }),
+    (error) => error instanceof OneBotActionError
+      && error.outcome === 'failed'
+      && error.retcode === 120
+      && error.code === 'GROUP_MUTED'
+  );
+});
+
+it('同 run 的并发批次：第一批变 unknown 后，已入队的第二批不能继续发', async (t) => {
+  const cfg = structuredClone(DEFAULT_CONFIG);
+  cfg.runtime.mode = 'active';
+  cfg.allow.groups = ['1'];
+  cfg.api.model = 'test';
+  cfg.api.baseUrl = 'https://model.invalid';
+  setRuntimeConfig(cfg);
+  const sub = fs.mkdtempSync(path.join(dir, 'concurrent-'));
+  const store = new ChatStore(0, { dataDir: sub });
+  let release = null;
+  let sends = 0;
+  const onebot = {
+    getGroupInfo: async () => ({ group_name: 'test' }),
+    sendText: async () => {
+      sends += 1;
+      await new Promise((resolve, reject) => { release = { resolve, reject }; });
+    }
+  };
+  const sender = new SendQueue({ store, onebot });
+  t.after(() => { store.close(); rmDirBestEffort(sub); });
+  const p1 = sender.sendTextBatch('group:1', ['one'], { runId: 'run-concurrent' }).catch((e) => e);
+  const p2 = sender.sendTextBatch('group:1', ['two'], { runId: 'run-concurrent' }).catch((e) => e);
+  for (let i = 0; i < 100 && !release; i += 1) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(sends, 1, '第一批应先进入发送');
+  release.reject(Object.assign(new Error('socket timeout'), { outcome: 'unknown' }));
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.ok(r1 instanceof Error, '第一批超时要报错');
+  assert.ok(r2 instanceof Error, '第二批不能悄悄发成功');
+  assert.match(String(r2.message), /uncertain/i);
+  assert.equal(sends, 1, 'unknown 之后同 run 的第二批必须被拦下');
 });

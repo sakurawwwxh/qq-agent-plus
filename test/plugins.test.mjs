@@ -551,6 +551,9 @@ test('控制台接线：路由的守卫与设置页的分区都在（锚点）',
   assert.ok(page.includes("error?.code === 'E_UPGRADE_CONFIRM'"), '要认出升级确认错误');
   assert.ok(page.includes('postPluginInstall'), '文件/URL 安装要走二次确认封装');
   assert.match(page, /expectedDiffHash:\s*diff\.diffHash/, '确认后要带服务端给的 diffHash 重试');
+  assert.ok(page.includes('result?.warning'), '卸载返回的清理警告要被前端读取');
+  assert.ok(page.includes("tone: 'warning'"), '清理未完成不能继续显示成功态');
+  assert.ok(css.includes('.plugins-status-bar.is-warning'), '警告状态要有自己的样式，不能落回成功绿');
   const html = fs.readFileSync(path.join(process.cwd(), 'ui', 'index.html'), 'utf8');
   assert.ok(html.includes('/pages/plugins.js'), '新页面模块要在 index.html 里加载');
 });

@@ -100,7 +100,10 @@ function updateFile(file) {
   config.networks = networks;
 
   if (fs.existsSync(file)) {
-    fs.copyFileSync(file, `${file}.bak`);
+    const backup = `${file}.bak`;
+    fs.copyFileSync(file, backup);
+    // 协议端常见 0644；备份里是上一次的 accessToken，权限必须跟着收紧（2026-11-29 盲审）。
+    try { fs.chmodSync(backup, 0o600); } catch { /* 某些文件系统不支持，主文件仍会收紧 */ }
   }
   const temp = `${file}.tmp-${process.pid}`;
   fs.writeFileSync(temp, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });

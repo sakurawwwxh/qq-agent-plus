@@ -4,7 +4,7 @@
 'use strict';
 
 
-import { refreshStatus, renderSettings } from '../app.js';
+import { refreshStatus, renderSettings, invalidateConfigLoads } from '../app.js';
 import { api } from '../core/api.js';
 import { MOMENT_STATUS_LABELS, QZONE_ACTION_LABELS, QZONE_RUN_LABELS } from '../core/constants.js';
 import {
@@ -136,7 +136,8 @@ async function launchExperimentalFeature(feature) {
       method: 'POST',
       body: JSON.stringify(experimentalFeatureLaunchPatch(state.config, feature, ownerUin))
     });
-    state.config = response.config;
+    invalidateConfigLoads();
+    state.config = response.config || await api('/api/config');
     syncGraduatedFeatureNavigation(state.config);
     renderSettings();
     const currentResult = $('#experiment-launch-result');
@@ -176,7 +177,9 @@ async function cancelLivingMemoryGraduation() {
       method: 'POST',
       body: JSON.stringify({ livingMemory: { enabled: false, graduated: false } })
     });
-    state.config = response.config || state.config;
+    // 置作废任何还在飞的设置页加载，防止旧配置晚回来把“固化上线”又盖回“取消固化”。
+    invalidateConfigLoads();
+    state.config = response.config || await api('/api/config');
     syncGraduatedFeatureNavigation(state.config);
     renderSettings();
     const current = $('#experiment-launch-result');
@@ -804,9 +807,10 @@ function bindAdminBriefingRunButton() {
   button.dataset.bound = '1';
   button.addEventListener('click', async () => {
     const out = $('#briefing-run-result');
+    if (!await askForConfirmation('立即试跑管理员早报？会给管理员发一条私聊消息，重复点击可能重复发送。')) return;
     if (out) out.textContent = '生成中…（先保存设置再试跑）';
     try {
-      const r = await api('/api/admin-briefing/run', { method: 'POST' });
+      const r = await api('/api/admin-briefing/run', { method: 'POST', body: JSON.stringify({ confirm: true }) });
       const skipped = {
         'no-admin': '未配置管理员 QQ（设置 → 管理员）',
         'no-groups': '没有可运行的白名单群',

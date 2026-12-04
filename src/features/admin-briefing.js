@@ -166,8 +166,13 @@ export class AdminBriefingManager {
     const todayOccurrence = todayKey(at) === todayKey(this.now()) ? at : at - 24 * 60 * 60 * 1000;
     if (startupCatchup && this.now() >= todayOccurrence && !this.#todayDone()) {
       this.log('[admin-briefing] 今天的计划时刻已过且还没发，立即补跑一次');
-      withTrace(newTraceId(), () => this.runOnce({ skipDone: true }))
+      const kick = () => withTrace(newTraceId(), () => this.runOnce({ skipDone: true }))
         .catch((error) => this.log('[admin-briefing] 补跑出错:', error));
+      // 在途那轮会被 stop() 判废，但 running 还没清（模型调用可能几十秒）：等它收尾后再补，
+      // 直接调 runOnce 会被 already-running 吞掉，导致当天早报永久不发（2026-11-29 盲审）。
+      // finally 产出的新 promise 必须自己兜住：原任务 reject 时不能变成未处理拒绝。
+      if (this.running && this.runTask) this.runTask.finally(kick).catch(() => {});
+      else kick();
     }
     const wait = Math.max(1000, at - this.now());
     this.timer = setTimeout(() => {
@@ -219,9 +224,13 @@ export class AdminBriefingManager {
 
   /** 配置里的群优先；留空 = 所有当前可运行的白名单群。 */
   #groupKeys(cfg) {
-    const keys = cfg.chats.length
+    const configured = cfg.chats.length
       ? cfg.chats.map((id) => `group:${id}`)
       : idList(getConfig().allow?.groups).map((id) => `group:${id}`);
+    // allowAllWhenEmpty 时 allow.groups 是空的，但所有已入库群都算可运行：补进来再统一过 canRun。
+    const keys = !configured.length && !cfg.chats.length && getConfig().allowAllWhenEmpty === true
+      ? (this.store.listChats?.() || []).filter((key) => key.startsWith('group:'))
+      : configured;
     return [...new Set(keys)].filter((key) => canRun(key));
   }
 

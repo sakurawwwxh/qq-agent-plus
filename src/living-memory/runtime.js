@@ -626,6 +626,12 @@ export class LivingMemoryRuntime {
 
   stop() {
     this.stopped = true;
+    const pendingTurns = [...this.pending.values()].reduce((sum, batch) => sum + batch.length, 0);
+    if (pendingTurns) {
+      // 未成批的采集没有可靠落盘队列：停机时只能丢弃（原始回合仍在 turns 表，但不会重放）。
+      // 至少把丢了多少写进日志，避免"重启后记忆少了"完全无迹可查。2026-11-30 复审 P2。
+      this.log(`[living-memory] 停机：${this.pending.size} 个会话还有 ${pendingTurns} 条未成批采集未提炼`);
+    }
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     this.pending.clear();

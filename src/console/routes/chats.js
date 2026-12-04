@@ -4,7 +4,7 @@
 // 注意路由注册顺序：本模块整体替换原 app.js 中同一位置的连续块，顺序与快照一致。
 import { conversationConfigForChat } from '../../core/config.js';
 import { assertCanSend } from '../../core/access.js';
-import { textWithQuote } from '../../core/util.js';
+import { textWithQuote, safeSlice } from '../../core/util.js';
 
 export function registerChatRoutes(router, deps = {}) {
   const json = deps.json;
@@ -20,9 +20,11 @@ export function registerChatRoutes(router, deps = {}) {
   const adminBriefing = deps.adminBriefing;
   const getIncidentPilot = deps.getIncidentPilot;
   const getSlangPilot = deps.getSlangPilot;
+  const auditWrite = deps.auditWrite;
   if (!router || !json || !readBody || !emit || !log || !store || !orchestrator || !sender
-    || !onebot || !updateConfig || !groupDigest || !adminBriefing || !getIncidentPilot || !getSlangPilot) {
-    throw new Error('registerChatRoutes 需要 router/json/readBody/emit/log/store/orchestrator/sender/onebot/updateConfig/管理器/getter');
+    || !onebot || !updateConfig || !groupDigest || !adminBriefing || !getIncidentPilot || !getSlangPilot
+    || !auditWrite) {
+    throw new Error('registerChatRoutes 需要 router/json/readBody/emit/log/store/orchestrator/sender/onebot/updateConfig/管理器/getter/auditWrite');
   }
 
   router.add('POST', '/api/runtime', async (req, res) => {
@@ -41,6 +43,7 @@ export function registerChatRoutes(router, deps = {}) {
     groupDigest.reconfigure();
     adminBriefing.reconfigure();
     if (body.mode === 'active') getSlangPilot()?.resumeQueued();
+    auditWrite('runtime.mode', '', { req, after: { mode: body.mode, skipBacklog: body.skipBacklog === true } });
     emit('status', { mode: body.mode });
     return json(res, 200, { ok: true, mode: body.mode });
   });
@@ -56,6 +59,10 @@ export function registerChatRoutes(router, deps = {}) {
       return json(res, 409, { error: '该会话正在运行，等本轮结束后再核对' });
     }
     const count = params[3] === 'retry-failed' ? store.retryFailed(key) : store.resolveHeld(key);
+    // 人工重发 / 清掉"结果未知"证据都是关键外发动作：与 outbox 同语义接口一样留审计。
+    auditWrite(params[3] === 'retry-failed' ? 'chat.retry-failed' : 'chat.resolve-held', key, {
+      req, count
+    });
     emit('chat-update', key);
     return json(res, 200, { ok: true, count });
   });
@@ -99,12 +106,17 @@ export function registerChatRoutes(router, deps = {}) {
     const decision = orchestrator.enforceChatControl(key);
     let backlog = { action: 'keep', marked: 0, kept: store.unreadCount(key) };
     if (decision.allowed && body.backlogAction === 'discard') {
-      backlog = { action: 'discard', marked: store.markAllRead(key), kept: 0 };
+      // 丢弃积压要连在途 deferred 一起收口：只标 pending 的话，富化完成后它会重新变回
+      // pending，机器人仍会回复"已被丢弃"的旧消息（2026-11-29 盲审）。
+      backlog = { action: 'discard', marked: store.markAllRead(key, { includeDeferred: true }), kept: 0 };
     } else if (decision.allowed && body.backlogAction === 'recent') {
       backlog = { action: 'recent', ...store.keepLatestPending(key) };
       if (backlog.kept > 0) orchestrator.scheduleWake(key, 0);
     }
     emit('chat-update', key);
+    auditWrite('chat.runtime-control', key, {
+      req, after: { mode: body.mode, backlog: backlog.action, marked: backlog.marked }
+    });
     return json(res, 200, { ok: true, control, decision, backlog });
   });
   router.add('GET', /^\/api\/chats\/(group|private)_(\d+)\/messages$/, async (req, res, params, url) => {
@@ -142,9 +154,13 @@ export function registerChatRoutes(router, deps = {}) {
     const format = String(url.searchParams.get('format') || 'jsonl').toLowerCase() === 'csv' ? 'csv' : 'jsonl';
     const safeName = chatKey.replace(':', '_');
     const MAX_ROWS = 200000;
+    // 超过上限时文件名带 -partial、响应头给总数：以前静默截断，用户拿到的"全量"缺尾段却看不出来。
+    const totalRows = Number(store.getChatMeta?.(chatKey)?.total) || 0;
+    const truncated = totalRows > MAX_ROWS;
     res.writeHead(200, {
       'content-type': format === 'csv' ? 'text/csv; charset=utf-8' : 'application/x-ndjson; charset=utf-8',
-      'content-disposition': `attachment; filename="${safeName}.${format}"`,
+      'content-disposition': `attachment; filename="${safeName}${truncated ? '-partial' : ''}.${format}"`,
+      ...(truncated ? { 'x-export-truncated': '1', 'x-export-total': String(totalRows) } : {}),
       'cache-control': 'no-store'
     });
     // 背压：大导出最多 20 万行，忽略 write 返回值会把剩余内容全缓存在进程内、
@@ -206,6 +222,8 @@ export function registerChatRoutes(router, deps = {}) {
       }
     } catch (error) {
       log(`[export] ${chatKey} ${format} 中断：${String(error?.message ?? error)}`);
+      // 响应头已经发出，不能只 return：客户端会一直等一个永不结束的下载。显式断开让它失败。
+      try { res.destroy(); } catch { /* 已断开 */ }
       return;
     }
     log(`[export] ${chatKey} ${format} ${wrote} 条`);
@@ -224,7 +242,10 @@ export function registerChatRoutes(router, deps = {}) {
   });
   router.add('POST', /^\/api\/chats\/(group|private)_(\d+)\/wake$/, async (req, res, params) => {
     const chatKey = `${params[1]}:${params[2]}`;
-    const result = orchestrator.requestManualWake(chatKey);
+    // 可选的唤醒提示：控制台想让它重看某条消息/执行某个动作时用，走正常提示词与发送链路。
+    const body = await readBody(req).catch(() => ({}));
+    const wakeNote = safeSlice(String(body?.wakeNote ?? '').trim(), 600);
+    const result = orchestrator.requestManualWake(chatKey, wakeNote ? { wakeNote } : {});
     return json(res, result.ok ? 202 : 409, result);
   });
   router.add('GET', /^\/api\/chats\/(group|private)_(\d+)\/thread$/, async (req, res, params) => {
@@ -254,15 +275,22 @@ export function registerChatRoutes(router, deps = {}) {
         return json(res, 409, { error: decision.reason || '该会话当前被阻塞' });
       }
       const data = await sender.sendTextBatch(chatKey, [text]);
+      const messageId = data.sent[0]?.messageId ?? null;
+      auditWrite('chat.test-send', chatKey, { req, chars: text.length, messageId });
       emit('chat-update', chatKey);
-      return json(res, 200, { ok: true, messageId: data.sent[0]?.messageId ?? null });
+      return json(res, 200, { ok: true, messageId });
     } catch (error) {
       return json(res, 502, { error: String(error?.message ?? error) });
     }
   });
   router.add('POST', /^\/api\/chats\/(group|private)_(\d+)\/mark-read$/, async (req, res, params) => {
+    const body = await readBody(req).catch(() => ({}));
+    // 全量标已读会丢积压：显式确认，避免控制台误点一下这批消息就永远没人回。
+    if (body?.confirm !== true) return json(res, 409, { error: '全部标为已读需要显式确认' });
     const chatKey = `${params[1]}:${params[2]}`;
-    const drained = store.drainUnread(chatKey);
-    return json(res, 200, { ok: true, marked: drained.length });
+    // 在途 deferred 也要一起收口：否则富化完成后又变回 pending，机器人照样回复"已读"的消息。
+    const marked = store.markAllRead(chatKey, { includeDeferred: true });
+    auditWrite('chat.mark-read', chatKey, { req, count: marked });
+    return json(res, 200, { ok: true, marked });
   });
 }

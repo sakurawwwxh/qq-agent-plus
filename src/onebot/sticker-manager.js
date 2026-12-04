@@ -3,7 +3,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { extractMediaFromSegments } from './onebot.js';
+import { extractMediaFromSegments, normalizeMessageSegments } from './onebot.js';
 import { DATA_DIR, getConfig } from '../core/config.js';
 import { IMAGE_EXTENSIONS, imageType } from '../core/image-type.js';
 import { resolveSelfName } from '../core/util.js';
@@ -172,7 +172,7 @@ export class StickerManager {
     if (!sticker || sticker.source !== 'ai' || !messageId) return sticker;
     try {
       const data = await this.onebot.getMsg(Number(messageId));
-      const segments = Array.isArray(data?.message) ? data.message : [];
+      const segments = normalizeMessageSegments(data?.message) || [];
       const image = segments.find((segment) => segment?.type === 'image');
       const freshUrl = String(image?.data?.url || image?.data?.file || '').trim();
       if (/^https?:\/\//i.test(freshUrl) && freshUrl !== sticker.url) {
@@ -492,7 +492,7 @@ export class StickerManager {
           timer.unref?.();
         })
       ]);
-      const segments = Array.isArray(data?.message) ? data.message : [];
+      const segments = normalizeMessageSegments(data?.message) || [];
       const item = extractMediaFromSegments(segments).find((x) => x.kind === 'image' && x.url);
       return item?.url ? item.url : fallback;
     } catch {

@@ -284,9 +284,14 @@ export function ttsKeyFor(cfg, serviceId = '') {
   // 自定义网关的 Key 只属于保存时那个主机：换地址后不能把上一家的 Key 发过去。
   // 内置服务有固定 hosts，按 service id 本身就完成了归属；custom 没有，只能靠主机钉。
   if (id === 'custom') {
-    const host = (() => { try { return new URL(String(cfg?.baseUrl || '')).hostname.toLowerCase(); } catch { return ''; } })();
+    // 主机钉存的是 host（含端口，与 asrEndpointHost 写侧同口径）：自建网关常用 :8443 这类端口，
+    // 只比 hostname 会把刚保存的 Key 当成"换了主机"直接丢掉（2026-11-29 盲审）。
+    // 兼容老数据：只存了裸主机名的钉仍认同一 hostname 的任意端口（不同主机名照旧拒绝）。
+    const url = (() => { try { return new URL(String(cfg?.baseUrl || '')); } catch { return null; } })();
+    const host = url ? url.host.toLowerCase() : '';
+    const hostname = url ? url.hostname.toLowerCase() : '';
     const pinned = String(cfg?.apiKeyHost || '').trim().toLowerCase();
-    if (pinned && host && pinned !== host) return '';
+    if (pinned && host && pinned !== host && pinned !== hostname) return '';
   }
   // 用**自有属性**读映射：serviceId 来自端点查询串（外部可控），`keys['constructor']` 会命中原型链，
   // 把函数源码当成"这家存过的 Key"（与 config-legacy 的 imageGenKeyFor 同款，2026-10-03 全量审查）

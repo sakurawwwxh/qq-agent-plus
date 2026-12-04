@@ -14,7 +14,7 @@ process.env.QQ_AGENT_DATA_DIR = root;
 process.env.QQ_AGENT_SKIP_INDEX_WARM = '1';
 process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 忽略 */ } });
 
-const { acquireInstanceLock } = await import('../src/core/instance-lock.js');
+const { acquireInstanceLock, acquireDataDirTransitionLock } = await import('../src/core/instance-lock.js');
 const lockModuleUrl = pathToFileURL(path.resolve('src/core/instance-lock.js')).href;
 
 /** 从**另一个进程**尝试拿锁；返回 { code, out }。 */
@@ -56,6 +56,61 @@ test('跨进程互斥；同进程可重入；release 后可重新获取', () => 
   assert.equal(third.release(), true);
 });
 
+test('同一物理目录的不同路径拼写共享同一持锁引用', { skip: process.platform !== 'win32' }, () => {
+  const dir = path.join(root, 'case-spelling');
+  const first = acquireInstanceLock(dir);
+  const second = acquireInstanceLock(dir.toUpperCase());
+  assert.equal(first.release(), true);
+  assert.equal(fs.existsSync(lockFile(dir)), true, '第二个引用还在，不能提前删锁');
+  assert.equal(second.release(), true);
+  assert.equal(fs.existsSync(lockFile(dir)), false);
+});
+
+test('恢复交接锁：restore 持锁时启动方等待，释放后启动成功', async () => {
+  const dir = path.join(root, 'transition-wait');
+  const hold = acquireDataDirTransitionLock(dir);
+  const script = `import { acquireInstanceLock } from ${JSON.stringify(lockModuleUrl)};
+    try { const h = acquireInstanceLock(${JSON.stringify(dir)}); console.log('ACQUIRED'); h.release(); process.exit(0); }
+    catch (error) { console.log(error.code || error.message); process.exit(3); }`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout.on('data', (chunk) => { out += chunk; });
+  child.stderr.on('data', (chunk) => { out += chunk; });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  try {
+    assert.equal(child.exitCode, null, `交接锁被持有时启动方不能继续：${out}`);
+    hold.release();
+    await new Promise((resolve) => child.once('close', resolve));
+    assert.match(out, /ACQUIRED/);
+  } finally {
+    hold.release();
+    child.kill();
+  }
+});
+
+test('同一个句柄重复 release 不会减掉其他持有者的引用', () => {
+  const dir = path.join(root, 'double-release');
+  const first = acquireInstanceLock(dir);
+  const second = acquireInstanceLock(dir);
+  assert.equal(first.release(), true);
+  assert.equal(first.release(), false, '重复释放必须无效');
+  assert.equal(fs.existsSync(lockFile(dir)), true, '第二个持有者还在，锁不能被删');
+  assert.equal(second.release(), true);
+  assert.equal(fs.existsSync(lockFile(dir)), false);
+});
+
+test('旧句柄不能释放后来重新获取的锁', () => {
+  const dir = path.join(root, 'stale-handle');
+  const first = acquireInstanceLock(dir);
+  assert.equal(first.release(), true);
+  assert.equal(fs.existsSync(lockFile(dir)), false);
+  const second = acquireInstanceLock(dir);
+  assert.equal(first.release(), false, '旧句柄已释放过，不能再动新记录');
+  assert.equal(fs.existsSync(lockFile(dir)), true);
+  assert.equal(second.release(), true);
+  assert.equal(fs.existsSync(lockFile(dir)), false);
+});
+
 test('陈旧 pid 与损坏锁自动接管；不同主机的锁不接管', () => {
   const staleDir = path.join(root, 'stale');
   fs.mkdirSync(staleDir, { recursive: true });
@@ -88,6 +143,75 @@ test('同一 PID 的遗留锁可接管（Docker + init 重启后 node 仍是 PID
   }));
   const handle = acquireInstanceLock(dir);
   assert.equal(handle.release(), true);
+});
+
+test('Linux：PID 复用/系统重启/原实例存活/旧格式锁的身份判定', { skip: process.platform !== 'linux' }, async (t) => {
+  const bootId = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+  const procStart = (pid) => {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)[19];
+  };
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+  t.after(() => child.kill());
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(fs.existsSync(`/proc/${child.pid}`), true, '测试子进程要活着');
+
+  // PID 被复用：PID 活着但启动标识对不上 → 陈旧，可以接管。
+  const reused = path.join(root, 'pid-reused');
+  fs.mkdirSync(reused, { recursive: true });
+  fs.writeFileSync(lockFile(reused), JSON.stringify({
+    pid: child.pid, hostname: os.hostname(), startedAt: 1,
+    bootId, procStart: 'not-the-same-start'
+  }));
+  const reusedHandle = acquireInstanceLock(reused);
+  assert.equal(reusedHandle.release(), true);
+
+  // 系统重启：bootId 不同 → 立即陈旧，不用看 PID。
+  const rebooted = path.join(root, 'rebooted');
+  fs.mkdirSync(rebooted, { recursive: true });
+  fs.writeFileSync(lockFile(rebooted), JSON.stringify({
+    pid: child.pid, hostname: os.hostname(), startedAt: 1,
+    bootId: 'previous-boot', procStart: '123'
+  }));
+  const rebootHandle = acquireInstanceLock(rebooted);
+  assert.equal(rebootHandle.release(), true);
+
+  // 原实例仍在运行：PID 和启动标识都对上 → 保留锁，拒绝第二个实例。
+  const live = path.join(root, 'live-identity');
+  fs.mkdirSync(live, { recursive: true });
+  fs.writeFileSync(lockFile(live), JSON.stringify({
+    pid: child.pid, hostname: os.hostname(), startedAt: 1,
+    bootId, procStart: procStart(child.pid)
+  }));
+  assert.throws(() => acquireInstanceLock(live), (error) => error.code === 'E_INSTANCE_LOCKED');
+
+  // 信号探测可能 EPERM（其他用户的进程）：只要启动标识明确不匹配，仍要能接管。
+  const otherUser = path.join(root, 'other-user');
+  fs.mkdirSync(otherUser, { recursive: true });
+  fs.writeFileSync(lockFile(otherUser), JSON.stringify({
+    pid: 1, hostname: os.hostname(), startedAt: 1, bootId, procStart: 'not-pid-1-start'
+  }));
+  const otherHandle = acquireInstanceLock(otherUser);
+  assert.equal(otherHandle.release(), true);
+
+  // 同一进程的另一个模块实例/worker 写了同名锁：启动标识完全一致 → 不能接管。
+  const sameProcess = path.join(root, 'same-process');
+  fs.mkdirSync(sameProcess, { recursive: true });
+  fs.writeFileSync(lockFile(sameProcess), JSON.stringify({
+    pid: process.pid, hostname: os.hostname(), startedAt: 1,
+    bootId, procStart: procStart(process.pid)
+  }));
+  assert.throws(() => acquireInstanceLock(sameProcess), (error) => error.code === 'E_INSTANCE_LOCKED',
+    '同进程另一个模块实例的活锁不能被当成陈旧锁抢走');
+
+  // 旧格式锁缺启动标识：不能证明 PID 被复用，保守拒绝并提示人工确认。
+  const legacy = path.join(root, 'legacy');
+  fs.mkdirSync(legacy, { recursive: true });
+  fs.writeFileSync(lockFile(legacy), JSON.stringify({
+    pid: child.pid, hostname: os.hostname(), startedAt: 1
+  }));
+  assert.throws(() => acquireInstanceLock(legacy), (error) => error.code === 'E_INSTANCE_LOCKED'
+    && /启动标识|确认原实例/.test(error.message));
 });
 
 test('进程正常退出时自动释放锁（不依赖显式 stop）', () => {
@@ -159,7 +283,7 @@ test('server.singleInstanceLock=false：不建锁，第二个进程也能启动'
 });
 
 
-test('并发接管陈旧锁：两个进程同时抢，只能有一个成功', async () => {
+test('并发接管陈旧锁：多个进程同时抢，只能有一个成功', async () => {
   const dir = path.join(root, 'race');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(lockFile(dir), JSON.stringify({ pid: 2147483647, hostname: os.hostname(), startedAt: 1 }));
@@ -178,9 +302,70 @@ test('并发接管陈旧锁：两个进程同时抢，只能有一个成功', as
     child.stderr.on('data', (chunk) => { out += chunk; });
     child.on('close', (code) => resolve({ code, out }));
   });
-  const [a, b] = await Promise.all([run(), run()]);
-  const winners = [a, b].filter((r) => /ACQUIRED/.test(r.out));
-  const losers = [a, b].filter((r) => /E_INSTANCE_LOCKED/.test(r.out));
-  assert.equal(winners.length, 1, `必须恰好一个成功：${a.out} | ${b.out}`);
-  assert.equal(losers.length, 1, `另一个必须被拒：${a.out} | ${b.out}`);
+  const results = await Promise.all(Array.from({ length: 5 }, run));
+  const winners = results.filter((r) => /ACQUIRED/.test(r.out));
+  const losers = results.filter((r) => /E_INSTANCE_LOCKED/.test(r.out));
+  assert.equal(winners.length, 1, `必须恰好一个成功：${results.map((r) => r.out).join(' | ')}`);
+  assert.equal(losers.length, 4, `其余必须被拒：${results.map((r) => r.out).join(' | ')}`);
+});
+
+test('保护锁用 SQLite 排他事务，释放后可重新获取', () => {
+  const dir = path.join(root, 'guard-sqlite');
+  const first = acquireInstanceLock(dir);
+  assert.equal(first.release(), true);
+  const second = acquireInstanceLock(dir);
+  assert.equal(second.release(), true);
+});
+
+test('持有保护锁的子进程被强杀后，锁由内核释放，不会永久挡住启动', async () => {
+  const dir = path.join(root, 'guard-crash');
+  fs.mkdirSync(dir, { recursive: true });
+  const guard = path.join(dir, '.server.lock.guard.sqlite');
+  const script = `import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(${JSON.stringify(guard)});
+    db.exec('BEGIN EXCLUSIVE');
+    console.log('GUARDED');
+    setTimeout(() => {}, 30000);`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+  await new Promise((resolve, reject) => {
+    let out = '';
+    child.stdout.on('data', (chunk) => {
+      out += chunk;
+      if (/GUARDED/.test(out)) resolve();
+    });
+    child.stderr.on('data', (chunk) => { out += chunk; });
+    child.on('close', () => reject(new Error(`保护锁子进程提前退出：${out}`)));
+  });
+  child.kill('SIGKILL');
+  await new Promise((resolve) => child.once('close', resolve));
+  const handle = acquireInstanceLock(dir);
+  assert.equal(handle.release(), true);
+});
+
+test('另一个进程短暂持有保护锁时，获取方会等它释放再继续', async () => {
+  const dir = path.join(root, 'guard-wait');
+  fs.mkdirSync(dir, { recursive: true });
+  const guard = path.join(dir, '.server.lock.guard.sqlite');
+  const script = `import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(${JSON.stringify(guard)});
+    db.exec('BEGIN EXCLUSIVE');
+    console.log('GUARDED');
+    setTimeout(() => { try { db.exec('ROLLBACK'); db.close(); } catch {} }, 300);
+    setTimeout(() => {}, 2000);`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+  await new Promise((resolve, reject) => {
+    let out = '';
+    child.stdout.on('data', (chunk) => {
+      out += chunk;
+      if (/GUARDED/.test(out)) resolve();
+    });
+    child.stderr.on('data', (chunk) => { out += chunk; });
+    child.on('close', () => reject(new Error(`保护锁子进程提前退出：${out}`)));
+  });
+  try {
+    const handle = acquireInstanceLock(dir);
+    assert.equal(handle.release(), true);
+  } finally {
+    child.kill();
+  }
 });

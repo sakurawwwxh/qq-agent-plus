@@ -132,6 +132,17 @@ test('压缩：旧归档可透明读取、重复压缩幂等、运行中状态�
   assert.ok(stats.bytes > 0);
 });
 
+test('压缩并发互斥：第二次返回 busy，不会把刚写出的 .gz 和明文一起删掉', async () => {
+  resetDir();
+  writeSession('m5101', {}, { ageDays: 40 });
+  const reg = new SessionRegistry(0);
+  const [a, b] = await Promise.all([reg.compressSessions(30), reg.compressSessions(30)]);
+  assert.equal([a, b].filter((r) => r.busy === true).length, 1, '只允许一个压缩在跑');
+  const plain = fs.existsSync(path.join(dir, 'm5101.json'));
+  const gz = fs.existsSync(path.join(dir, 'm5101.json.gz'));
+  assert.ok(plain || gz, '明文和压缩包至少要留一份');
+});
+
 test('总量预算：超限按最旧优先删，运行中/等待中的会话保留', async () => {
   resetDir();
   const reg = new SessionRegistry(0, { maxTotalMb: 1 });
@@ -238,8 +249,12 @@ test('总量预算把读不出来的坏留档也算进去（否则预算永远�
 
 test('finish 写盘失败：索引不写"匹配的元信息"，下次启动重读并重试（P1 回归）', () => {
   resetDir();
+  // 同一文件里的用例共享 dataDir：先清掉当日台账，后面才能断言绝对值
+  fs.rmSync(path.join(dataDir, 'usage-today.json'), { force: true });
   const reg = new SessionRegistry(0);
   const s = reg.create({ chatKey: 'group:1', trigger: 'message' });
+  // 已经花掉的 token：即使会话文件写不进去，也要进当日台账（预算/用量页靠它）
+  s.usage = { promptTokens: 200, completionTokens: 121, totalTokens: 321, cachedTokens: 0, calls: 1 };
   const file = sessionFile(s.id);
 
   // 让 finish 的同步写失败（磁盘满/被占用）：只拦这个会话的 tmp 写
@@ -259,6 +274,8 @@ test('finish 写盘失败：索引不写"匹配的元信息"，下次启动重�
   const last = lines.filter((item) => item?.s?.id === s.id).at(-1);
   assert.ok(last, 'finish 仍要追加一条摘要（列表里能看到这次运行）');
   assert.equal(last.f, undefined, '写盘失败不能带 f，否则下次启动会信任错误的 done 摘要');
+  const usage = JSON.parse(fs.readFileSync(path.join(dataDir, 'usage-today.json'), 'utf8'));
+  assert.equal(usage.totalTokens, 321, '写盘失败也不能漏记用量，否则预算会被静默突破');
 
   // 重启：重读文件 → 崩溃残留回收成 aborted，而不是信任内存里的 done
   const reg2 = new SessionRegistry(0);

@@ -60,6 +60,12 @@ function baseConfig() {
   return cfg;
 }
 
+const SEND_ACTIONS = new Set([
+  'send_msg', 'send_private_msg', 'send_group_msg',
+  'send_forward_msg', 'send_private_forward_msg', 'send_group_forward_msg'
+]);
+let sentMid = 1000;
+
 /**
  * 假 SnowLuma：POST /<action>，把 {action, params, headers} 记进 calls，回 {status:'ok',retcode:0,data}。
  * respond(action, params) 给 data；envelope(action, params) 可整体接管响应体（造失败响应用，返回 null 走默认）。
@@ -81,8 +87,12 @@ function startFakeSnowLuma({ respond = () => ({}), envelope = null, port = 0 } =
         res.end(JSON.stringify(override.body ?? { status: 'error' }));
         return;
       }
+      const data = respond(action, params) ?? {};
+      // 真实协议端发送成功都带 message_id；假的也补上，否则会被新的回执校验判 unknown。
+      if (SEND_ACTIONS.has(action) && data && typeof data === 'object'
+        && !Array.isArray(data) && data.message_id == null) data.message_id = ++sentMid;
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(override ?? { status: 'ok', retcode: 0, data: respond(action, params) ?? {} }));
+      res.end(JSON.stringify(override ?? { status: 'ok', retcode: 0, data }));
     });
   });
   return new Promise((resolve, reject) => {

@@ -565,6 +565,17 @@ function skillsBind(root) {
       if (next) { next.focus(); try { next.setSelectionRange(caret, caret); } catch { /* 忽略 */ } }
     }
   });
+  // 卡片有 tabindex/role=button，但只有 click：键盘 Enter/Space 也得能打开，
+  // 否则技能市场对不用鼠标的人等于不可用。
+  root.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    // 卡片里的安装/删除按钮自己处理键盘；这里再拦截会把“安装”变成“打开详情”。
+    if (event.target?.closest?.('button, a, input, select, textarea')) return;
+    const card = event.target?.closest?.('[data-market-open], [data-skill-open]');
+    if (!card) return;
+    event.preventDefault();
+    card.click();
+  });
   root.addEventListener('click', async (event) => {
     const view = event.target?.closest?.('[data-skills-view]');
     if (view) {

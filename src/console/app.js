@@ -21,7 +21,7 @@ import { sanitizeConfigSecrets } from '../core/secret-keys.js';
 import { appendAudit, queryAudit } from '../core/audit-log.js';
 import { createLogger } from '../core/logger.js';
 import { createTimeBudget } from '../core/time-budget.js';
-import { OneBotClient, segmentsToText, extractMediaFromSegments, expandForwardNodes } from '../onebot/onebot.js';
+import { OneBotClient, segmentsToText, extractMediaFromSegments, expandForwardNodes, normalizeMessageSegments } from '../onebot/onebot.js';
 import { faceNameOf } from '../onebot/face-catalog.js';
 import { readForwardMessages, readForwardNodesById, forwardResIdFromSegment } from '../onebot/forward-reader.js';
 import { ChatStore } from '../core/store.js';
@@ -202,10 +202,9 @@ const LOGIN_GLOBAL_FAIL_ALERT = 1000;
 let loginGlobalFails = 0;
 let loginGlobalWindowAt = 0;
 let loginGlobalAlerted = false;
-// 查询串令牌只留给这些路径（EventSource 发不了自定义头）；登录走 /api/login 的 body。
-// 用集合而不是 `pathname === '…'` 字面量判定：console-routes-migrated 的防回退断言
-// 禁止 if 链形态的路由判定，路径判定一律收口到这里（2026-10-06 复审 P3）。
-const QUERY_TOKEN_PATHS = new Set(['/api/events']);
+// 查询串令牌已停用：登录走 POST /api/login（浏览器用 URL 片段读取后立即抹掉），
+// SSE 用登录后下发的 HttpOnly Cookie；脚本走 x-console-token 请求头。
+// 这样长期令牌不会出现在 HTTP 查询串、访问日志或 Referer 里（2026-11-30 复审）。
 
 // ── 反代地址与客户端 IP（登录限流 / Cookie Secure）────────────────────────
 // 只有 TCP 对端命中 server.trustedProxies 时才采信转发头。**绝不**用转发头做鉴权或
@@ -259,11 +258,8 @@ function forwardedClientIp(req) {
   // 只认 X-Forwarded-For：X-Real-IP 常被代理原样透传，客户端可直接伪造。
   // 代理未设置 XFF 时限流退化为按代理地址计数（安全侧的可用性降级，不是绕过）。
   if (!chain.length) return '';
-  // 从右往左跳过可信反代，取第一个**非可信**地址：
-  // - 单级 nginx（$proxy_add_x_forwarded_for 追加）：最右就是真实客户端；
-  // - 多级代理（CDN → nginx）：最右是中间代理，必须按 trustedProxies 继续往左剥，
-  //   否则所有访客共用一个限流桶；
-  // - 客户端自带的伪造段在最左边，不会被选中。
+  // 从右往左跳过可信反代，取第一个非可信地址：单级 nginx 最右是真实客户端；
+  // 多级代理/CDN 最右是中间代理，要按 trustedProxies 继续左剥；客户端伪造段在最左边。
   const rules = getConfig()?.server?.trustedProxies;
   const trusted = Array.isArray(rules) ? rules : [];
   for (let i = chain.length - 1; i >= 0; i -= 1) {
@@ -348,8 +344,7 @@ function loginGate(req) {
 function modelPricesPayload(modelOverride = null) {
   const cfg = getConfig();
   const model = String(modelOverride || cfg.api?.model || '');
-  // currentDetail：完整的解析链路（渠道价 → 自定义价 → 账户口径 → 渠道价目表 →
-  // 官方/远程表 → 兜底 → 未定价，以及走了别名还是近似）。界面据此解释"这个价是哪来的"。
+  // currentDetail：完整的解析链路（渠道价 → 自定义价 → 账户口径 → 渠道价目表 → 官方/远程表 → 兜底 → 未定价，以及走了别名还是近似）。界面据此解释"这个价是哪来的"。
   const vendor = vendorOfConfig(cfg) || '';
   return {
     prices: listOfficialPrices(),
@@ -374,8 +369,7 @@ function consoleUrlHost(host) {
   return value;
 }
 
-// 默认日志走结构化 logger（scope=console）：QQ_AGENT_LOG_FORMAT=json 对控制台日志也生效；
-// 测试/嵌入方传自己的 log 函数时保持原样。
+// 默认日志走结构化 logger（scope=console）：QQ_AGENT_LOG_FORMAT=json 对控制台日志也生效；测试/嵌入方传自己的 log 函数时保持原样。
 const consoleLogger = createLogger('console');
 const defaultConsoleLog = (...args) => consoleLogger.info(...args);
 
@@ -415,8 +409,7 @@ function buildApp({
   const bus = createEventBus();
   const sseClients = new Set();
 
-  // ── 本机语音转写的安装（控制台里点一下就能装，不用 SSH）────────────────
-  // 状态只留最近一次；日志留尾部若干行给界面显示。装完**在进程内重读配置**——
+  // ── 本机语音转写的安装（控制台里点一下就能装，不用 SSH）──────────────── 状态只留最近一次；日志留尾部若干行给界面显示。装完**在进程内重读配置**——
   // 配置只在启动时读一次（没有文件监听），不重读的话"装完了却还没生效"。
   const asrInstall = { running: false, startedAt: 0, finishedAt: 0, ok: false, phase: '', percent: null, log: [], error: '' };
   const ASR_LOG_MAX = 40;
@@ -460,8 +453,7 @@ function buildApp({
     const walk = (target) => {
       let stat = null;
       try { stat = fs.lstatSync(target); } catch { return; }
-      // 不跟软链接：rmSync 也只删链接本身；跟进去遇到环会 RangeError，
-      // 而那一步跑在 rmSync 之前 —— 一次算错就变成"永远删不掉"（审查抓到）。
+      // 不跟软链接：rmSync 也只删链接本身；跟进去遇到环会 RangeError，而那一步跑在 rmSync 之前 —— 一次算错就变成"永远删不掉"（审查抓到）。
       if (stat.isSymbolicLink()) return;
       if (stat.isDirectory()) {
         let names = [];
@@ -481,8 +473,7 @@ function buildApp({
    * 那些文件不归这个功能管，删掉别人自己的东西是不可接受的。
    */
   function removeLocalAsrFiles() {
-    // 必须 resolve：DATA_DIR 可能是相对路径（QQ_AGENT_DATA_DIR 允许相对），而配置里存的是绝对路径 ——
-    // 不 resolve 就会"文件删了、却判成不在托管目录、配置没清"（审查抓到）。
+    // 必须 resolve：DATA_DIR 可能是相对路径（QQ_AGENT_DATA_DIR 允许相对），而配置里存的是绝对路径 —— 不 resolve 就会"文件删了、却判成不在托管目录、配置没清"（审查抓到）。
     const managed = path.resolve(DATA_DIR, 'asr');
     // Windows/macOS 的文件系统大小写不敏感：同一个目录换个大小写写法还是它，比较前统一折叠
     const fold = (value) => (process.platform === 'win32' || process.platform === 'darwin'
@@ -592,12 +583,17 @@ function buildApp({
 
   const emit = (type, payload) => {
     bus.emit(type, payload);
+    // 没有 SSE 客户端时（纯守护进程部署）不序列化整个会话；控制台连上后走 HTTP 拉取。
+    if (sseClients.size === 0) return;
     let line = null;
-    if (type === 'session-update' && payload?.sessionId) {
+    // 编排器/工具层发裸 session.id，UI 只认结构化 payload：两种形态都在这里归一化。
+    const sessionEventId = type === 'session-update'
+      ? (typeof payload === 'string' ? payload : payload?.sessionId)
+      : '';
+    if (sessionEventId) {
       try {
-        // peek：只序列化、不修改，不需要 get() 那份全量 structuredClone
-        // （运行中的会话每次更新都广播，克隆大会话会拖慢事件投递）
-        const s = sessions?.peek(payload.sessionId);
+        // peek 不克隆；运行中的会话每次更新都广播，克隆大会话会拖慢投递。
+        const s = sessions?.peek(sessionEventId);
         if (s) {
           const view = buildSessionView(s, store);
           line = `event: ${type}\ndata: ${JSON.stringify({
@@ -1331,11 +1327,10 @@ function buildApp({
       const senderName = msg?.sender?.card || msg?.sender?.nickname || '';
       const senderId = String(msg?.sender?.user_id ?? msg?.user_id ?? '');
       let text = '';
-      if (Array.isArray(msg?.message)) {
-        // 引用富化与正文同口径（Issue #99）：[图片] 才能命中提示词的看图触发词；includeReply:false 防递归。
-        text = await segmentsToText(msg.message, { includeReply: false, selfId: String(onebot.selfId || '') });
-      } else if (typeof msg?.message === 'string') {
-        text = msg.message;
+      const quoted = normalizeMessageSegments(msg?.message);
+      if (quoted) {
+        // 与正文同口径：字符串 CQ 也解析，引用里的图片/表情才不会变成原文；includeReply:false 防递归。
+        text = await segmentsToText(quoted, { includeReply: false, selfId: String(onebot.selfId || '') });
       }
       return {
         messageId: String(messageId),
@@ -1412,7 +1407,7 @@ function buildApp({
       resolveAtName: (qq) => (kind === 'group' ? budget.run(resolveAtName(id, qq), null) : null)
     });
     let reply = replySegment ? await getReply(replySegment.data.id) : null;
-    let nextMedia = media;
+    let nextMedia = media, fullText = '';
     if (segments && looksForward && event.message_id != null && autoExpand) {
       const isCard = !text.includes('[合并转发') && !text.includes('[转发消息');
       if (budget.expired) {
@@ -1431,7 +1426,7 @@ function buildApp({
         })();
         const result = await budget.run(work, { timeout: true });
         if (result?.ex?.text) {
-          text = result.ex.text;
+          text = result.ex.text; fullText = result.ex.fullText || result.ex.text;
           if (result.ex.media?.length) nextMedia = [...media, ...result.ex.media];
           // 诊断（每张卡片一行，低噪音）：卡片能不能读，靠这行下结论
           if (isCard) log(`[ingest] 聊天记录卡片：resid ${forwardResId ? '有' : '无'}，取回 ${result.nodes?.length ?? 0} 条`);
@@ -1443,7 +1438,7 @@ function buildApp({
         }
       }
     }
-    return { text: text || '', reply, media: nextMedia };
+    return { text: text || '', reply, media: nextMedia, fullText };
   }
 
   /**
@@ -1513,7 +1508,7 @@ function buildApp({
     if (!allowed(kind, id, cfgNow)) return; // 白名单外的聊天完全不记录
     const chatKey = `${kind}:${id}`;
 
-    const segments = Array.isArray(event.message) ? event.message : null;
+    const segments = normalizeMessageSegments(event.message ?? event.raw_message);
     const senderId = String(event.sender?.user_id ?? event.user_id ?? '');
     const senderName = String(event.sender?.card || event.sender?.nickname || senderId || '');
     const isSelf = senderId === onebot.selfId;
@@ -1661,7 +1656,8 @@ function buildApp({
         }
         const finalText = enriched.text || text;
         // 用当前配置而非到达时快照：富化可能等十几秒，期间管理员新增的规则也要生效。
-        if (finalText && matchesBlacklistKeyword(finalText, getConfig().store?.blacklistKeywords)) {
+        // 黑名单扫完整正文（fullText），不能用展示时截断到 200 字的 text。
+        if (finalText && matchesBlacklistKeyword(enriched.fullText || finalText, getConfig().store?.blacklistKeywords)) {
           blocked = true;
           const dropped = store.dropDeferredMessage(chatKey, stored.id);
           if (dropped) {
@@ -1692,13 +1688,15 @@ function buildApp({
   let catchUpTimer = null;
   function scheduleCatchUp() {
     if (ingestStopping) return;
-    if (Date.now() - lastCatchUpAt < 60000) return;   // 断线重连可能连续触发，一分钟内只补一次
-    lastCatchUpAt = Date.now();
+    // 一分钟内再次断线也要补，只是延后到冷却结束——直接 return 会把断线窗口里的消息永久丢掉
+    //（WS 事件不重放，2026-11-29 盲审）。
+    const wait = Math.max(0, 60000 - (Date.now() - lastCatchUpAt));
     clearTimeout(catchUpTimer);
     catchUpTimer = setTimeout(() => {
       catchUpTimer = null;
+      lastCatchUpAt = Date.now();
       catchUpMissedMessages().catch(() => {});
-    }, 3000);
+    }, 3000 + wait);
     catchUpTimer.unref?.();
   }
   async function catchUpMissedMessages() {
@@ -2173,11 +2171,9 @@ function buildApp({
       return isLoopbackRemote(req)
         && /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(req.headers.host || '');
     }
-    const url = new URL(req.url, 'http://127.0.0.1');
     const cookie = String(req.headers.cookie || '').split(';').map((v) => v.trim())
       .find((v) => v.startsWith('qq_agent_token='));
     return sameSecret(req.headers['x-console-token'], token)
-      || (QUERY_TOKEN_PATHS.has(url.pathname) && sameSecret(url.searchParams.get('token'), token))
       || sameSecret(cookie?.slice('qq_agent_token='.length), encodeURIComponent(token));
   }
 
@@ -2194,7 +2190,7 @@ function buildApp({
     const tmp = `${file}.${process.pid}.tmp`;
     const cfg = getConfig();
     fs.writeFileSync(tmp,
-      `QQ Agent Linux\nURL: http://${consoleUrlHost(cfg.server.host)}:${cfg.server.port}\nToken: ${token}\nMode: ${cfg.runtime.mode}\n`,
+      `QQ Agent Linux\nURL: http://${consoleUrlHost(cfg.server.host)}:${cfg.server.port}/#token=${encodeURIComponent(token)}\nToken: ${token}\nMode: ${cfg.runtime.mode}\n`,
       { mode: 0o600 });
     fs.renameSync(tmp, file);
     fs.chmodSync(file, 0o600);
@@ -2299,9 +2295,7 @@ function buildApp({
     const token = String(getConfig().server?.token ?? '');
     if (token && authorize(req)) return true;
     if (token) {
-      const url = new URL(req.url, 'http://127.0.0.1');
-      if (sameSecret(req.headers['x-console-token'], token)
-        || (QUERY_TOKEN_PATHS.has(url.pathname) && sameSecret(url.searchParams.get('token'), token))) return true;
+      if (sameSecret(req.headers['x-console-token'], token)) return true;
       // 配置了令牌后，本机回环不能再作为免令牌的旁路：否则同机其他用户/误配反代
       // 仍可读明文密钥或触发 ASR 卸载。本机浏览器带 cookie/token 时已被 authorize 放行。
       return false;
@@ -2393,7 +2387,9 @@ function buildApp({
   registerStorageRoutes(router, { json, sessions });
 
   router.add('GET', '/healthz', async (req, res) => {
-    // 给拨测/uptime 监控用：无鉴权，但只含版本与连接状态，不带任何配置
+    // 给拨测/uptime 监控用：无鉴权，但只含版本与连接状态，不带任何配置。
+    // 200 只代表**控制台进程活着**；OneBot 是否在线看 onebotConnected —— 升级脚本据此
+    // 区分"控制台起来"与"机器人已就绪"（2026-11-30 复审）。
     return json(res, 200, {
       ok: true,
       name: PKG.name,
@@ -2586,6 +2582,7 @@ function buildApp({
     }
     if (next !== confirm) return json(res, 400, { error: '两次输入的新 Token 不一致' });
     if (sameSecret(next, getConfig().server.token)) return json(res, 400, { error: '新 Token 不能与当前 Token 相同' });
+    const previousToken = String(getConfig().server.token || '');
     updateConfig({ server: { token: next } });
     let accessFileUpdated = true;
     try { writeConsoleAccess(next); }
@@ -2593,8 +2590,7 @@ function buildApp({
       accessFileUpdated = false;
       log('[console] Token 已更新，但 console-access.txt 写入失败:', error?.message ?? error);
     }
-    // 审计（#5）：只记前后指纹（sha256 前 8 位），令牌明文既不落盘也不进日志；
-    // 换令牌前后可对账（旧指纹来自本次鉴权用的令牌，新指纹来自刚设置的值）。
+    // 审计只记前后指纹（sha256 前 8 位），令牌明文不落盘、不进日志。
     auditWrite('console-token.rotate', 'server.token', {
       req,
       before: { tokenFp: String(req.consoleTokenFp ?? '') },
@@ -2603,6 +2599,8 @@ function buildApp({
     setConsoleCookie(req, res, next);
     for (const client of sseClients) client.end();
     sseClients.clear();
+    // 空令牌门禁按“当前 token 是否存在”判：从空到有（或从有到空）必须重评插件/MCP。
+    if (!previousToken !== !next) void Promise.allSettled([pluginRegistry.reconfigure(), mcpManager.reload()]);
     return json(res, 200, { ok: true, accessFileUpdated });
   });
 
@@ -2686,9 +2684,11 @@ function buildApp({
       onebotHttpPort: onebotPort,
       onebotHttpUrl,
       onebotToken: String(cfgNow.onebot?.httpAccessToken || cfgNow.onebot?.accessToken || ''),
+      consoleToken: String(cfgNow.server?.token || ''),
       containerRuntime: isContainerRuntime(),
       snowlumaDir,
-      service: '',
+      installDir: String(process.env.QQ_AGENT_DIR || process.cwd() || '').trim(),
+      service: String(process.env.QQ_AGENT_SERVICE || '').trim(),
       notify: null,
       persist: false,
       integrityCheck: false,
@@ -2790,7 +2790,7 @@ function buildApp({
   registerAutoUpdateRoutes(router, { json, readBody, auditWrite, getConfig, getAutoUpdate: () => autoUpdate, dataDir: DATA_DIR });
 
   registerChatRoutes(router, {
-    json, readBody, emit, log, store, orchestrator, sender, onebot, updateConfig,
+    json, readBody, emit, log, store, orchestrator, sender, onebot, updateConfig, auditWrite,
     groupDigest, adminBriefing,
     getIncidentPilot: () => incidentPilot, getSlangPilot: () => slangPilot
   });
@@ -3035,7 +3035,9 @@ function buildApp({
     safeConfigWithAsrStatus,
     syncIncidentPilot, syncIdentityPilot, syncSlangPilot,
     getConfigConflict, getBoundServerHost: () => boundServerHost,
-    dataDir: DATA_DIR, configLog: moduleLog('config'), mcpLog: moduleLog('mcp'), stableJson
+    dataDir: DATA_DIR, configLog: moduleLog('config'), mcpLog: moduleLog('mcp'), stableJson,
+    // 磁盘配置重载换了 server.token：旧 SSE 连接立刻作废，不能拿旧凭据继续收事件。
+    invalidateConsoleAuth: () => { for (const client of sseClients) client.end(); sseClients.clear(); }
   });
 
   // 群游戏结束 / 群日报 / 管理员早报 / 提醒 管理
@@ -3049,7 +3051,8 @@ function buildApp({
 
   router.add('GET', '/api/group-policy', async (req, res) => {
     const cfgNow = getConfig();
-    const gameChats = new Set((cfgNow.groupGame?.chats || []).map((id) => `group:${id}`));
+    // groupGame.chats 存的是会话键（group:123）；老配置可能只有裸群号，两种都认，别再加一次前缀。
+    const gameChats = new Set((cfgNow.groupGame?.chats || []).map((id) => String(id).startsWith('group:') ? String(id) : `group:${id}`));
     const rows = store.listChats()
       .filter((key) => String(key).startsWith('group:'))
       .map((chatKey) => ({
@@ -3190,7 +3193,7 @@ function buildApp({
     }
   });
   registerSessionRoutes(router, {
-    json, readBody, emit, getConfig, sessions, store, orchestrator, buildSessionView,
+    json, readBody, emit, getConfig, sessions, store, orchestrator, buildSessionView, auditWrite,
     getIncidentPilot: () => incidentPilot, getSlangPilot: () => slangPilot
   });
 
@@ -3527,25 +3530,26 @@ function buildApp({
     if (port == null) throw lastError ?? new Error('无法监听端口');
     // 抢到端口才说明是唯一在跑的本实例：此时上一条命留下的 planned 不可能还在执行。
     // 不等 15 分钟 TTL，否则重启落在发送窗口内会让日报/游戏播报被当成 in-flight 跳过当天。
-    // 这些都是一次性清扫：瞬时 SQLITE_BUSY/磁盘抖动只应推迟清扫，不能阻止服务启动。
-    try {
-      effects.markStalePlanned({ olderThanMs: 0, minAgeMs: 0 });
-      effects.prune();
-      // 上一条命在发送途中退出：sending 行收口成 unknown，进入人工核对清单。
-      const staleSending = store.markStaleSendingUnknown();
-      if (staleSending) log(`[outbox] ${staleSending} 条上次进程遗留的 sending 已标记为 unknown`);
-      const staleLeases = store.failLeasedRunsAtStartup();
-      if (staleLeases) log(`[runs] ${staleLeases} 条上次进程遗留的 leased run 已收口`);
-      // 上一次进程如果在富化途中退出，deferred 消息会留在库里：按占位符放行，
-      // 让恢复循环把它们当普通未读处理，别让它们永远不可见（Issue #85）。
-      if (ingestAbort.signal.aborted) ingestAbort = new AbortController();
-      ingestStopping = false;
-      const staleDeferred = store.releaseStaleDeferred();
-      if (staleDeferred.length) {
-        log(`[ingest] 启动释放 ${staleDeferred.length} 个会话里未完成富化的消息（按占位符处理）`);
+    // 四项清扫互不连坐：磁盘抖动/SQLITE_BUSY 只跳过对应那一项，不能一项失败其余全不做
+    //（2026-11-29 盲审；此前共用一个 try，且并不存在"恢复循环重试 planned"的兜底）。
+    const sweep = (label, fn) => {
+      try { return fn(); } catch (error) {
+        log(`[start] ${label}失败（不影响启动）：`, error?.message ?? error);
       }
-    } catch (error) {
-      log('[start] 启动清扫失败（不影响启动，恢复循环会继续重试）：', error?.message ?? error);
+    };
+    sweep('planned 收口', () => { effects.markStalePlanned({ olderThanMs: 0, minAgeMs: 0 }); effects.prune(); });
+    // 上一条命在发送途中退出：sending 行收口成 unknown，进入人工核对清单。
+    const staleSending = sweep('sending 收口', () => store.markStaleSendingUnknown());
+    if (staleSending) log(`[outbox] ${staleSending} 条上次进程遗留的 sending 已标记为 unknown`);
+    const staleLeases = sweep('leased run 收口', () => store.failLeasedRunsAtStartup());
+    if (staleLeases) log(`[runs] ${staleLeases} 条上次进程遗留的 leased run 已收口`);
+    // 上一次进程如果在富化途中退出，deferred 消息会留在库里：按占位符放行，
+    // 让恢复循环把它们当普通未读处理，别让它们永远不可见（Issue #85）。
+    if (ingestAbort.signal.aborted) ingestAbort = new AbortController();
+    ingestStopping = false;
+    const staleDeferred = sweep('deferred 释放', () => store.releaseStaleDeferred()) || [];
+    if (staleDeferred.length) {
+      log(`[ingest] 启动释放 ${staleDeferred.length} 个会话里未完成富化的消息（按占位符处理）`);
     }
 
     await onebot.connect();

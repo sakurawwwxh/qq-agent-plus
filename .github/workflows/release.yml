@@ -89,10 +89,10 @@ jobs:
       - run: node src/ops.js scan --strict
       - name: 官方技能索引体检
         run: npm run skill:check
-      - run: npm run test:unit
       # tag 不触发 ci.yml：把 main CI 的 coverage 与官方插件打包/安装冒烟也放进 tag 门禁，
-      # 避免“CI 全绿但发布产物没跑过同一套检查”。
-      - name: 覆盖率门槛（与 main CI 同口径）
+      # 避免“CI 全绿但发布产物没跑过同一套检查”。coverage 本身会跑完整 unit 套件，
+      # 不再单独跑一遍 test:unit（2026-11-29 优化：同一条 tag 少一次全量）。
+      - name: 覆盖率门槛（同时跑完整 unit 套件，与 main CI 同口径）
         run: npm run test:coverage
       - name: 官方插件打包 + 安装冒烟
         run: node scripts/official-plugins-check.mjs

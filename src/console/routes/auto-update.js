@@ -18,14 +18,25 @@ export function registerAutoUpdateRoutes(router, deps = {}) {
   const autoUpdate = () => getAutoUpdate();
 
   router.add('PUT', '/api/auto-update/settings', async (req, res) => {
-    const body = await readBody(req);
+    // JSON null / 空 body 统一归一成空对象：后面 configure/审计都要读字段，不能再抛一次。
+    const body = (await readBody(req)) || {};
+    // 这里能改全局管理员 QQ（审批/告警/群命令都认它），必须和 run/resume 一样留审计。
+    const beforeOwner = String(getConfig()?.admin?.ownerUin || '');
     try {
       autoUpdate().configure({
         ownerUin: body.ownerUin,
         intervalHours: body.intervalHours
       });
+      auditWrite('auto-update.settings', String(body.ownerUin ?? ''), {
+        req,
+        before: { ownerUin: beforeOwner },
+        after: { ownerUin: String(getConfig()?.admin?.ownerUin || '') }
+      });
       return json(res, 200, { ok: true, status: autoUpdate().status() });
     } catch (error) {
+      auditWrite('auto-update.settings', String(body.ownerUin ?? ''), {
+        req, ok: false, error: String(error?.message ?? error)
+      });
       return json(res, error.httpStatus || 400, {
         error: String(error?.message ?? error)
       });

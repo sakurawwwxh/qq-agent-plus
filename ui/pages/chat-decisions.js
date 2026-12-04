@@ -11,7 +11,7 @@ function outcomeLabel(outcome) {
   return outcome || '已处理';
 }
 
-const filters = { mid: '', reason: '' };
+const filters = { chatKey: '', mid: '', reason: '' };
 
 function itemHtml(decision) {
   const hits = [];
@@ -30,6 +30,17 @@ function itemHtml(decision) {
 async function loadChatDecisionHistory(key) {
   const host = document.querySelector('#chat-decision-history');
   if (!host || !key) return;
+  // 筛选条件按会话隔离：切到另一个群还带着上一个群的 #消息号/原因，会得到空列表，
+  // 看起来像"这个群没有决策记录"。
+  if (filters.chatKey !== key) {
+    filters.chatKey = key;
+    filters.mid = '';
+    filters.reason = '';
+    const mid = document.querySelector('#chat-decision-filter-mid');
+    const reason = document.querySelector('#chat-decision-filter-reason');
+    if (mid) mid.value = '';
+    if (reason) reason.value = '';
+  }
   try {
     const query = new URLSearchParams({ chatKey: key, limit: '10' });
     if (filters.mid) query.set('mid', filters.mid);

@@ -40,10 +40,13 @@ export function buildDecisionSnapshot({
     shouldRespond: tierResult.shouldRespond === true,
     tier: count(tierResult.tier),
     reason,
-    percent: count(cfg?.store?.randomPercent, 0),
+    // 优先用判定侧回传的生效概率：按群档位时同一个 chatKey 的概率可能与全局不同。
+    // cfg 兜底只覆盖没有走 resolveContextTier 的路径（主动唤醒等）。
+    percent: count(tierResult.percent ?? cfg?.store?.randomPercent, 0),
+    // 骰子只用于人类复盘：留两位小数，避免 JSON 里一串 42.123456789。
     roll: roll === undefined
-      ? (tierResult.roll === undefined ? null : count(tierResult.roll))
-      : count(roll),
+      ? (tierResult.roll === undefined ? null : Math.round(count(tierResult.roll) * 100) / 100)
+      : Math.round(count(roll) * 100) / 100,
     pendingCount: entries.length,
     messageIds: idsOf(entries),
     hits: {

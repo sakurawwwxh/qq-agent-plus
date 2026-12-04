@@ -124,6 +124,23 @@ export function classifyTransportFailure(error) {
   return { evidence, definite, uncertain };
 }
 
+/** 发送前闸门（暂停/非活跃/禁言/限频/abort）都不可能产生消息：统一判"确定没发出去"。 */
+export function isPreflightSendError(error) {
+  return error?.beforeWrite === true
+    || error?.code === 'SEND_BLOCKED'
+    || error?.code === 'GROUP_MUTED' || error?.code === 'SEND_RATE_LIMITED'
+    || error?.name === 'AbortError';
+}
+
+/** 这次外发是否"确定没送达"（可安全释放每日占位/退回分享额度）；不确定就按 unknown 保留。 */
+export function definitelyNotSent(error) {
+  if (error?.delivery === 'failed') return true;
+  if (error?.delivery === 'unknown') return false;
+  if (isPreflightSendError(error)) return true;
+  const { definite, uncertain } = classifyTransportFailure(error);
+  return definite && !uncertain;
+}
+
 /** 被禁言时报给模型的错误文案（模型当轮可见，可直接决定"先不发言"）。 */
 function muteError(untilTs) {
   if (!untilTs) return '本群全员禁言中，本轮先不发言';
@@ -373,10 +390,12 @@ export class SendQueue {
     // 回退值必须与 config.js 的默认值一致（80）。此前这里是 8，
     // 配置缺失/为 0 时限频突然收紧 10 倍，行为不可预测。
     if (minute.length >= Math.max(1, Number(cfg.maxPerMinute) || DEFAULT_MAX_PER_MINUTE)) {
-      throw new Error(`发送频率超限（每分钟最多 ${cfg.maxPerMinute || DEFAULT_MAX_PER_MINUTE} 条），请等一会再发`);
+      throw Object.assign(new Error(`发送频率超限（每分钟最多 ${cfg.maxPerMinute || DEFAULT_MAX_PER_MINUTE} 条），请等一会再发`), {
+        code: 'SEND_RATE_LIMITED'
+      });
     }
     if (hour.length >= Math.max(1, Number(cfg.maxPerHour) || DEFAULT_MAX_PER_HOUR)) {
-      throw new Error(`发送频率超限（每小时最多 ${cfg.maxPerHour} 条）`);
+      throw Object.assign(new Error(`发送频率超限（每小时最多 ${cfg.maxPerHour} 条）`), { code: 'SEND_RATE_LIMITED' });
     }
     minute.push(now);
     hour.push(now);
@@ -533,6 +552,11 @@ export class SendQueue {
       else parts.push(plain);
     }
     if (!parts.length) throw new Error('消息内容为空');
+    // 同一 run 已有结果未知的发送：这批新的多分条整体不再开新消息（与其它发送入口同口径）。
+    // 但**批内**不再逐条拦：第 2 条结果未知时，第 3 条是同一轮已经规划好的内容，
+    // 跳过它等于静默丢话（2026-11-29 盲审 P1）。批内继续按顺序发，outbox 仍会把这轮
+    // 记成 unknown 等人工核对，后续新的 send 调用仍被这道前置守卫挡住。
+    if (options.runId && this.store.hasUncertainEffects(options.runId)) throw new Error('Previous send delivery is uncertain');
     // 显式 atUserId 优先；只有正文里真的出现 @ 才查成员表并展开成 at 段。
     const mentionMembers = kind === 'group' && !options.atUserId && parts.some((text) => text.includes('@'))
       ? await this.#mentionMembersFor(chatKey) : [];
@@ -548,8 +572,13 @@ export class SendQueue {
       const mentionParts = mentionMembers.length && text.includes('@')
         ? buildMentionParts(text, mentionMembers) : null;
       promises.push(chain(async () => {
+        // 送达保护要在**批次真正开始**时再判一次：两个批次可能在入队前都通过了上面的预检，
+        // 第一批超时写成 unknown 后，第二批不能继续发（同 runId 的后续消息等人工核对）。
+        // 只查每批第一条；同一批内第 2 条起是已经规划好的续发，仍按原语义继续。
+        if (i === 0 && options.runId && this.store.hasUncertainEffects(options.runId)) {
+          throw new Error('Previous send delivery is uncertain');
+        }
         assertCanSend(chatKey, options.signal, { gameScoped: options.gameScoped === true });
-        if (options.runId && this.store.hasUncertainEffects(options.runId)) throw new Error('Previous send delivery is uncertain');
         this.#checkRate(chatKey);
         // 先亮"正在输入"再等间隔：对方看到的状态是"它正在打字"，而不是干等（私聊限定）。
         await this.#signalTyping(kind, id, options);
@@ -580,7 +609,7 @@ export class SendQueue {
           eventKind: options.eventKind || 'message'
           });
         this.onSent?.({ chatKey, text, messageId: data?.message_id ?? null });
-        });        return { text, messageId: data?.message_id ?? null, at: formatClockTime(ts) };
+        });        return { text, messageId: data?.message_id ?? null, at: formatClockTime(ts), atMs: ts };
       }));
     }
 
@@ -592,7 +621,7 @@ export class SendQueue {
       if (r.status === 'fulfilled') sent.push(r.value);
       // 带上 index 和原文：调用方需要知道"哪一条"失败了（才能重发或告知模型）。
       // 原先 failed 里只有 error，没有任何定位信息。
-      else failed.push({ index: i, text: parts[i], error: String(r.reason?.message ?? r.reason) });
+      else failed.push({ index: i, text: parts[i], error: String(r.reason?.message ?? r.reason), code: String(r.reason?.code || '') });
     }
     // 部分成功也要让调用方知道：原先只在"全败"时抛错，部分成功会静默丢消息
     if (failed.length > 0) {

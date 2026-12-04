@@ -5,7 +5,7 @@
 'use strict';
 
 
-import { currentAppearance } from '../app.js';
+import { currentAppearance, invalidateConfigLoads } from '../app.js';
 import { api } from '../core/api.js';
 import { appearancePatch } from '../core/appearance.js';
 import { ASR_SERVICES } from '../core/constants.js';
@@ -18,6 +18,7 @@ import {
   normalizeStickerCollectMax, normalizeStickerMax, parseList, sliderToTierUI
 } from '../core/format.js';
 import { state } from '../core/state.js';
+import { isRevealedSecret } from './key-toggles.js';
 import { pickedSessionValues } from '../core/session-picker.js';
 import { buildPerChatPatch } from './persona-per-chat.js';
 // 「平台能力」页的键表与配额行：渲染在 platform.js，这里只按同一份键名读控件
@@ -75,6 +76,14 @@ function parseJsonField(raw, fallback, label) {
   try { return JSON.parse(text); } catch { throw new Error(`${label} 不是合法 JSON`); }
 }
 
+/** 「显示」回填的旧主机 Key，在表单地址换了主机后不能再当新 Key 保存（同 api 主渠道口径）。 */
+function revealedKeyForOtherHost(inputId, value, savedUrl, targetUrl) {
+  if (!value || value === '******' || !isRevealedSecret(inputId, value)) return false;
+  const saved = hostOfUrl(savedUrl || '');
+  const target = hostOfUrl(targetUrl || '');
+  return Boolean(saved && target && saved !== target);
+}
+
 async function saveConfig({ quiet = false } = {}) {
   const c = state.config;
   // 只在当前区块的元素存在时才读取，避免“每个区块保存时读取其他区块元素”导致的 null 报错。
@@ -88,6 +97,9 @@ async function saveConfig({ quiet = false } = {}) {
     return node ? node.checked : fallback;
   };
   const sec = state.settingsSection || 'api';
+  // 目录提供商的 Key 存在 providers 里，和 /api/config 是两次写。
+  // 先记下来，等配置保存成功后再写：配置冲突/校验失败时不能已经把 Key 换掉了。
+  let pendingApiKeyWrite = null;
 
   const patch = {};
 
@@ -698,11 +710,8 @@ async function saveConfig({ quiet = false } = {}) {
     if (enteredApiKey && enteredApiKey !== '******') {
       const pid = c.api?.provider;
       if (pid) {
-        // 目录提供商的 Key 单独存（不能覆盖别的提供商的 Key）
-        await api('/api/providers/set-key', {
-          method: 'POST',
-          body: JSON.stringify({ providerId: pid, apiKey: enteredApiKey })
-        });
+        // 目录提供商的 Key 单独存（不能覆盖别的提供商的 Key），但必须等配置落盘成功后再写
+        pendingApiKeyWrite = { providerId: pid, apiKey: enteredApiKey };
       } else {
         patch.api.apiKey = enteredApiKey;
       }
@@ -767,6 +776,7 @@ async function saveConfig({ quiet = false } = {}) {
         const t = c.tts || {};
         const keyNode = document.querySelector('#cfg-tts-key');
         const rawKey = keyNode ? keyNode.value.trim() : '';
+        const ttsBaseUrl = String(val('#cfg-tts-baseurl', t.baseUrl || '') || '').trim();
         return {
           ...t,
           enabled: chk('#cfg-tts-enabled', t.enabled === true),
@@ -778,7 +788,7 @@ async function saveConfig({ quiet = false } = {}) {
           // Key 归属按"选中的预设 id"算（custom/openai/siliconflow/…）：自建地址不在预设
           // 主机表里，服务端只按地址反查会落到 provider 字符串上（2026-09-29 审查 P0）
           service: document.querySelector('#cfg-tts-service')?.value || '',
-          baseUrl: String(val('#cfg-tts-baseurl', t.baseUrl || '') || '').trim(),
+          baseUrl: ttsBaseUrl,
           appId: String(val('#cfg-tts-appid', t.appId || '') || '').trim(),
           cluster: String(val('#cfg-tts-cluster', t.cluster || '') || '').trim(),
           resourceId: String(val('#cfg-tts-resourceid', t.resourceId || '') || '').trim(),
@@ -790,8 +800,9 @@ async function saveConfig({ quiet = false } = {}) {
           gain: Math.min(10, Math.max(-10, Number(val('#cfg-tts-gain', t.gain ?? 0)) || 0)),
           maxPerHour: intKeepPositive(val('#cfg-tts-max', t.maxPerHour ?? 30), t.maxPerHour, 1, 200, 30),
           maxPerHourPerChat: intKeepPositive(val('#cfg-tts-max-perchat', t.maxPerHourPerChat ?? 6), t.maxPerHourPerChat, 1, 200, 6),
-          // 只送"这一家新填的"；掩码/空 = 保持（服务端合并进 keys[这家]）
-          apiKeyInput: rawKey === '******' ? '' : rawKey
+          // 只送"这一家新填的"；掩码/空 = 保持（服务端合并进 keys[这家]）。
+          // 「显示」出来的旧主机明文 + 地址换主机同样按"没填"处理，不能钉到新主机上。
+          apiKeyInput: revealedKeyForOtherHost('cfg-tts-key', rawKey, t.baseUrl, ttsBaseUrl) ? '' : (rawKey === '******' ? '' : rawKey)
         };
       })();
       // 图片生成：与 tts 同页（同一个 if 分支内），Key 语义也一样（掩码/空 = 保持原值）
@@ -799,12 +810,13 @@ async function saveConfig({ quiet = false } = {}) {
         const g = c.imageGen || {};
         const keyNode = document.querySelector('#cfg-img-key');
         const rawKey = keyNode ? keyNode.value.trim() : '';
+        const imgBaseUrl = String(val('#cfg-img-baseurl', g.baseUrl || '') || '').trim();
         return {
           ...g,
           enabled: chk('#cfg-img-enabled', g.enabled === true),
           autoSend: chk('#cfg-img-autosend', g.autoSend !== false),
           sendAs: val('#cfg-img-send-as', g.sendAs === 'image' ? 'image' : 'sticker') === 'image' ? 'image' : 'sticker',
-          baseUrl: String(val('#cfg-img-baseurl', g.baseUrl || '') || '').trim(),
+          baseUrl: imgBaseUrl,
           model: String(val('#cfg-img-model', g.model || '') || '').trim(),
           size: String(val('#cfg-img-size', g.size || '') || '').trim(),
           // 服务商文档里的怪参数（如 Moss 的 output_watermark）走这里；空 = 清空。
@@ -836,8 +848,10 @@ async function saveConfig({ quiet = false } = {}) {
             val('#cfg-img-timeout', (g.timeoutMs > 0 ? g.timeoutMs : 120000) / 1000),
             (g.timeoutMs > 0 ? g.timeoutMs : 120000) / 1000, 10, 240, 120
           ) * 1000),
-          // 服务端据此合并：掩码/空 = 保持原 Key；新输入才替换
-          ...(rawKey && rawKey !== '******' ? { apiKey: rawKey } : {})
+          // 服务端据此合并：掩码/空 = 保持原 Key；新输入才替换。
+          // 换主机的"显示"明文不能带过去（与 TTS/主渠道同一口径）。
+          ...(rawKey && rawKey !== '******' && !revealedKeyForOtherHost('cfg-img-key', rawKey, g.baseUrl, imgBaseUrl)
+            ? { apiKey: rawKey } : {})
         };
       })();
   }
@@ -1462,7 +1476,21 @@ async function saveConfig({ quiet = false } = {}) {
     if (choice !== 'overwrite') throw error;
     data = await postConfig(true);
   }
+  invalidateConfigLoads();
   state.config = data.config;
+  // 配置已经落盘，再写 Key；Key 失败不回滚配置（回滚会丢掉用户刚保存的其它设置），
+  // 但要把错误带回给调用方，让保存条明确显示哪一步没成。
+  let keyWriteError = '';
+  if (pendingApiKeyWrite) {
+    try {
+      await api('/api/providers/set-key', {
+        method: 'POST',
+        body: JSON.stringify(pendingApiKeyWrite)
+      });
+    } catch (error) {
+      keyWriteError = String(error?.message ?? error);
+    }
+  }
   // 保存成功（含 quiet 的开关/预览类保存）就清掉"有未保存改动"：否则实验功能等入口
   // 存完仍显示未保存，切换分区/离开设置时会误弹确认，用户学会无脑点确认后真改动也拦不住。
   state.settingsDirty = false;
@@ -1486,6 +1514,11 @@ async function saveConfig({ quiet = false } = {}) {
   }
   syncGraduatedFeatureNavigation(state.config);
   if (!quiet) setStatusLabel('#model-label', `模型：${state.config.api.model || '未设置'}`);
+  if (keyWriteError) {
+    // 配置保存成功但 Key 没写进去：保持“未保存”状态，用户再点一次保存即可补写。
+    state.settingsDirty = true;
+    data.keyWriteError = keyWriteError;
+  }
   return data;
 }
 

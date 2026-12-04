@@ -297,6 +297,19 @@ export class PluginRegistry {
     return this.#serialize(() => this.#startImpl());
   }
 
+  /**
+   * 空令牌的控制台把任意 loopback 对端当操作员，而插件子进程也是 loopback 客户端。
+   * 本机又拦不住插件网络时（非 Linux / userns 被禁 / plugins.networkIsolation=false），
+   * 插件可读明文 Key、轮换令牌、写 mcp.servers 并以宿主用户起进程（2026-11-04 复核 P1）。
+   * 所有启动路径（常驻、懒拉起、reload、崩溃重启）都必须过这一道，不能只在 #startImpl 判。
+   */
+  #consoleGateError(cfg) {
+    if (this.getConsoleToken() !== '') return '';
+    if (cfg.networkIsolation && networkIsolationSupported().ok) return '';
+    return '控制台没有设置 server.token，而本机无法隔离插件网络 —— '
+      + '插件可以访问 127.0.0.1 的控制台接口。请先在控制台设置令牌，或在支持网络命名空间的 Linux 上运行';
+  }
+
   async #startImpl() {
     this.started = true;
     // 先恢复崩溃遗留的写 journal（不依赖插件是否启用）：admitted 且早于本进程启动的
@@ -315,14 +328,10 @@ export class PluginRegistry {
       this.log(`插件未加载：本机隔离不可用（${isolated.error}）。要么换支持 --permission 的 Node，要么在配置里明确关掉 plugins.requireIsolation`);
       return { started: [], skipped: 'no-isolation' };
     }
-    // 空令牌的控制台把任意 loopback 对端当操作员，而插件子进程也是 loopback 客户端。
-    // 本机又拦不住插件网络时（非 Linux / userns 被禁 / plugins.networkIsolation=false），
-    // 插件可读明文 Key、轮换令牌、写 mcp.servers 并以宿主用户起进程（2026-11-04 复核 P1）。
-    // 有令牌或确有网络隔离，两者满足其一才放行。
-    const consoleToken = this.getConsoleToken();
-    if (consoleToken === '' && !(cfg.networkIsolation && networkIsolationSupported().ok)) {
-      this.log('插件未加载：控制台没有设置 server.token，而本机无法隔离插件网络 —— '
-        + '插件可以访问 127.0.0.1 的控制台接口。请先在控制台设置令牌，或在支持网络命名空间的 Linux 上运行');
+    // 空令牌 + 无网络隔离：插件能读写控制台接口，一律不加载（所有启动路径共用）。
+    const gateError = this.#consoleGateError(cfg);
+    if (gateError) {
+      this.log(`插件未加载：${gateError}`);
       return { started: [], skipped: 'console-token-required' };
     }
     const started = [];
@@ -373,7 +382,9 @@ export class PluginRegistry {
         requireNetworkIsolation: cfg.requireNetworkIsolation,
         limits: cfg.limits,
         getSender: () => this.getSender(),
-        getSettings: () => this.#config().settings[item.id] ?? {}
+        getSettings: () => this.#config().settings[item.id] ?? {},
+        // 崩溃重启走 host.start()，不在 registry 的启动路径上：把门禁一并带进去。
+        startGate: () => this.#consoleGateError(this.#config())
       });
   }
 
@@ -396,6 +407,12 @@ export class PluginRegistry {
     const inFlight = this.starting.get(id);
     if (inFlight) return inFlight;
     const cfgNow = this.#config();
+    const gateError = this.#consoleGateError(cfgNow);
+    if (gateError) {
+      host.lastError = gateError;
+      this.log(`插件 ${id} 按需启动被拒绝：${gateError}`);
+      return null;
+    }
     if (this.#totalMemoryExceeded(cfgNow)) {
       host.lastError = `E_TOTAL_MEMORY：插件总内存已达上限 ${cfgNow.limits.totalMemoryMb}MB，未启动`;
       return null;
@@ -441,6 +458,12 @@ export class PluginRegistry {
     // 停服开始后不再拉起任何插件进程：否则停机时仍在排队的 reload 会在
     // pluginRegistry.stop() 之后把子进程重新 spawn 成孤儿。
     if (this.stopped) return false;
+    // 门禁必须在**所有**启动路径上判：reload/按需拉起不能绕过 #startImpl 的检查。
+    const gateError = this.#consoleGateError(cfg);
+    if (gateError) {
+      this.log(`插件 ${item.id} 未启动：${gateError}`);
+      return false;
+    }
     // engines.minVersion 必须在**所有**启动路径上判：常驻、懒启动登记、reload、按需拉起。
     if (!this.#enginesOk(item.manifest)) {
       this.log(`插件 ${item.id} 要求宿主 ≥ ${item.manifest.engines?.minVersion}，本机是 ${HOST_VERSION}，不予加载`);
@@ -582,6 +605,8 @@ export class PluginRegistry {
     if (!this.#enginesOk(item.manifest)) {
       return { ok: false, error: `插件要求宿主 ≥ ${item.manifest.engines?.minVersion}，本机是 ${HOST_VERSION}` };
     }
+    const gateError = this.#consoleGateError(cfg);
+    if (gateError) return { ok: false, error: gateError };
     // 懒启动插件重载后**停在待命状态**：等下次真要用再起（重启整个插件进程本来就是重载语义）
     if (this.#isLazy(cfg, item.manifest)) { this.#registerIdleHost(item, cfg); return { ok: true, running: false, lazy: true }; }
     const ok = await this.#startOne(item, cfg);
@@ -1175,6 +1200,15 @@ export class PluginRegistry {
   }
 
   /** 控制台与巡检用：每个插件为什么在跑/为什么没跑，都要能答上来。 */
+  /** 当前安装清单的完整 manifest hash；list() 返回的是投影（tools 已变成名字），不能拿来算。 */
+  manifestHash(id) {
+    const key = String(id || '');
+    const manifest = this.hosts.get(key)?.manifest
+      || this.discovered.find((entry) => entry.id === key)?.manifest;
+    if (!manifest) return '';
+    try { return hashManifest(manifest); } catch { return ''; }
+  }
+
   list() {
     const cfg = this.#config();
     // 每次现扫：用户按文档"把目录拷进 plugins/"之后，控制台刷新一下就该看得见（此前要重启）

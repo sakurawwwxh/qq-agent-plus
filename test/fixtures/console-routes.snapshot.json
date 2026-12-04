@@ -517,6 +517,12 @@
   },
   {
     "method": "GET",
+    "path": "/api/plugins/write-ops",
+    "auth": true,
+    "keyEndpoint": false
+  },
+  {
+    "method": "GET",
     "path": "/api/plugins/settings",
     "auth": true,
     "keyEndpoint": false

@@ -11,6 +11,7 @@ import {
   emptyUsage
 } from '../llm/llm.js';
 import { safeFetchBinary, validateImageUrl } from '../llm/safe-fetch.js';
+import { normalizeMessageSegments } from '../onebot/onebot.js';
 import { convertGifToStillStrip } from '../tools/image-downsample.js';
 import { sanitizeUserText, settleWithDeadline } from '../core/util.js';
 import { filterBlockedHistory } from '../core/blocklist.js';
@@ -37,7 +38,6 @@ import {
 } from '../core/util.js';
 import { resolveToolCalls } from '../tools/inline-tools.js';
 import { newTraceId, withTrace } from '../core/logger.js';
-
 const STATE_FILE = path.join(DATA_DIR, 'daily-moments.json');
 const DAY_MS = 24 * 60 * 60 * 1000;
 const BLOCKING_STATUSES = new Set([
@@ -1736,7 +1736,7 @@ export class DailyMomentsManager {
     if (candidate.type === 'message' && candidate.mid != null) {
       try {
         const message = await this.onebot.getMsg(candidate.mid);
-        const images = (Array.isArray(message?.message) ? message.message : [])
+        const images = (normalizeMessageSegments(message?.message) || [])
           .filter((segment) => segment?.type === 'image');
         // 不能回退到 images[0]：序号对不上时宁可走落库地址，也不能发一张模型没选的图。
         const image = images[candidate.mediaIndex];

@@ -10,7 +10,11 @@ function makeService({ enabled = true, chats = [], owner = '900001', decision = 
     getConfig: () => ({
       admin: { ownerUin: owner, groupCommands: { enabled, chats } },
       api: { budget },
-      livingMemory
+      livingMemory,
+      // 按群档位：全局 30%，本群 0% —— 行为卡必须说本群的值（issue #121）
+      store: { unifiedTier: false, sliderMode: 'probability', randomPercent: 30, groupSliderPos: { 1: 0 } },
+      conversation: { mode: 'legacy', unifiedMode: false, groupModes: { 1: 'threaded' } },
+      groupGame: { enabled: true, chats: ['group:2'] }   // 本群 1 不在游戏白名单
     }),
     getStatus: () => ({
       snapshot: () => ({
@@ -64,7 +68,11 @@ test('owner 群内状态/行为卡/最近决策/结束游戏都直接回复，�
   assert.equal(accepted.length, 6, '命令执行前就要收口消息');
   assert.equal(sent.length, 5, '结束游戏由引擎自己播报，不重复补一条确认');
   assert.match(sent[0].text, /pending 2/);
-  assert.match(sent.find((item) => /本群机器人说明/.test(item.text)).text, /回复策略/);
+  const card = sent.find((item) => /本群机器人说明/.test(item.text)).text;
+  assert.match(card, /回复策略/);
+  assert.match(card, /约 0% 概率回应/, '行为卡要读按群概率，不能把全局 30% 说成本群的');
+  assert.match(card, /对话模式：threaded/, '行为卡要读按群对话模式，不能拿全局 legacy');
+  assert.match(card, /本群不在游戏白名单/, '全局开着但本群没勾选，不能报"开启"');
   assert.match(sent.find((item) => /最近决策/.test(item.text)).text, /随机未命中/);
   assert.deepEqual(stopped, ['group:1']);
 });

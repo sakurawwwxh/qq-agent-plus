@@ -53,8 +53,18 @@ async function bootConsole(t, options = {}) {
   return { app, port, token };
 }
 
+/** 登录拿 Cookie：SSE 不再接受查询串令牌，EventSource 依赖登录 Cookie。 */
+async function loginCookie(port, token) {
+  const res = await fetch(`http://127.0.0.1:${port}/api/login`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token })
+  });
+  if (!res.ok) throw new Error(`登录失败：HTTP ${res.status}`);
+  return String(res.headers.get('set-cookie') || '').split(';')[0];
+}
+
 /** 裸 socket 连 SSE：EventSource 优先，这里要能"故意不读"，所以手写请求。 */
-function connectStream(port, token) {
+function connectStream(port, cookie) {
   const state = { text: '', ended: false, closed: false };
   const socket = net.connect(port, '127.0.0.1');
   socket.on('data', (chunk) => { state.text += chunk.toString('utf8'); });
@@ -62,8 +72,8 @@ function connectStream(port, token) {
   socket.on('close', () => { state.closed = true; });
   socket.on('error', () => { state.closed = true; });
   socket.write(
-    `GET /api/events?token=${encodeURIComponent(token)} HTTP/1.1\r\n`
-    + `Host: 127.0.0.1:${port}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n`
+    `GET /api/events HTTP/1.1\r\n`
+    + `Host: 127.0.0.1:${port}\r\nCookie: ${cookie}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n\r\n`
   );
   return { socket, state };
 }
@@ -71,7 +81,8 @@ function connectStream(port, token) {
 test('事件流：定期发注释行心跳（EventSource 会忽略）', async (t) => {
   // 心跳只在测试里调快；生产是 20 秒一次
   const { port, token } = await bootConsole(t, { createApp: { sseHeartbeatMs: 40 } });
-  const { socket, state } = connectStream(port, token);
+  const cookie = await loginCookie(port, token);
+  const { socket, state } = connectStream(port, cookie);
   t.after(() => socket.destroy());
 
   assert.ok(await waitFor(() => state.text.includes('event: hello')), `没有收到开头事件：${state.text}`);
@@ -88,7 +99,8 @@ test('事件流：积压超过上限的客户端被丢掉、收到 FIN、之后�
     // 上限调到 4KB、心跳调到很远，让背压成为唯一会触发丢弃的原因
     createApp: { sseBacklogLimit: 4096, sseHeartbeatMs: 60000 }
   });
-  const { socket, state } = connectStream(port, token);
+  const cookie = await loginCookie(port, token);
+  const { socket, state } = connectStream(port, cookie);
   t.after(() => socket.destroy());
   assert.ok(await waitFor(() => state.text.includes('event: hello')), `没有收到开头事件：${state.text}`);
 
@@ -117,7 +129,8 @@ test('事件流：积压超过上限的客户端被丢掉、收到 FIN、之后�
 
 test('事件流：对端断开后广播不报错，控制台照常服务', async (t) => {
   const { app, port, token } = await bootConsole(t);
-  const { socket, state } = connectStream(port, token);
+  const cookie = await loginCookie(port, token);
+  const { socket, state } = connectStream(port, cookie);
   assert.ok(await waitFor(() => state.text.includes('event: hello')), `没有收到开头事件：${state.text}`);
   socket.destroy();
   await sleep(120);   // 让服务端处理掉 close
@@ -127,4 +140,20 @@ test('事件流：对端断开后广播不报错，控制台照常服务', async
   });
   assert.equal(response.status, 200, '一个客户端消失不该影响控制台');
   await response.json();
+});
+
+test('session-update 的裸 id 字符串也要归一化成结构化帧（UI 只认 sessionId）', async (t) => {
+  const { app, port, token } = await bootConsole(t);
+  const session = app.sessions.create({ chatKey: 'group:1', trigger: 'message' });
+  const cookie = await loginCookie(port, token);
+  const { socket, state } = connectStream(port, cookie);
+  t.after(() => { socket.destroy(); app.sessions.current?.delete?.(session.id); });
+  assert.ok(await waitFor(() => state.text.includes('event: hello')), `没有收到开头事件：${state.text}`);
+
+  app.emit('session-update', session.id);   // 编排器/工具层历史上就是发裸字符串
+
+  assert.ok(await waitFor(() => state.text.includes('event: session-update')), `没有收到 session-update：${state.text}`);
+  assert.ok(await waitFor(() => state.text.includes(`"sessionId":"${session.id}"`)),
+    `帧里必须有 sessionId 字段：${state.text}`);
+  assert.equal(state.text.includes(`data: ${JSON.stringify(session.id)}`), false, '不能只发裸字符串 id');
 });

@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { rmDirBestEffort } from './helpers/cleanup.mjs';
 
 const {
-  admitWrite, settleWriteOp, recoverWriteOps, resolveWriteOp, listWriteOps,
+  admitWrite, settleWriteOp, recoverWriteOps, resolveWriteOp, listWriteOps, listAllWriteOps, countAllWriteOps,
   grantApproval, checkApproval, refundApproval, revokeApproval, requestPendingApproval, approvePendingApproval,
   rejectPendingApproval, clearPluginGrants, resetPluginGrants, listPendingApprovals
 } = await import('../src/plugins/grants.js');
@@ -202,6 +202,106 @@ test('卸载归档 unknown；重置授权保留 unknown 与配额', (t) => {
   assert.equal(saved.writeOps[admitted.opId].state, 'unknown');
 });
 
+test('卸载归档写失败：保留原记录并抛错，不能先删证据', (t) => {
+  const dir = makeDir(t);
+  grantApproval(dir, 'p', 'write', { target: 'A', preview: 'hello', uses: 1 });
+  const admitted = admitWrite(dir, 'p', 'write', {
+    target: 'A', preview: 'hello', quotaLimit: 3, floorMs: 0
+  });
+  settleWriteOp(dir, 'p', admitted.opId, { outcome: 'unknown' });
+  const grants = path.join(dir, 'plugin-grants', 'p.json');
+  const archive = `${grants}.unknown.json`;
+  const originalWrite = fs.writeFileSync;
+  fs.writeFileSync = (file, ...args) => {
+    if (String(file).includes('.unknown.json')) {
+      throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    }
+    return originalWrite.call(fs, file, ...args);
+  };
+  try {
+    assert.throws(() => clearPluginGrants(dir, 'p'), /归档失败/);
+  } finally {
+    fs.writeFileSync = originalWrite;
+  }
+  assert.ok(fs.existsSync(grants), '归档失败时原记录必须还在');
+  assert.equal(stateOf(dir).writeOps[admitted.opId].state, 'unknown');
+  assert.equal(fs.existsSync(archive), false, '失败的归档不能留下半份文件');
+});
+
+test('同 id 重装后再次卸载：归档按操作 ID 合并，不能覆盖上一笔未知操作', (t) => {
+  const dir = makeDir(t);
+  grantApproval(dir, 'p', 'write', { target: 'A', preview: 'first', uses: 1 });
+  const first = admitWrite(dir, 'p', 'write', {
+    target: 'A', preview: 'first', quotaLimit: 3, floorMs: 0
+  });
+  settleWriteOp(dir, 'p', first.opId, { outcome: 'unknown' });
+  clearPluginGrants(dir, 'p');
+
+  grantApproval(dir, 'p', 'write', { target: 'B', preview: 'second', uses: 1 });
+  const second = admitWrite(dir, 'p', 'write', {
+    target: 'B', preview: 'second', quotaLimit: 3, floorMs: 0
+  });
+  settleWriteOp(dir, 'p', second.opId, { outcome: 'unknown' });
+  clearPluginGrants(dir, 'p');
+
+  const archive = path.join(dir, 'plugin-grants', 'p.json.unknown.json');
+  const saved = JSON.parse(fs.readFileSync(archive, 'utf8'));
+  assert.equal(saved.writeOps[first.opId].state, 'unknown', '第一次卸载的待核对操作不能丢');
+  assert.equal(saved.writeOps[second.opId].state, 'unknown', '第二次卸载的待核对操作也要在');
+  assert.equal(fs.existsSync(path.join(dir, 'plugin-grants', 'p.json')), false);
+});
+
+test('全局待核对列表：坏归档不能吞掉同插件当前 unknown，计数不受列表上限影响', (t) => {
+  const dir = makeDir(t);
+  grantApproval(dir, 'p', 'write', { target: 'A', preview: 'old', uses: 200 });
+  const first = admitWrite(dir, 'p', 'write', { target: 'A', preview: 'old', quotaLimit: 200, floorMs: 0 });
+  settleWriteOp(dir, 'p', first.opId, { outcome: 'unknown' });
+  // 同插件归档损坏：当前账本里的 unknown 仍必须列出来。
+  fs.writeFileSync(path.join(dir, 'plugin-grants', 'p.json.unknown.json'), '{broken');
+  const listed = listAllWriteOps(dir, { state: 'unknown' });
+  assert.ok(listed.some((op) => op.pluginId === 'p' && op.id === first.opId), '坏归档不能遮蔽当前记录');
+  assert.ok(listWriteOps(dir, 'p', { state: 'unknown', tolerateArchiveError: true })
+    .some((op) => op.id === first.opId), '单插件详情路径也要能容错显示当前账本');
+
+  // 110 条 unknown：列表按分页上限返回 100，侧栏计数必须是精确的 110。
+  for (let i = 0; i < 109; i += 1) {
+    const op = admitWrite(dir, 'p', 'write', { target: 'A', preview: 'old', quotaLimit: 200, floorMs: 0 });
+    settleWriteOp(dir, 'p', op.opId, { outcome: 'unknown' });
+  }
+  assert.equal(listAllWriteOps(dir, { state: 'unknown' }).length, 100, '列表有上限');
+  assert.equal(countAllWriteOps(dir, { state: 'unknown' }), 110, '计数不能被列表上限截断');
+});
+
+test('卸载归档记录能被列表和核对入口处理，且不退款到新安装实例', (t) => {
+  const dir = makeDir(t);
+  grantApproval(dir, 'p', 'write', { target: 'A', preview: 'old', uses: 1 });
+  const old = admitWrite(dir, 'p', 'write', { target: 'A', preview: 'old', quotaLimit: 3, floorMs: 0 });
+  settleWriteOp(dir, 'p', old.opId, { outcome: 'unknown' });
+  clearPluginGrants(dir, 'p');
+
+  // 同 id 新安装：产生自己的批准、配额与一条 admitted 操作
+  grantApproval(dir, 'p', 'write', { target: 'B', preview: 'new', uses: 2 });
+  admitWrite(dir, 'p', 'write', { target: 'B', preview: 'new', quotaLimit: 5, floorMs: 0 });
+  const before = stateOf(dir);
+  const listed = listWriteOps(dir, 'p', { state: 'unknown' });
+  assert.equal(listed.length, 1, '卸载后的 unknown 归档要能被列表读出来');
+  assert.equal(listed[0].id, old.opId);
+  assert.equal(listed[0].archived, true);
+  const allUnknown = listAllWriteOps(dir, { state: 'unknown' });
+  assert.ok(allUnknown.some((op) => op.pluginId === 'p' && op.id === old.opId),
+    '全局核对入口要能跨插件读到卸载归档');
+
+  const resolved = resolveWriteOp(dir, 'p', old.opId, { executed: false, by: 'admin' });
+  assert.equal(resolved.state, 'resolved-refunded');
+  assert.equal(resolved.archived, true);
+  assert.equal(resolved.quotaRefund, 'archived');
+  assert.deepEqual(stateOf(dir), before, '归档核对不能动新安装的批准或配额');
+  const archive = JSON.parse(fs.readFileSync(path.join(dir, 'plugin-grants', 'p.json.unknown.json'), 'utf8'));
+  assert.equal(archive.writeOps[old.opId].state, 'resolved-refunded');
+  assert.equal(archive.writeOps[old.opId].resolvedBy, 'admin');
+  assert.equal(listWriteOps(dir, 'p', { state: 'unknown' }).length, 0, '核对后不再是 unknown');
+});
+
 test('迟到退款按 grantId 定位：不能加到后来同键的新通行证上', (t) => {
   const dir = makeDir(t);
   const oldGrant = grantApproval(dir, 'p', 'write', {
@@ -254,4 +354,19 @@ test('grants 文件损坏：准入 fail-closed，不生成通配批准', (t) => 
   });
   assert.equal(out.admitted, false);
   assert.equal(out.needsApproval, true);
+});
+
+test('卸载时还在途的 admitted 要转成可核对的 unknown 归档', (t) => {
+  const dir = makeDir(t);
+  grantApproval(dir, 'p', 'write', { target: 'A', preview: 'inflight', uses: 1 });
+  const inflight = admitWrite(dir, 'p', 'write', {
+    target: 'A', preview: 'inflight', quotaLimit: 3, floorMs: 0
+  });
+  clearPluginGrants(dir, 'p');
+  const listed = listWriteOps(dir, 'p', { state: 'unknown' });
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].id, inflight.opId);
+  assert.equal(listed[0].archived, true);
+  const resolved = resolveWriteOp(dir, 'p', inflight.opId, { executed: false, by: 'admin' });
+  assert.equal(resolved.state, 'resolved-refunded');
 });

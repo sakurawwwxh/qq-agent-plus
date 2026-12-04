@@ -341,6 +341,11 @@ test('⑧ F3：老配置内联在 providers[].apiKey 的 Key，「加/删模型�
 
   removeModelFromProvider('legacy-1', 'm3');
   assert.equal(currentProviders()[0]?.apiKey, 'sk-LEGACY-INLINE', '删模型之后同样不能丢');
+  // 删掉的正是当前模型：api.model 要切到该家剩余的第一个，不能继续指向不存在的 id。
+  const liveCfg = getConfig();
+  liveCfg.api = { ...(liveCfg.api || {}), provider: 'legacy-1', model: 'm1' };
+  removeModelFromProvider('legacy-1', 'm1');
+  assert.equal(getConfig().api.model, 'm2', '删当前模型后自动切到剩余模型');
   // 已经在 providerKeys 里的不被内联那份覆盖（内联可能更旧）
   cfg.providers[0].apiKey = 'sk-OLDER-INLINE';
   addModelsToProvider('legacy-1', [{ id: 'm4', name: 'M4' }]);
@@ -927,10 +932,10 @@ test('㊲ P3：#wake 与派发预检的「这批未读里有没有 @」必须用
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/\/\/[^\n]*/g, '');
   const regions = {
-    '派发预检 #budgetWouldDrop': ['#budgetWouldDrop(chatKey) {', 1000],
+    '派发预检 #budgetWouldDrop': ['#budgetWouldDrop(chatKey,', 1000],
     'degrade 闸门 #wake': ['if (!proactive) {', 500],
     'pacing 的 @ 例外': ['if (this.#pacingApplies(chatKey)) {', 500],
-    '#predictTier 的未读扫描': ['#predictTier(chatKey, { roll } = {}) {', 500]
+    '#predictTier 的未读扫描': ['#predictTier(chatKey, {', 500]
   };
   for (const [name, [anchor, span]] of Object.entries(regions)) {
     const at = src.indexOf(anchor);

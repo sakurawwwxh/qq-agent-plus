@@ -103,7 +103,7 @@ CREDS="$(printf '%s\n' "$REMOTE_OUT" | sed -n '/^__CREDS__$/,$p' | tail -n +2)"
 
 CONSOLE_URL="http://127.0.0.1:${CONSOLE_PORT}/"
 if [[ -n "$TOKEN" ]]; then
-  CONSOLE_URL="${CONSOLE_URL}?token=${TOKEN}"
+  CONSOLE_URL="${CONSOLE_URL}#token=${TOKEN}"
 fi
 
 info '============================================================'

@@ -565,8 +565,12 @@ export function uninstallPlugin({ id, dataDir, purgeData = false, now = () => Da
   const removed = path.join(root, `.removed-${name}.${now()}`);   // 同上：用 id 字符集里没有的分隔符
   fs.renameSync(target, removed);
   // 备份也属于这个安装实例：留着会让"回退上一版"把已卸载的旧代码换回来。
+  // 清理失败只记警告：此时代码目录已经挪走，抛错会让路由跳过配置/授权/凭据清理，
+  // 留下"插件已消失但仍是启用状态"的半卸载状态。
+  const warnings = [];
   for (const entry of listPluginBackups({ id: name, dataDir })) {
-    fs.rmSync(path.join(root, entry), { recursive: true, force: true });
+    try { fs.rmSync(path.join(root, entry), { recursive: true, force: true }); }
+    catch (error) { warnings.push(`备份 ${entry} 删除失败：${error?.message ?? error}`); }
   }
   let dataPurged = false;
   if (purgeData) {
@@ -582,7 +586,8 @@ export function uninstallPlugin({ id, dataDir, purgeData = false, now = () => Da
     id: name,
     removedDir: removed,
     dataPurged,
-    dataKept: purgeData ? '' : path.join(dataDir, 'plugin-data', name)
+    dataKept: purgeData ? '' : path.join(dataDir, 'plugin-data', name),
+    warnings
   };
 }
 

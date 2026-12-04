@@ -595,6 +595,100 @@ async function readCappedBody(res, maxBytes) {
   return Buffer.concat(chunks, total);
 }
 
+/** 解开源码包后、跑 npm/部署脚本前，用 GitHub 提交树核对文件清单、权限与内容。 */
+function gitBlobSha(body) {
+  return crypto.createHash('sha1').update(`blob ${body.length}\0`).update(body).digest('hex');
+}
+
+function sourceTreeLocalPath(workDir, rel) {
+  const parts = String(rel || '').split('/');
+  if (!parts.length || parts.some((part) => !part || part === '.' || part === '..') || path.isAbsolute(rel)) {
+    throw Object.assign(new Error(`源码包里有非法路径：${rel}`), { retryable: false });
+  }
+  const full = path.join(workDir, ...parts);
+  const check = path.relative(workDir, full);
+  if (!check || check.startsWith('..') || path.isAbsolute(check)) {
+    throw Object.assign(new Error(`源码包路径越界：${rel}`), { retryable: false });
+  }
+  return full;
+}
+
+function collectSourceFiles(root) {
+  const files = new Map();
+  const walk = (dir, prefix) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full, rel);
+      else files.set(rel, full);
+    }
+  };
+  walk(root, '');
+  return files;
+}
+
+async function verifyMaterializedSource(workDir, revision) {
+  const slug = repositorySlug();
+  if (!slug) throw Object.assign(new Error('Automatic update repository is not an approved GitHub HTTPS URL'), { retryable: false });
+  const timeout = networkSettings.fetchTimeoutSeconds * 1000;
+  const tree = await githubApiJson(
+    `/repos/${slug.owner}/${slug.repo}/git/trees/${encodeURIComponent(revision)}?recursive=1`,
+    timeout
+  );
+  if (!tree || tree.truncated === true) {
+    throw Object.assign(new Error('GitHub commit tree is incomplete; refusing to install the source archive'), { retryable: false });
+  }
+  const expected = new Map();
+  for (const entry of Array.isArray(tree.tree) ? tree.tree : []) {
+    if (!entry || typeof entry.path !== 'string') continue;
+    if (entry.type === 'commit') {
+      throw Object.assign(new Error(`Unsupported submodule in commit tree: ${entry.path}`), { retryable: false });
+    }
+    if (entry.type !== 'blob') continue;
+    if (!/^[0-9a-f]{40}$/.test(String(entry.sha || '')) || !['100644', '100755', '120000'].includes(String(entry.mode))) {
+      throw Object.assign(new Error(`Invalid commit tree entry for ${entry.path}`), { retryable: false });
+    }
+    expected.set(entry.path, entry);
+  }
+  if (!expected.size) throw Object.assign(new Error('GitHub commit tree is empty; refusing to install'), { retryable: false });
+
+  const local = collectSourceFiles(workDir);
+  const missing = [...expected.keys()].filter((rel) => !local.has(rel));
+  const extra = [...local.keys()].filter((rel) => !expected.has(rel));
+  if (missing.length || extra.length) {
+    throw Object.assign(new Error(
+      'Source archive does not match the commit tree'
+      + `（缺失 ${missing.slice(0, 3).join('、') || '无'}；多出 ${extra.slice(0, 3).join('、') || '无'}）`
+    ), { retryable: false });
+  }
+  for (const [rel, entry] of expected) {
+    const full = sourceTreeLocalPath(workDir, rel);
+    const stat = fs.lstatSync(full);
+    let body;
+    if (entry.mode === '120000') {
+      if (!stat.isSymbolicLink()) {
+        throw Object.assign(new Error(`Source archive entry is not a symlink: ${rel}`), { retryable: false });
+      }
+      body = Buffer.from(fs.readlinkSync(full), 'utf8');
+    } else {
+      if (!stat.isFile()) {
+        throw Object.assign(new Error(`Source archive entry is not a regular file: ${rel}`), { retryable: false });
+      }
+      if (process.platform !== 'win32' && ((stat.mode & 0o111) !== 0) !== (entry.mode === '100755')) {
+        throw Object.assign(new Error(`Source archive mode mismatch: ${rel}`), { retryable: false });
+      }
+      body = fs.readFileSync(full);
+      // codeload 按 .gitattributes 把 *.bat/*.cmd 的 eol=crlf 应用到了源码包；Git 树里的
+      // blob 仍是 LF。只对这两类反向归一化，保证内容校验对得上（新增 eol 规则会 fail-closed）。
+      if (/\.(bat|cmd)$/i.test(rel)) body = Buffer.from(body.toString('utf8').replace(/\r\n/g, '\n'), 'utf8');
+    }
+    if (gitBlobSha(body) !== entry.sha) {
+      throw Object.assign(new Error(`Source archive content mismatch: ${rel}`), { retryable: false });
+    }
+  }
+  console.log(`[auto-update] 源码包校验通过：${expected.size} 个文件与提交树 ${revision.slice(0, 12)} 一致`);
+}
+
 /** 拉某个 commit 的源码包并解开到 workDir（顶层目录用 --strip-components=1 去掉）。 */
 async function materializeFromApi(workDir, revision) {
   const slug = repositorySlug();
@@ -659,6 +753,7 @@ async function materializeFromApi(workDir, revision) {
   } finally {
     try { fs.rmSync(archive, { force: true }); } catch { /* 临时文件删不掉不影响部署 */ }
   }
+  await verifyMaterializedSource(workDir, revision);
   return url;
 }
 

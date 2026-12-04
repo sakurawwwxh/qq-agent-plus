@@ -38,17 +38,30 @@ export function registerOutboxRoutes(router, deps = {}) {
         chatKey: operation.chatKey
       });
     } catch { /* 联动失败不影响 outbox 核对 */ }
-    if (result !== 'sent') return;
+    // 整个 run 的分段结果已汇总：只要有一段未发送，就不能因为“最后核对的是已发送段”
+    // 把整份日报记成 sent；失败分段保留下来，供补发路径使用。
+    const runResult = operation.allSent === false ? 'failed' : (operation.allSent === true ? 'sent' : result);
     try {
-      // 账本可能停在 planned（发送后、结算前崩溃且 15 分钟内重启）或 unknown；
-      // settle 处理 planned，resolve 处理 unknown，两者互补才能覆盖全部非终态。
-      const settled = effects.settle(String(operation.runId), 'sent', {
-        reason: 'outbox-reconcile', operationId: operation.operationId, resolvedBy: 'manual'
-      });
-      if (!settled) {
-        effects.resolve(String(operation.runId), 'sent', {
-          reason: 'outbox-reconcile', operationId: operation.operationId
+      if (runResult === 'sent') {
+        // 账本可能停在 planned（发送后、结算前崩溃且 15 分钟内重启）或 unknown；
+        // settle 处理 planned，resolve 处理 unknown，两者互补才能覆盖全部非终态。
+        const settled = effects.settle(String(operation.runId), 'sent', {
+          reason: 'outbox-reconcile', operationId: operation.operationId, resolvedBy: 'manual'
         });
+        if (!settled) {
+          effects.resolve(String(operation.runId), 'sent', {
+            reason: 'outbox-reconcile', operationId: operation.operationId
+          });
+        }
+      } else {
+        const detail = {
+          reason: 'outbox-reconcile',
+          operationId: operation.operationId,
+          failedSegments: Array.isArray(operation.failedSegments) ? operation.failedSegments : [],
+          resolvedBy: 'manual'
+        };
+        const settled = effects.settle(String(operation.runId), 'failed', detail);
+        if (!settled) effects.resolve(String(operation.runId), 'failed', detail);
       }
     } catch { /* 账本改判失败不影响 outbox 核对结果 */ }
   };

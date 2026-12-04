@@ -9,6 +9,7 @@ import { test } from 'node:test';
 
 const persona = fs.readFileSync(new URL('../ui/pages/persona.js', import.meta.url), 'utf8');
 const appJs = fs.readFileSync(new URL('../ui/app.js', import.meta.url), 'utf8');
+const relationshipPilot = fs.readFileSync(new URL('../ui/relationship-pilot.js', import.meta.url), 'utf8');
 const css = fs.readFileSync(new URL('../ui/style.css', import.meta.url), 'utf8');
 
 test('人设身份区：四字段同排，提示统一在行下方', () => {
@@ -387,6 +388,16 @@ test('控制页功能块分卡，服务入口排满一行', () => {
   assert.match(block[1], /justify-content: center;/);
   assert.match(css, /\.control-service-grid \{[^}]*repeat\(auto-fit, minmax\(220px, 1fr\)\)/s,
     'auto-fill 会留下空轨道，第五个入口被挤到下一行');
+  assert.match(css, /@media \(min-width: 1180px\) and \(max-width: 1475px\) \{\s*\.control-service-grid \{ grid-template-columns: repeat\(3, minmax\(0, 1fr\)\); \}/,
+    '内容列 907–1135px 时 auto-fit 只排 4 列，第 5 个入口会成第二行孤卡；这一档要 3+2');
+});
+
+test('密钥控制行保持整行按钮布局，不再被表单网格规则覆盖', () => {
+  const rules = [...css.matchAll(/\.control-key-row \{[^}]*\}/g)].map((m) => m[0]);
+  assert.equal(rules.length, 1, '只保留控制页列表行的基础两列规则');
+  assert.match(rules[0], /grid-template-columns: minmax\(0, 1fr\) auto;/);
+  assert.doesNotMatch(relationshipPilot, /min-width:\s*300px/,
+    '关系状态行的内联 300px 最小宽度会在 390px 窄屏压住右侧「启用」列');
 });
 
 test('窄屏顶部导航横滑但不显示系统滚动条', () => {
@@ -395,6 +406,10 @@ test('窄屏顶部导航横滑但不显示系统滚动条', () => {
   const nav = blocks.find((b) => b.includes('#tabs') && b.includes('scrollbar-width: none'));
   assert.ok(nav, '要有窄屏横滑导航规则并隐藏系统滚动条');
   assert.match(css, /#tabs::-webkit-scrollbar \{ display: none; \}/);
+  assert.match(nav, /#tabs::before, #tabs::after \{ content: ''; flex: 0 0 16px; \}/,
+    '首尾留出与渐隐同宽的空位，首/尾页签滚到端点时不能被渐隐区裁掉');
+  assert.match(nav, /mask-image: linear-gradient\(to right, transparent 0, #000 16px/,
+    '相邻页签被截断时用渐隐收口，不能露出半截文字');
 });
 
 test('好友管理 / 人物印象 / 异常处理整块内容居中，宽度取 1180', () => {

@@ -62,6 +62,34 @@ function save(dataDir, pluginId, value) {
   fs.renameSync(tmp, file);
 }
 
+function archiveFile(dataDir, pluginId) {
+  return `${grantsFile(dataDir, pluginId)}.unknown.json`;
+}
+
+/** 卸载归档里的写操作。归档损坏时抛错，不能静默当成“没有待核对记录”。 */
+function loadArchive(dataDir, pluginId) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(archiveFile(dataDir, pluginId), 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)
+      || !raw.writeOps || typeof raw.writeOps !== 'object' || Array.isArray(raw.writeOps)) {
+      throw new Error('归档格式不对');
+    }
+    return raw;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw fail('E_GRANT_ARCHIVE', `待核对归档读取失败：${error?.message ?? error}`);
+  }
+}
+
+function saveArchive(dataDir, pluginId, archive) {
+  const dir = grantsDir(dataDir);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = archiveFile(dataDir, pluginId);
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(archive), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
 function loadPending(dataDir) {
   try {
     const raw = JSON.parse(fs.readFileSync(pendingFile(dataDir), 'utf8'));
@@ -249,19 +277,53 @@ export function revokeApproval(dataDir, pluginId, action, target = '') {
 export function clearPluginGrants(dataDir, pluginId) {
   // 卸载不能把"结果未知"的写操作一起抹掉：先归档到同名 .unknown.json，
   // 管理员事后仍可核对/退款（journal 里的 receipts 是唯一的退款凭据）。
-  try {
-    const state = load(dataDir, pluginId);
-    const ops = Object.fromEntries(
-      Object.entries(state.writeOps || {}).filter(([, op]) => ['admitted', 'unknown'].includes(op?.state))
-    );
-    if (Object.keys(ops).length) {
-      const archive = `${grantsFile(dataDir, pluginId)}.unknown.json`;
-      fs.writeFileSync(archive, JSON.stringify({
-        pluginId, archivedAt: Date.now(), writeOps: ops
-      }), { mode: 0o600 });
+  // 归档没写成功就不能删原记录，否则既没有归档也没有退款凭据。
+  const state = load(dataDir, pluginId);
+  const ops = Object.fromEntries(
+    Object.entries(state.writeOps || {})
+      .filter(([, op]) => ['admitted', 'unknown'].includes(op?.state))
+      .map(([id, op]) => [id, op.state === 'admitted'
+        ? {
+          ...op, state: 'unknown', outcome: 'unknown',
+          note: '卸载时写操作仍在途：结果未知，保留原批准与配额凭据等待人工核对'
+        }
+        : op])
+  );
+  if (Object.keys(ops).length) {
+    const archive = `${grantsFile(dataDir, pluginId)}.unknown.json`;
+    const tmp = `${archive}.${process.pid}.tmp`;
+    let archivedOps = ops;
+    try {
+      // 同 id 插件可能重装后再次卸载：旧归档不能覆盖。按操作 id 合并，重复 id 以本次为准。
+      const prior = JSON.parse(fs.readFileSync(archive, 'utf8'));
+      if (!prior || typeof prior !== 'object' || Array.isArray(prior)
+        || !prior.writeOps || typeof prior.writeOps !== 'object' || Array.isArray(prior.writeOps)) {
+        throw new Error('归档格式不对');
+      }
+      archivedOps = { ...prior.writeOps, ...ops };
+    } catch (error) {
+      if (error?.code !== 'ENOENT') {
+        throw fail('E_GRANT_ARCHIVE', `已有归档读取失败，已保留原记录：${error?.message ?? error}`);
+      }
     }
-  } catch { /* 归档失败不阻塞卸载 */ }
-  try { fs.rmSync(grantsFile(dataDir, pluginId), { force: true }); } catch { /* 本来就不存在 */ }
+    try {
+      fs.mkdirSync(grantsDir(dataDir), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(tmp, JSON.stringify({
+        pluginId, archivedAt: Date.now(), writeOps: archivedOps
+      }), { mode: 0o600 });
+      fs.renameSync(tmp, archive);
+    } catch (error) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* 清理临时归档失败不覆盖原始错误 */ }
+      throw fail('E_GRANT_ARCHIVE', `待核对写操作归档失败，已保留原记录：${error?.message ?? error}`);
+    }
+  }
+  try {
+    fs.rmSync(grantsFile(dataDir, pluginId), { force: true });
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      throw fail('E_GRANT_CLEAR', `授权记录删除失败：${error?.message ?? error}`);
+    }
+  }
   const pending = loadPending(dataDir);
   const kept = pending.filter((item) => item.pluginId !== pluginId);
   if (kept.length !== pending.length) savePending(dataDir, kept);
@@ -773,46 +835,142 @@ export function recoverWriteOps(dataDir, bootAt = Date.now(), { now = Date.now()
 export function resolveWriteOp(dataDir, pluginId, opId, {
   executed = false, by = '', now = Date.now()
 } = {}) {
+  const key = String(opId || '');
   const state = load(dataDir, pluginId);
-  const op = state.writeOps?.[String(opId || '')];
-  if (!op) throw fail('E_NOT_FOUND', '写操作不存在');
-  if (op.state !== 'unknown') throw fail('E_STATE', `只有结果未知的写操作需要人工核对（当前 ${op.state}）`);
-  const didExecute = executed === true;
-  let quotaResult = 'none';
-  if (didExecute) {
-    op.state = 'resolved-executed';
-    op.outcome = 'executed';
-    op.note = '人工确认已执行';
-  } else {
-    refundApprovalState(state, op.approval?.receipt, now);
-    quotaResult = refundQuotaState(state, op.quota?.receipt);
-    op.state = 'resolved-refunded';
-    op.outcome = 'not-executed';
-    op.note = quotaResult === 'day-changed'
-      ? '人工确认未执行；跨天配额无法退回'
-      : '人工确认未执行，已退还批准与配额';
+  const op = state.writeOps?.[key];
+  if (op) {
+    if (op.state !== 'unknown') throw fail('E_STATE', `只有结果未知的写操作需要人工核对（当前 ${op.state}）`);
+    const didExecute = executed === true;
+    let quotaResult = 'none';
+    if (didExecute) {
+      op.state = 'resolved-executed';
+      op.outcome = 'executed';
+      op.note = '人工确认已执行';
+    } else {
+      refundApprovalState(state, op.approval?.receipt, now);
+      quotaResult = refundQuotaState(state, op.quota?.receipt);
+      op.state = 'resolved-refunded';
+      op.outcome = 'not-executed';
+      op.note = quotaResult === 'day-changed'
+        ? '人工确认未执行；跨天配额无法退回'
+        : '人工确认未执行，已退还批准与配额';
+    }
+    op.resolvedAt = now;
+    op.resolvedBy = String(by || '').slice(0, 80);
+    appendWrite(state, {
+      at: now,
+      action: op.action,
+      target: op.target,
+      outcome: didExecute ? 'ok' : 'failed',
+      note: `人工核对：${op.note}`
+    });
+    save(dataDir, pluginId, state);
+    return { ...op, quotaRefund: quotaResult };
   }
-  op.resolvedAt = now;
-  op.resolvedBy = String(by || '').slice(0, 80);
-  appendWrite(state, {
+
+  // 已卸载插件：核对归档里的记录，结果写回归档，绝不把旧批准/配额退给同 id 的新安装。
+  const archive = loadArchive(dataDir, pluginId);
+  const archivedOp = archive?.writeOps?.[key];
+  if (!archivedOp) throw fail('E_NOT_FOUND', '写操作不存在');
+  if (archivedOp.state !== 'unknown') {
+    throw fail('E_STATE', `只有结果未知的写操作需要人工核对（当前 ${archivedOp.state}）`);
+  }
+  const didExecute = executed === true;
+  if (didExecute) {
+    archivedOp.state = 'resolved-executed';
+    archivedOp.outcome = 'executed';
+    archivedOp.note = '人工确认已执行（卸载归档）';
+  } else {
+    if (archivedOp.approval?.receipt) archivedOp.approval.receipt.refunded = true;
+    if (archivedOp.quota?.receipt) archivedOp.quota.receipt.refunded = true;
+    archivedOp.state = 'resolved-refunded';
+    archivedOp.outcome = 'not-executed';
+    archivedOp.note = '人工确认未执行；归档记录不退回当前安装的批准或配额';
+  }
+  archivedOp.resolvedAt = now;
+  archivedOp.resolvedBy = String(by || '').slice(0, 80);
+  appendWrite(archive, {
     at: now,
-    action: op.action,
-    target: op.target,
+    action: archivedOp.action,
+    target: archivedOp.target,
     outcome: didExecute ? 'ok' : 'failed',
-    note: `人工核对：${op.note}`
+    note: `人工核对（归档）：${archivedOp.note}`
   });
-  save(dataDir, pluginId, state);
-  return { ...op, quotaRefund: quotaResult };
+  saveArchive(dataDir, pluginId, archive);
+  return {
+    ...archivedOp, archived: true,
+    quotaRefund: didExecute ? 'none' : 'archived'
+  };
 }
 
-export function listWriteOps(dataDir, pluginId, { state = '', limit = 50 } = {}) {
-  const ops = load(dataDir, pluginId).writeOps || {};
+/** 当前账本与卸载归档独立读取：坏归档不能把同插件正常的当前 unknown 一起吞掉。 */
+function readPluginWriteOps(dataDir, pluginId, { tolerateArchiveError = false } = {}) {
+  let current = [];
+  try {
+    current = Object.entries(load(dataDir, pluginId).writeOps || {}).map(([id, op]) => ({ id, ...op }));
+  } catch (error) {
+    if (!tolerateArchiveError) throw error;
+  }
+  const currentIds = new Set(current.map((op) => op.id));
+  let archive = null;
+  try {
+    archive = loadArchive(dataDir, pluginId);
+  } catch (error) {
+    if (!tolerateArchiveError) throw error;
+  }
+  const archived = Object.entries(archive?.writeOps || {})
+    .filter(([id]) => !currentIds.has(id))
+    .map(([id, op]) => ({ id, ...op, archived: true }));
+  return [...current, ...archived];
+}
+
+export function listWriteOps(dataDir, pluginId, { state = '', limit = 50, tolerateArchiveError = false } = {}) {
   const want = String(state || '');
-  return Object.entries(ops)
-    .filter(([, op]) => !want || op?.state === want)
-    .sort((a, b) => (Number(b[1]?.startedAt) || 0) - (Number(a[1]?.startedAt) || 0))
-    .slice(0, Math.max(1, Math.min(200, Number(limit) || 50)))
-    .map(([id, op]) => ({ id, ...op }));
+  return readPluginWriteOps(dataDir, pluginId, { tolerateArchiveError })
+    .filter((op) => !want || op?.state === want)
+    .sort((a, b) => (Number(b?.startedAt) || 0) - (Number(a?.startedAt) || 0))
+    .slice(0, Math.max(1, Math.min(200, Number(limit) || 50)));
+}
+
+function grantPluginIds(dataDir) {
+  let names = [];
+  try { names = fs.readdirSync(grantsDir(dataDir)); } catch { return []; }
+  const ids = new Set();
+  for (const name of names) {
+    if (name === 'pending.json') continue;
+    const hit = /^([a-z0-9][a-z0-9-]{0,31})\.json(?:\.unknown\.json)?$/.exec(name);
+    if (hit) ids.add(hit[1]);
+  }
+  return [...ids];
+}
+
+/** 控制台全局核对入口：跨插件列出（含卸载后归档）的结果未知写操作。 */
+export function listAllWriteOps(dataDir, { state = 'unknown', limit = 100 } = {}) {
+  const want = String(state || '');
+  const ops = [];
+  for (const id of grantPluginIds(dataDir)) {
+    try {
+      for (const op of readPluginWriteOps(dataDir, id, { tolerateArchiveError: true })) {
+        if (!want || op?.state === want) ops.push({ ...op, pluginId: id });
+      }
+    } catch { /* 当前账本损坏也不能遮蔽其它插件 */ }
+  }
+  return ops
+    .sort((a, b) => (Number(b?.startedAt) || 0) - (Number(a?.startedAt) || 0))
+    .slice(0, Math.max(1, Math.min(200, Number(limit) || 100)));
+}
+
+/** 侧栏总数不能受列表分页上限影响：精确统计跨插件 unknown 数。 */
+export function countAllWriteOps(dataDir, { state = 'unknown' } = {}) {
+  const want = String(state || '');
+  let count = 0;
+  for (const id of grantPluginIds(dataDir)) {
+    try {
+      count += readPluginWriteOps(dataDir, id, { tolerateArchiveError: true })
+        .filter((op) => !want || op?.state === want).length;
+    } catch { /* 同上：坏账本不遮其它插件 */ }
+  }
+  return count;
 }
 
 /** 控制台展示：当前授权（含目标）、待批不走这里（全局队列）、今日配额。 */

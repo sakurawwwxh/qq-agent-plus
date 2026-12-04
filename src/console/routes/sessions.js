@@ -15,9 +15,10 @@ export function registerSessionRoutes(router, deps = {}) {
   const buildSessionView = deps.buildSessionView;
   const getIncidentPilot = deps.getIncidentPilot;
   const getSlangPilot = deps.getSlangPilot;
+  const auditWrite = deps.auditWrite;
   if (!router || !json || !readBody || !emit || !getConfig || !sessions || !store
-    || !orchestrator || !buildSessionView || !getIncidentPilot || !getSlangPilot) {
-    throw new Error('registerSessionRoutes 需要 router/json/readBody/emit/getConfig/sessions/store/orchestrator/buildSessionView/getter');
+    || !orchestrator || !buildSessionView || !getIncidentPilot || !getSlangPilot || !auditWrite) {
+    throw new Error('registerSessionRoutes 需要 router/json/readBody/emit/getConfig/sessions/store/orchestrator/buildSessionView/getter/auditWrite');
   }
 
   router.add('GET', '/api/models', async (req, res) => {
@@ -96,16 +97,22 @@ export function registerSessionRoutes(router, deps = {}) {
       // 恢复时自动补处理暂停期间积压的未读消息
       orchestrator.drainBacklogAfterResume();
     }
+    auditWrite('runtime.pause', '', { req, after: { paused: orchestrator.paused } });
     return json(res, 200, { ok: true, paused: orchestrator.paused });
   });
   router.add('DELETE', '/api/pause', async (req, res) => {
+    const body = await readBody(req).catch(() => ({}));
+    // 把全部会话的积压直接标已读是不可逆的（机器人再也不会处理它们）：与其它破坏性动作同口径。
+    if (body?.confirm !== true) return json(res, 409, { error: '丢弃积压需要显式确认' });
     orchestrator.setPaused(false);
     getSlangPilot()?.resumeQueued();
     const marked = {};
     for (const chatKey of store.listChats()) {
-      const n = store.drainUnread(chatKey).length;
+      // 与单会话「全部已读」同口径：在途 deferred 一并收口，否则富化完成会重新变回未读。
+      const n = store.markAllRead(chatKey, { includeDeferred: true });
       if (n > 0) marked[chatKey] = n;
     }
+    auditWrite('runtime.discard-backlog', '', { req, after: { paused: false, marked } });
     emit('chat-update', '*');
     return json(res, 200, { ok: true, paused: false, marked });
   });

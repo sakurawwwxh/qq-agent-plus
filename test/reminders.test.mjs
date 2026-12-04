@@ -148,13 +148,13 @@ test('buildReminderNote：带归属说清"谁请你提醒谁"；缺归属明确"
   const base = { at, text: '去吃饭' };
   const withBoth = buildReminderNote([{ ...base, createdBy: '彭于晏', targetName: '吴彦祖' }], { now: at });
   assert.ok(withBoth.startsWith('【定时提醒】'), withBoth);
-  assert.ok(withBoth.includes('之前彭于晏让你在 12:00 提醒吴彦祖：去吃饭'), withBoth);
+  assert.ok(withBoth.includes('之前彭于晏让你在 1月1日 12:00 提醒吴彦祖：去吃饭'), withBoth);
   assert.ok(withBoth.includes('是谁请你提醒谁的要说清'), withBoth);
   const none = buildReminderNote([{ ...base }], { now: at });
-  assert.ok(none.includes('之前有人让你在 12:00 提醒：去吃饭'), none);
+  assert.ok(none.includes('之前有人让你在 1月1日 12:00 提醒：去吃饭'), none);
   assert.ok(none.includes('别猜') && none.includes('不要说是被提醒的人自己设的'), none);
   const onlyTo = buildReminderNote([{ ...base, targetName: '吴彦祖' }], { now: at });
-  assert.ok(onlyTo.includes('之前有人让你在 12:00 提醒吴彦祖：去吃饭'), onlyTo);
+  assert.ok(onlyTo.includes('之前有人让你在 1月1日 12:00 提醒吴彦祖：去吃饭'), onlyTo);
   const late = buildReminderNote([{ ...base, createdBy: '甲' }], { now: at + 10 * 60000 });
   assert.ok(late.includes('已经迟到了一点'), late);
   const multi = buildReminderNote([
@@ -169,6 +169,25 @@ test('buildReminderNote：带归属说清"谁请你提醒谁"；缺归属明确"
 test('reminderNoteCost：归属名计进派发预算（条数上限与 note 截断同一口径）', () => {
   assert.equal(reminderNoteCost({ text: 'x'.repeat(10), createdBy: '甲'.repeat(5), targetName: '乙'.repeat(7) }), 10 + 5 + 7 + 8);
   assert.equal(reminderNoteCost({ text: 'x' }), 1 + 8);
+});
+
+test('发送闸门顺延只改尝试时间，保留 originalAt 与失败次数', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-reminders-defer-'));
+  try {
+    const store = new ReminderStore(path.join(dir, 'r.json'));
+    const now = Date.now();
+    const { id } = store.add({ chatKey: 'group:1', at: now + 60_000, text: '喝水' });
+    const item = store.items.find((x) => x.id === id);
+    item.deliveryAttempts = 2;
+    const originalAt = item.originalAt;
+    const later = now + 5 * 60 * 1000;
+    store.deferAttempt(id, later);
+    assert.equal(item.at, later);
+    assert.equal(item.originalAt, originalAt, '不能改写承诺时间');
+    assert.equal(item.deliveryAttempts, 2, '不能吞掉已发生的失败次数');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('投递重试不推走作废时钟，超过 3 次停止自动重试', () => {

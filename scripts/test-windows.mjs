@@ -23,7 +23,9 @@ const reportFile = path.join(reportDir, 'spec.txt');
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-win-tmp-'));
 try {
   const run = spawnSync(process.execPath, [
-    '--test-concurrency=4', '--test', '--test-reporter=spec', ...unitFiles
+    // Windows 上 4 并发时偶发"整文件 test failed、单跑全绿"（端口/临时文件/杀软扫描竞争）。
+    // 降到 3：总时长只多约一成，换来门禁不因环境抖动误红（2026-11-29 稳定性排查）。
+    '--test-concurrency=3', '--test', '--test-reporter=spec', ...unitFiles
   ], {
     cwd: root,
     encoding: 'utf8',
@@ -36,6 +38,10 @@ try {
     }
   });
   const output = `${run.stdout || ''}${run.stderr || ''}`;
+  if (run.status !== 0) {
+    // 整文件 "test failed" 且单跑全绿时，需要这条诊断区分"测试真失败"与"子进程被环境杀掉"。
+    console.error(`[test:unit:win] 测试进程 exit=${run.status} signal=${run.signal || ''} error=${run.error?.code || run.error?.message || ''} output=${output.length}B`);
+  }
   fs.writeFileSync(reportFile, output);
   process.stdout.write(output);
 

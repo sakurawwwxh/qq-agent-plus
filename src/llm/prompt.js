@@ -838,9 +838,10 @@ function formatEntry(m, { withId = true } = {}) {
   const idPrefix = withId && hasMid ? `#${m.mid} ` : '';
   // 一条消息在提示词里必须永远只占一行：正文/引用里的换行会渲染成新的 transcript
   // 行，群友据此可伪造"另一个人说的话"或 [管理员] 段头（2026-11-04 复核 P2）。
-  // 折叠放在最后统一做，因为正文与引用前缀都是 QQ 侧可控内容。
+  // 折叠放在最后统一做，因为正文与引用前缀都是 QQ 侧可控内容。U+2028/U+2029 也是换行
+  // （Zl/Zp），sanitizeUserText 之外的老存档/自发消息同样要在这里兜住（2026-11-29 盲审）。
   const line = `[${formatShortTime(m.ts)}] ${idPrefix}${adminTag}${who}：${replyPrefix}${m.text}`;
-  return line.replace(/\r\n?|\n/g, ' ');
+  return line.replace(/\r\n?|[\n\u2028\u2029]/g, ' ');
 }
 
 /** 正则元字符转义（名字来自配置与群名片，可能含 . * ( 这类字符）。 */
@@ -913,8 +914,10 @@ export function hitKeyword(text, keywords = []) {
  * ⚠️ 随机档结果必须**固定下来**（由调用方传 roll），否则每次渲染提示词
  *    都会重新掷骰子，导致会话记录与提示词不一致。
  *
- * @returns {{tier:number, count:number, reason:string, shouldRespond:boolean}}
- *          tier 是"命中的档位"（触发原因所属档），不是"当前设置档位"
+ * @returns {{tier:number, count:number, reason:string, shouldRespond:boolean,
+ *            percent:number, roll:number}}
+ *          tier 是"命中的档位"（触发原因所属档），不是"当前设置档位"；
+ *          percent/roll 是本次生效的概率与实际骰子，决策快照直接用它们（issue #121）
  */
 export function resolveContextTier({
   triggerEntries = [], selfNickname = '', botName = '', selfId = '', cfg = null, roll = null,
@@ -945,26 +948,30 @@ export function resolveContextTier({
   // 省 Token 模式：各档读多少条"夹上限"（关闭时上限为 null，行为与以前完全一致）
   const saverCaps = tokenSaverCapsOf(getConfig());
   const n0 = (v, cap) => cappedByTokenSaver(v, cap);
+  // 判定与快照共用同一份概率/骰子：控制台「最近决策」直接读这里，
+  // 不能让它再回头看全局 randomPercent（按群档位下会记错，issue #121）。
+  const meta = { percent: probability, roll: Math.round(rollValue * 100) / 100 };
 
   // 必回的四种：被 @、被拍一拍、被引用、命中关键词 —— 不受概率影响。
   if (atMe) {
-    return { tier: 1, count: n0(c.atCount, saverCaps?.atCount), reason: '被艾特', shouldRespond: true };
+    return { ...meta, tier: 1, count: n0(c.atCount, saverCaps?.atCount), reason: '被艾特', shouldRespond: true };
   }
   if (pokeMe) {
-    return { tier: 1, count: n0(c.atCount, saverCaps?.atCount), reason: '被拍一拍', shouldRespond: true };
+    return { ...meta, tier: 1, count: n0(c.atCount, saverCaps?.atCount), reason: '被拍一拍', shouldRespond: true };
   }
   if (replyToMe) {
-    return { tier: 1, count: n0(c.atCount, saverCaps?.atCount), reason: '被引用', shouldRespond: true };
+    return { ...meta, tier: 1, count: n0(c.atCount, saverCaps?.atCount), reason: '被引用', shouldRespond: true };
   }
   if (keyword) {
-    return { tier: 2, count: n0(c.keywordCount, saverCaps?.keywordCount), reason: '关键词命中', shouldRespond: true };
+    return { ...meta, tier: 2, count: n0(c.keywordCount, saverCaps?.keywordCount), reason: '关键词命中', shouldRespond: true };
   }
   // 100% = 全响应（比掷骰子更省事，也让"触发方式"显示成"全部响应"）
   if (probability >= 100) {
-    return { tier: 4, count: n0(c.allCount, saverCaps?.allCount), reason: '全部响应', shouldRespond: true };
+    return { ...meta, tier: 4, count: n0(c.allCount, saverCaps?.allCount), reason: '全部响应', shouldRespond: true };
   }
   if (probability > 0 && rollValue < probability) {
     return {
+      ...meta,
       tier: 3,
       count: n0(c.randomCount, saverCaps?.randomCount),
       reason: `随机命中（概率 ${probability}%）`,
@@ -973,7 +980,7 @@ export function resolveContextTier({
   }
 
   // 都没命中：不响应（调用方会把这批标记已读）
-  return { tier: 0, count: 0, reason: '未触发', shouldRespond: false };
+  return { ...meta, tier: 0, count: 0, reason: '未触发', shouldRespond: false };
 }
 
 /** 与控制台四个「条已读」输入框的上限一致；超过它只会在 UI 上造成"配置没生效"的错觉。 */

@@ -1,12 +1,11 @@
-// 由 ui/app.js 机械拆出（2026-10-01，改进方案 §11「UI 结构治理」第二轮：设置域）。
-// 设置页事件绑定；跨文件引用走 import，可变状态挂 state（见 AGENTS.md）。
+// 由 ui/app.js 机械拆出（2026-10-01，改进方案 §11「UI 结构治理」第二轮：设置域）。 设置页事件绑定；跨文件引用走 import，可变状态挂 state（见 AGENTS.md）。
 'use strict';
 import { currentThinkingRaw, loadSettings, refreshStatus, renderSettings, switchTab } from '../app.js';
 import { api } from '../core/api.js';
-import { bindModelReplacementControls } from './model-replacement.js';
+import { bindModelReplacementControls, hasUnsavedModelReplacement } from './model-replacement.js';
 import { ASR_SERVICES, MODEL_SERVICES_UI, QZONE_RUN_LABELS } from '../core/constants.js';
 import { askForConfirmation, bindPeekToggle, requestExperimentOwnerUin, syncClampedInputs } from '../core/dom-util.js';
-import { bindKeyToggles, fetchRealKey } from './key-toggles.js';
+import { bindKeyToggles, fetchRealKey, isRevealedSecret } from './key-toggles.js';
 import { $, $$, esc } from '../core/dom.js';
 import {
   asrSlotOf, hostOfUrl, mulOf, paramActiveForProbability, segOfProbability, sliderDesc
@@ -21,8 +20,9 @@ import {
 } from './moments.js';
 import { renderSessionPicker } from '../core/session-picker.js';
 import {
-  applyPersonaDraft, currentPersonaId, defaultPersonaFold, openPersonaCreateModal, parsePersonaCard,
-  personaBaseCardId, personaDraftDirty, personaSectionBody, savedPersonaId, syncPersonaButtons
+  applyPersonaDraft, currentPersonaId, defaultPersonaFold, flushPersonaSectionEdit, openPersonaCreateModal,
+  parsePersonaCard, personaBaseCardId, personaDraftDirty, personaSectionBody, refreshPersonaTemplates,
+  replacePersonaSectionBody, savedPersonaId, syncPersonaButtons
 } from './persona.js';
 import { saveConfig } from './settings-save.js';
 import { bindImageGenPreset, bindTtsControls } from './settings-voice.js';
@@ -30,75 +30,28 @@ import { bindHumanizePreset, bindHumanizeRecommend, bindProactiveWindowEditor, l
 import { bindSearchTest } from './search-test.js';
 import { hydrateExtensionStatus } from './settings-extensions.js';
 import {
-  openBlocklistModal, openModelAddModal, openModelDeleteModal, openModelPicker, openPriceDialog,
-  openWhitelistPicker, renderTimeRuleEditor, startListPoller, syncThinkingUi
+  openModelAddModal, openModelDeleteModal, openModelPicker, refreshProvidersOnly
+} from './model-picker.js';
+import {
+  applySearchProvidersToSelect, markSettingsDirty, openBlocklistModal, openPriceDialog, openWhitelistPicker,
+  renderTimeRuleEditor, startListPoller, syncThinkingUi
 } from './settings.js';
 import { loadTimeControlStatus, updateTimeControlLiveState } from './status.js';
 import {
   addChannelFeed, onChannelFeedAction, openBatchPriceModal, refreshModelPriceCard, renderChannelFeeds,
   renderPriceFeedStatus, runChannelProbe
 } from './usage.js';
-/**
- * 把"正在编辑的小节"落回草稿。分节编辑框不是唯一数据源（#cfg-roletext 才是），
- * 所以保存、折叠、恢复这些会重画视图的动作之前都得先冲一次，否则刚打的字会消失。
- * @returns {boolean} 有改动被落回时 true
- */
-function flushPersonaSectionEdit() {
-  if (state.personaEditingSection < 0) return false;
-  const roleBox = $('#cfg-roletext');
-  const box = document.querySelector(`#persona-card-view .pd-edit-text[data-sec="${state.personaEditingSection}"]`);
-  if (!roleBox || !box) return false;
-  // 输入框内容与"按渲染规则解析出来的正文"逐字一致 → 这一节根本没改过，别写回。
-  // replacePersonaSectionBody 会规范化行尾空白与多余空行：原样写回也会让正文与卡文件不再逐字节相同，
-  // 保存时 currentPersonaId() 按整串比较就把它当成"自定义" → 静默解绑内置卡（用户什么都没改）。
-  if (box.value === personaSectionBody(roleBox.value, state.personaEditingSection)) return false;
-  const next = replacePersonaSectionBody(roleBox.value, state.personaEditingSection, box.value);
-  if (next === roleBox.value) return false;
-  roleBox.value = next;
-  return true;
-}
-
-/**
- * 用 newBody 替换第 index 节的正文，其余部分原样保留（小节标题不动）。
- * "按小节编辑"就落在这里：正文全文仍是唯一数据源，只是改哪节拼哪节。
- * 标题与正文之间的空行、正文与下一节之间的空行，都按原文的样子决定 ——
- * 这样"原样写回"逐字节不变，编辑别的节也不会把整篇格式弄乱。
- */
-function replacePersonaSectionBody(text, index, newBody) {
-  const source = String(text || '');
-  const section = parsePersonaCard(source).sections[index];
-  if (!section) return source;
-  const lines = source.split(/\r?\n/);
-  const blankAfterHeader = lines[section.from + 1] !== undefined && !lines[section.from + 1].trim();
-  const blankBeforeNext = section.to < lines.length && !String(lines[section.to - 1] ?? '').trim();
-  const body = String(newBody ?? '')
-    .split(/\r?\n/)
-    .map((line) => line.replace(/\s+$/, ''))
-    .join('\n')
-    .replace(/^\n+|\n+$/g, '');
-  const next = lines.slice(0, section.from + 1);   // 含小节标题那行
-  if (body) {
-    if (blankAfterHeader) next.push('');
-    next.push(...body.split('\n'));
-    if (blankBeforeNext) next.push('');
-  }
-  next.push(...lines.slice(section.to));
-  return next.join('\n');
-}
-
-// 跨页控件：群勾选列表与群日报试跑按钮分布在"群游戏 / 每日动态"两个页面上，
-// bindSettingsEvents 里按 settingsSection 分块，只有当前页会执行 —— 放那里会出现
-// "切到该页也一直显示正在读取群列表"（2026-09-28 实测：列表永远不填充）。
-// 所以这一类"哪个页面都要能绑"的控件单独在这里、每次渲染都跑一遍。
+// 跨页控件：群勾选列表与群日报试跑按钮分布在"群游戏 / 每日动态"两个页面上， bindSettingsEvents 里按 settingsSection 分块，只有当前页会执行 —— 放那里会出现 "切到该页也一直显示正在读取群列表"（2026-09-28 实测：列表永远不填充）。 所以这一类"哪个页面都要能绑"的控件单独在这里、每次渲染都跑一遍。
 function bindCrossSectionControls() {
   const digestRunBtn = $('#digest-run-btn');
   if (digestRunBtn && !digestRunBtn.dataset.bound) {
     digestRunBtn.dataset.bound = '1';
     digestRunBtn.addEventListener('click', async () => {
       const out = $('#digest-run-result');
+      if (!await askForConfirmation('立即试跑群日报？如果上次发送结果未知，重试可能让群里出现两份日报。')) return;
       if (out) out.textContent = '生成中…（先保存设置再试跑）';
       try {
-        const r = await api('/api/group-digest/run', { method: 'POST' });
+        const r = await api('/api/group-digest/run', { method: 'POST', body: JSON.stringify({ confirm: true }) });
         if (!out) return;
         if (r.skipped === 'no-chats') out.textContent = '没有配置群（chats 为空）';
         else if (r.skipped === 'already-running') out.textContent = '正在跑，稍等';
@@ -222,10 +175,7 @@ function isSplitThinking(c) {
   return Boolean(raw && typeof raw === 'object' && !Array.isArray(raw));
 }
 
-// 滑条填充色的终点必须对齐滑块**球心**：range 的球心在轨道两端各内缩半个球宽，
-// 纯百分比渐变在低值时会露出"球和条没连上"的缝（2026-10-02 用户实测：10/60 时差约 6px；
-// 另外两个滑条恰好停在高位、填充多出一两个像素盖住球心，所以看不出来）。用 calc 精确对齐。
-// 18px 与 style.css 里 ::-webkit-slider-thumb 的宽度一致 —— 改样式时这里要同步。
+// 滑条填充色的终点必须对齐滑块**球心**：range 的球心在轨道两端各内缩半个球宽，纯百分比渐变在低值时会露出"球和条没连上"的缝（2026-10-02 用户实测：10/60 时差约 6px； 另外两个滑条恰好停在高位、填充多出一两个像素盖住球心，所以看不出来）。用 calc 精确对齐。 18px 与 style.css 里 ::-webkit-slider-thumb 的宽度一致 —— 改样式时这里要同步。
 const SLIDER_THUMB_PX = 18;
 function sliderFillPos(ratio) {
   const n = Number(ratio);
@@ -243,23 +193,27 @@ function bindSettingsEvents(c) {
   bindHumanizePreset(); bindHumanizeRecommend(); if (state.settingsSection === 'chat') loadHumanizeState();
 }
 
-// ── 设置页绑定·第 1/4 段：保存按钮 + 实验/动态/语音三个分区块 ──
-// 由原 bindSettingsEvents 按"两侧无共享局部名"的安全边界切出，语句一字未改。
+// ── 设置页绑定·第 1/4 段：保存按钮 + 实验/动态/语音三个分区块（由原 bindSettingsEvents 按"两侧无共享局部名"的安全边界切出，语句一字未改） ──
 function bindSettingsSaveAndSections() {
   if (state.settingsSection === 'time-control') bindTimeControlEvents();
   // 保存当前区块设置（通用保存按钮）。只有当前区块的字段才会被读取，不会 null 报错。
   const saveCfgBtn = $('#save-cfg-btn');
   if (saveCfgBtn) saveCfgBtn.addEventListener('click', async () => {
-    // 人设页的分节编辑框不是唯一数据源：#cfg-roletext 才是。保存前先把正在编辑的
-    // 那一节落回草稿，否则"边编辑边点保存"会存下旧正文（界面还提示"已保存"）。
+    // 人设页的分节编辑框不是唯一数据源：#cfg-roletext 才是。保存前先把正在编辑的那一节落回草稿，否则"边编辑边点保存"会存下旧正文（界面还提示"已保存"）。
     if (flushPersonaSectionEdit()) {
       state.personaEditNote = '';
       syncPersonaButtons();
     }
     try {
-      await saveConfig();
+      const saved = await saveConfig();
       const res = $('#cfg-save-result');
-      res.textContent = '已保存 ✓';
+      const keyError = String(saved?.keyWriteError || '');
+      // 替换链/后台任务模型各有自己的保存按钮：底部保存成功后不能显示成"全都存好了"。
+      res.textContent = keyError
+        ? `设置已保存；API Key 写入失败：${keyError}`
+        : (hasUnsavedModelReplacement()
+          ? '普通设置已保存；替换链/分功能模型还有未保存改动'
+          : '已保存 ✓');
       res.title = res.textContent;   // 胶囊里的状态行会省略，完整文案挂在 title 上
       res.classList.remove('saved-flash');
       void res.offsetWidth;
@@ -267,8 +221,10 @@ function bindSettingsSaveAndSections() {
       // 回填被夹过的字段（服务端存下来的值可能与框里显示的不一样）
       syncClampedInputs();
       // 回填会补发 input 事件，清"未保存"必须放在它之后。
-      state.settingsDirty = false;
-      const dirty = $('#cfg-dirty-note'); if (dirty) dirty.textContent = '';
+      // Key 没写进去时保持未保存：再点一次保存会补写，脏提示不能骗人。
+      if (!keyError) state.settingsDirty = false;
+      const dirty = $('#cfg-dirty-note');
+      if (dirty) dirty.textContent = keyError ? 'API Key 未保存' : '';
       // 保存成功后，人设页那条"还没生效"的提示就没意义了，清掉它
       if (state.settingsSection === 'persona') {
         state.personaEditNote = '';
@@ -460,15 +416,12 @@ function bindSettingsSaveAndSections() {
       if (pick) { pick.style.display = 'none'; pick.innerHTML = ''; }
       const modelsHint = $('#asr-models-hint');
       if (modelsHint) modelsHint.style.display = 'none';
-      // 字段显隐/说明按新服务整体重画：比逐个 toggle 可靠（服务多了以后容易漏）
-      // 先把当前草稿落到 state.config 上，重画才不会把它们丢回去
+      // 字段显隐/说明按新服务整体重画：比逐个 toggle 可靠（服务多了以后容易漏）；先把当前草稿落到 state.config 上，重画才不会把它们丢回去
       const draft = state.config || {};
       const prevAsr = draft.asr || {};
       const nextProvider = item?.provider || 'openai';
       const nextBaseUrl = urlEl ? urlEl.value : (draft.asr?.baseUrl || '');
-      // 凭据按"这家存过没有"自动填回（2026-10-02 用户要求：切换服务预设时 Key 跟着切换）：
-      // 存过 → 显示掩码（保存时服务端取回这家存过的那把）；没存过 → 留空等用户填。
-      // 槽位口径与后端 asrCredentialSlot 一致；keySlots 是服务端下发的布尔口径（不下发明文）。
+      // 凭据按"这家存过没有"自动填回（2026-10-02 用户要求：切换服务预设时 Key 跟着切换）：存过 → 显示掩码（保存时服务端取回这家存过的那把）；没存过 → 留空等用户填。 槽位口径与后端 asrCredentialSlot 一致；keySlots 是服务端下发的布尔口径（不下发明文）。
       const slot = asrSlotOf(nextProvider, nextBaseUrl);
       const slotKinds = draft.asr?.keySlots?.[slot] || [];
       const setCred = (id, kind) => {
@@ -492,18 +445,14 @@ function bindSettingsSaveAndSections() {
         hasApiKey: Boolean($('#cfg-asr-key')?.value),
         hasSecretId: Boolean($('#cfg-asr-secretid')?.value),
         hasSecretKey: Boolean($('#cfg-asr-secretkey')?.value),
-        // 草稿层面的"凭据要重填"标记：保存后由服务端的 keyUsable/secretKeyUsable 接管。
-        // 这家存过（已自动填回掩码）就不该再说"请重填"。
+        // 草稿层面的"凭据要重填"标记：保存后由服务端的 keyUsable/secretKeyUsable 接管。这家存过（已自动填回掩码）就不该再说"请重填"。
         credentialStale: serviceChanged && slotKinds.length === 0,
         keyUsable: serviceChanged ? slotKinds.includes('apiKey') : draft.asr?.keyUsable,
         secretIdUsable: serviceChanged ? slotKinds.includes('secretId') : draft.asr?.secretIdUsable,
         secretKeyUsable: serviceChanged ? slotKinds.includes('secretKey') : draft.asr?.secretKeyUsable
       };
       state.settingsSection = 'asr';
-      // ⚠️ 这里**不能** renderSettings()（2026-10-03 全量审查）：那一整块重画会把同分区里其它
-      // 还没保存的输入（TTS 的音色/语速、图片生成的模型/尺寸…）统统退回后端上次保存的值 ——
-      // 与 2026-10-02「屏蔽名单搜索框只能输一个字」同族（那次是输入回调重画了含输入框自己的
-      // 整栏，这次是切下拉把整块重画了）。同页的 TTS / 图片生成切换都是**就地更新**，这里对齐。
+      // ⚠️ 这里**不能** renderSettings()（2026-10-03 全量审查）：那一整块重画会把同分区里其它还没保存的输入（TTS 的音色/语速、图片生成的模型/尺寸…）统统退回后端上次保存的值 —— 与 2026-10-02「屏蔽名单搜索框只能输一个字」同族（那次是输入回调重画了含输入框自己的 整栏，这次是切下拉把整块重画了）。同页的 TTS / 图片生成切换都是**就地更新**，这里对齐。
       const wants = (kind) => !item || (item.creds || []).includes(kind);
       const setFieldVisibility = (id, kind) => {
         const el = $(`#${id}`);
@@ -548,8 +497,7 @@ function bindSettingsSaveAndSections() {
         const bHost = host(state.config?.api?.baseUrl);
         const sameHost = Boolean(aHost && bHost && aHost === bHost);
         const hasOwnKey = Boolean(g.hasApiKey);
-        // 存过的 Key 记着"是给哪家的地址存的"（imageGen.apiKeyHost）：换地址后它不再被使用，
-        // 这里如实说明"要重填"，别让用户以为留空就还是它在生效（2026-10-01 审查 P1）。
+        // 存过的 Key 记着"是给哪家的地址存的"（imageGen.apiKeyHost）：换地址后它不再被使用， 这里如实说明"要重填"，别让用户以为留空就还是它在生效（2026-10-01 审查 P1）。
         keyHint.textContent = g.keyStale === true
           ? `存过的 Key 是给 ${g.keyHost || '另一个地址'} 的，当前地址要重新填一次才生效（不会把旧 Key 发给新地址）。`
           : hasOwnKey
@@ -573,8 +521,7 @@ function bindSettingsSaveAndSections() {
         } catch (e) { if (out) out.textContent = `失败：${e.message}`; }
         finally { imgTestBtn.disabled = false; }
       });
-      // 「显示」按钮已并入统一的 keyToggles 表（下面），这里不再单独绑定 ——
-      // 两处都监听同一个按钮会点一次触发两次，且只有那张表能正确处理「隐藏」。
+      // 「显示」按钮已并入统一的 keyToggles 表（下面），这里不再单独绑定 —— 两处都监听同一个按钮会点一次触发两次，且只有那张表能正确处理「隐藏」。
     }
     // 拉模型列表：从服务商官网的 /models 拉（预设里的模型名会过时，官网不会）
     const fetchModelsBtn = $('#asr-fetch-models-btn');
@@ -656,8 +603,11 @@ function bindSettingsSaveAndSections() {
             if (st.ok) {
               const msg = `安装完成 ✓ 已生效。<br><span class="muted">${esc((st.log || []).slice(-3).join(' / '))}</span>`;
               if (hint) hint.textContent = '';
-              await loadSettings().catch(() => {});   // 重新拉配置：装完的路径要立刻显示出来
-              renderSettings();
+              // 只在仍停在 ASR 分区且没有未保存编辑时重画：安装可能跑几分钟，期间用户 可能切到别的分区在改字段，无条件 loadSettings+renderSettings 会静默冲掉。
+              if (!state.settingsDirty && state.settingsSection === 'asr') {
+                await loadSettings().catch(() => {});   // 重新拉配置：装完的路径要立刻显示出来
+                renderSettings();
+              }
               // 重画会把上面那块提示连同节点一起换掉 —— 重画后再写一次（同「保存设置」提示的处理）
               const after = $('#asr-install-progress');
               if (after) { after.style.display = ''; after.innerHTML = msg; }
@@ -695,8 +645,11 @@ function bindSettingsSaveAndSections() {
           ? `<br><span class="muted">这些不在托管目录里，没有删除：${esc((res.keptOutside || []).join(' / '))}</span>`
           : '';
         const msg = `已完整卸载本机转写${mb}。${kept}`;
-        await loadSettings().catch(() => {});
-        renderSettings();
+        // 同安装完成：有未保存编辑或已切走分区时不要整页重画。
+        if (!state.settingsDirty && state.settingsSection === 'asr') {
+          await loadSettings().catch(() => {});
+          renderSettings();
+        }
         const after = $('#asr-install-progress');
         if (after) { after.style.display = ''; after.innerHTML = msg; }
       } catch (error) {
@@ -802,8 +755,7 @@ function bindSettingsListsAndGroups(c) {
   });
 
   // ── 自定义搜索服务：添加 / 测试 / 删除 ──
-  // 新增时填的 Key 也是"正在输入"的（还没保存、没有回读端点）→ 本地明文开关，
-  // 免得自己粘贴的那串 Key 看不出来对不对。
+  // 新增时填的 Key 也是"正在输入"的（还没保存、没有回读端点）→ 本地明文开关，免得自己粘贴的那串 Key 看不出来对不对。
   bindPeekToggle('new-sp-apikey-peek', 'new-sp-apikey');
   $('#add-search-provider-btn')?.addEventListener('click', async () => {
     const hint = $('#add-search-provider-hint');
@@ -831,7 +783,11 @@ function bindSettingsListsAndGroups(c) {
         const el = $(id);
         if (el) el.value = '';
       }
-      await loadSettings();
+      // 就地补下拉项，不整页重拉：搜索分区里可能还有没保存的 Key/条数。
+      // 必须重拉配置而不是把响应里的 provider 塞进 state：响应故意清空了 apiKey，
+      // 直接推进 providers 后下一次保存会把已存 Key 覆盖成空串。
+      const cfg = await api('/api/config').catch(() => null);
+      if (cfg) applySearchProvidersToSelect(cfg.webSearch);
     } catch (e) {
       if (hint) hint.textContent = `添加失败：${e.message}`;
     }
@@ -869,16 +825,16 @@ function bindSettingsListsAndGroups(c) {
     if (!await askForConfirmation(`确定删除搜索服务「${name}」？`)) return;
     try {
       await api('/api/search-providers', { method: 'DELETE', body: JSON.stringify({ id }) });
-      await loadSettings();
+      // 只刷新搜索服务下拉，不整页重拉（其它未保存输入不能被冲掉）。
+      const cfg = await api('/api/config').catch(() => null);
+      if (cfg) applySearchProvidersToSelect(cfg.webSearch);
     } catch (e) {
       alert(`删除失败：${e.message}`);
     }
   });
 
   // ── 响应档位滑条：拖动时即时反馈（档位 + 概率 + 参数高亮）──
-  // ⚠️ 档位的唯一真相是滑条的 value（DOM 实时值），不用全局变量记录 ——
-  //   曾经用过 window.__ctxTier，结果每次重渲染重新绑定事件时被"未保存的旧配置"
-  //   无条件覆盖（选了 2 档，切走再切回就变回 4 档），还踩了 `|| 4` 的 falsy 陷阱。
+  // ⚠️ 档位的唯一真相是滑条的 value（DOM 实时值），不用全局变量记录 —— 曾经用过 window.__ctxTier， 结果每次重渲染重新绑定事件时被"未保存的旧配置"无条件覆盖（选了 2 档，切走再切回就变回 4 档），还踩了 `|| 4` 的 falsy 陷阱。
   const tierSlider = $('#ctx-tier-slider');
   if (tierSlider) {
     const sync = () => {
@@ -892,9 +848,7 @@ function bindSettingsListsAndGroups(c) {
       document.querySelectorAll('.tier-param').forEach((el, idx) => {
         el.classList.toggle('dim', !actives[idx]);
       });
-      // 刻度段高亮：概率落在哪一段就点亮哪一段。
-      // ⚠️ 之前这段完全没做，颜色全靠 CSS 写死（.s1 永远亮、.s4 永远橙），
-      //    所以拖动滑条时刻度毫无反应 —— 看起来就像"没生效"。
+      // 刻度段高亮：概率落在哪一段就点亮哪一段。 ⚠️ 之前这段完全没做，颜色全靠 CSS 写死（.s1 永远亮、.s4 永远橙），所以拖动滑条时刻度毫无反应 —— 看起来就像"没生效"。
       const seg = segOfProbability(pos);
       document.querySelectorAll('#tier-scale .tier-seg').forEach((el) => {
         el.classList.toggle('on', Number(el.dataset.seg) === seg);
@@ -907,9 +861,7 @@ function bindSettingsListsAndGroups(c) {
   }
 
   // ── 表情清单条数 / 每小时最多收藏：同款 1~60 滑条（2026-10-02 用户要求"做移动条"）。
-  //    手感（用户当天又反馈"一卡一卡"）靠两件事：① step=0.1 —— 60 格的 step=1 拖起来一格一格跳，
-  //    细步长跟手（显示与保存仍四舍五入成整数）；② 填充色按**原始值**算，不用四舍五入值，
-  //    否则填充会比滑块慢半格。方向键单独处理成按 1 走（不然按十下才动一格）。
+  //    手感（用户当天又反馈"一卡一卡"）靠两件事：① step=0.1 —— 60 格的 step=1 拖起来一格一格跳，细步长跟手（显示与保存仍四舍五入成整数）； ② 填充色按**原始值**算，不用四舍五入值，否则填充会比滑块慢半格。方向键单独处理成按 1 走（不然按十下才动一格）。
   for (const [sliderSel, nowSel] of [
     ['#cfg-sticker-max', '#cfg-sticker-max-now'],
     ['#cfg-sticker-collect-max', '#cfg-sticker-collect-max-now']
@@ -992,7 +944,7 @@ function bindSettingsListsAndGroups(c) {
     const defaultMode = $('#cfg-conversation-mode');
     const jsonEl = $('#conversation-group-json');
     const readMap = () => { try { return JSON.parse(jsonEl.value || '{}'); } catch { return {}; } };
-    const writeMap = (map) => { jsonEl.value = JSON.stringify(map); };
+    const writeMap = (map) => { jsonEl.value = JSON.stringify(map); markSettingsDirty(); };
     const allowIds = (c.allow?.groups || []).map(String);
     const extraIds = Object.keys(readMap()).filter((id) => !allowIds.includes(id));
     const ids = [...allowIds, ...extraIds];
@@ -1043,15 +995,14 @@ function bindSettingsListsAndGroups(c) {
   });
 
   // ── 分群档位：下拉选群 + 每群一条滑条 ──
-  // ⚠️ 唯一真相是隐藏 input 里的 JSON（tier-group-json），滑条每次 input 都即时写回 ——
-  //    不用全局变量（这个文件里"全局变量被重渲染覆盖"的坑已经踩过两次了）。
+  // ⚠️ 唯一真相是隐藏 input 里的 JSON（tier-group-json），滑条每次 input 都即时写回 —— 不用全局变量（这个文件里"全局变量被重渲染覆盖"的坑已经踩过两次了）。
   const groupSel = $('#tier-group-select');
   if (groupSel) {
     const jsonEl = $('#tier-group-json');
     const gSlider = $('#ctx-tier-slider-g');
     const gNote = $('#ctx-tier-note-g');
     const readMap = () => { try { return JSON.parse(jsonEl.value || '{}'); } catch { return {}; } };
-    const writeMap = (m) => { jsonEl.value = JSON.stringify(m); };
+    const writeMap = (m) => { jsonEl.value = JSON.stringify(m); markSettingsDirty(); };
 
     // 群列表 = 白名单群 ∪ 已单独设置过的群（后者标"已不在白名单"，留着让用户能清理）
     const allowIds = (c.allow?.groups || []).map(String);
@@ -1086,8 +1037,7 @@ function bindSettingsListsAndGroups(c) {
     const loadGroup = () => {
       const gid = groupSel.value;
       const m = readMap();
-      // 没单独设置过的群：从全局滑条当前值起步，所见即所得
-      // 注意 0 是合法位置（1 档），不能写 `|| 100`
+      // 没单独设置过的群：从全局滑条当前值起步，所见即所得。注意 0 是合法位置（1 档），不能写 `|| 100`
       const globalPos = Number($('#ctx-tier-slider')?.value);
       gSlider.value = m[gid] !== undefined ? m[gid] : (Number.isFinite(globalPos) ? globalPos : 100);
       syncG();
@@ -1116,8 +1066,7 @@ function bindSettingsListsAndGroups(c) {
     // 开关一变，当前模型的可用单价来源就变了，重刷卡片
     refreshModelPriceCard();
   });
-  // #cfg-model 是 hidden input（模型只能从选择器里改，选完 loadSettings() 重渲染 → 这里会重跑），
-  // 所以不挂 input 监听 —— 挂在 hidden input 上的 input 事件永远不会触发（2026-10-01 审查）。
+  // #cfg-model 是 hidden input（模型只能从选择器里改，选完 loadSettings() 重渲染 → 这里会重跑），所以不挂 input 监听 —— 挂在 hidden input 上的 input 事件永远不会触发（2026-10-01 审查）。
   refreshModelPriceCard();
 
   // 批量自定义价格编辑
@@ -1163,8 +1112,7 @@ function bindSettingsListsAndGroups(c) {
     if (statusEl) statusEl.textContent = '正在拉取…';
     try {
       const r = await api('/api/model-prices/refresh', { method: 'POST', body: '{}' });
-      // 合并而不是整体替换：响应里没有的字段（渠道价目表状态等）必须留住，
-      // 否则这一下会把渠道价、别名、渠道价目表清单全部抹掉，卡片当场显示错价。
+      // 合并而不是整体替换：响应里没有的字段（渠道价目表状态等）必须留住，否则这一下会把渠道价、别名、渠道价目表清单全部抹掉，卡片当场显示错价。
       state.modelPrices = {
         ...(state.modelPrices || {}),
         prices: r.prices,
@@ -1193,28 +1141,54 @@ function bindSettingsModelsAndKeys(c) {
     const box = $('#mem-model-box');
     if (box) box.style.display = memUseChat.checked ? 'none' : '';
   });
+  // read-only 输入框本身可聚焦，但 Enter/Space 不会触发 click：键盘用户打不开选择器。
+  const openOnKey = (el, open) => el?.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    open();
+  });
   const memModelPick = $('#cfg-mem-model-pick');
-  if (memModelPick) memModelPick.addEventListener('click', () => openMemoryModelPicker());
+  if (memModelPick) {
+    memModelPick.addEventListener('click', () => openMemoryModelPicker());
+    openOnKey(memModelPick, () => openMemoryModelPicker());
+  }
   // ── 模型 API 区块事件 ──
-  // 密钥输入框的「显示 / 隐藏」已抽到 ui/pages/key-toggles.js（该文件顶到 max-lines 上限）：
-  // 表在那边，新增一处密钥只要往 KEY_TOGGLES 里加一行 + 接一条受守卫的回读端点。
+  // 密钥输入框的「显示 / 隐藏」已抽到 ui/pages/key-toggles.js（该文件顶到 max-lines 上限）： 表在那边，新增一处密钥只要往 KEY_TOGGLES 里加一行 + 接一条受守卫的回读端点。
   bindKeyToggles();
   // 点击文本框弹出选择模态框（无“选择”按钮）
   bindModelReplacementControls();
   const modelPickInput = $('#cfg-model-pick');
-  if (modelPickInput) modelPickInput.addEventListener('click', () => openModelPicker());
-  // 模型服务区的提示统一走这里：写 state + DOM，loadSettings() 重渲染后仍能显示
-  // （此前保存成功会顺手重渲染，把刚写好的提示清掉，用户看不到结果）。
+  if (modelPickInput) {
+    modelPickInput.addEventListener('click', () => openModelPicker());
+    openOnKey(modelPickInput, () => openModelPicker());
+  }
+  // 模型服务区的提示统一走这里：写 state + DOM，loadSettings() 重渲染后仍能显示 （此前保存成功会顺手重渲染，把刚写好的提示清掉，用户看不到结果）。
   function setProviderHint(text) {
     state.lastProviderHint = String(text || '');
     const el = document.getElementById('provider-action-hint');
     if (el) el.textContent = state.lastProviderHint;
   }
-  // 拿当前 API Key 的真实值：如果输入框里是用户刚输入的新 Key（非掩码非空），优先用；否则向后端取
-  async function currentApiKey() {
+  const originOfUrl = (value) => {
+    try { return new URL(String(value || '').trim()).origin.toLowerCase(); } catch { return ''; }
+  };
+
+  /** 「显示」回填的旧家明文，在地址换了 origin 后不能当用户新输入发给新家。 */
+  function revealedForOtherOrigin(inputId, value, baseUrl) {
+    if (!value || !isRevealedSecret(inputId, value)) return false;
+    const saved = originOfUrl(state.config?.api?.baseUrl || '');
+    const target = originOfUrl(baseUrl);
+    return Boolean(saved && target && saved !== target);
+  }
+
+  // 拿当前 API Key 的真实值：如果输入框里是用户刚输入的新 Key（非掩码非空），优先用；否则向后端取。 baseUrl 传了就必须一起判：表单地址换了主机时，后端取回的是"已保存那家"的明文 Key， 拿它去请求新地址等于把旧服务商密钥发给新服务商（2026-11-29 盲审 P1）。 比较 origin（含协议/端口）：https→http 同主机也算换家，不能让旧 Key 明文降级传输； 「显示」按钮回填的明文同样属于旧家，不能当成用户新输入（否则先点显示再改地址就绕过了）。
+  async function currentApiKey(baseUrl = '') {
     const input = $('#cfg-apikey');
     const raw = (input?.value || '').trim();
-    if (raw && raw !== '******') return raw;          // 用户明文输入的新 Key / 刚点过“显示”的明文
+    const savedOrigin = originOfUrl(state.config?.api?.baseUrl || '');
+    const formOrigin = baseUrl ? originOfUrl(baseUrl) : savedOrigin;
+    const targetChanged = Boolean(savedOrigin && formOrigin && savedOrigin !== formOrigin);
+    if (raw && raw !== '******' && !(targetChanged && isRevealedSecret('cfg-apikey', raw))) return raw;
+    if (targetChanged) return '';
     return await fetchRealKey('cfg-apikey');          // 掩码/空 → 用后端真实 Key
   }
 
@@ -1232,7 +1206,8 @@ function bindSettingsModelsAndKeys(c) {
       // 让服务端用自己保存的 Key —— 不依赖明文读取端点，未设 token 时也能测试。
       const input = $('#cfg-apikey');
       const raw = (input?.value || '').trim();
-      const apiKey = (raw && raw !== '******') ? raw : '';
+      // 「显示」出来的旧家明文 + 地址已换家：不能当新输入发过去（与「获取列表」同一口径）。
+      const apiKey = (raw && raw !== '******' && !revealedForOtherOrigin('cfg-apikey', raw, baseUrl)) ? raw : '';
       const r = await api('/api/providers/test-chat', {
         method: 'POST',
         body: JSON.stringify({ baseUrl, apiKey, model })
@@ -1259,7 +1234,7 @@ function bindSettingsModelsAndKeys(c) {
     if (!base) { setProviderHint('当前 Base URL 为空'); return; }
     btn.textContent = '拉取中…';
     try {
-      const key = await currentApiKey();
+      const key = await currentApiKey(base);
       const r = await api('/api/providers/fetch-models', {
         method: 'POST',
         body: JSON.stringify({ baseUrl: base, apiKey: key })
@@ -1333,7 +1308,9 @@ function bindSettingsModelsAndKeys(c) {
     const cur = (state.providers || []).find((x) => x.id === pid)
       || (state.providers || []).find((x) => norm(x.baseURL) === norm(baseUrl));
     // 空/掩码 = 沿用已保存的 Key（合并块里预填的就是它）；只有填了新明文才覆盖。
-    const keyKept = !rawKey || rawKey === '******';
+    // 「显示」出来的旧家明文 + 地址换家同样按"没填"处理：不能把它持久化绑到新服务商。
+    const keyKept = !rawKey || rawKey === '******'
+      || revealedForOtherOrigin('cfg-apikey', rawKey, baseUrl);
     if (!baseUrl) { setProviderHint('请填写 Base URL'); return; }
     if (keyKept && !(cur && norm(cur.baseURL) === norm(baseUrl) && cur.hasKey)) {
       setProviderHint('请填写 API Key（新服务必须带密钥）'); return;
@@ -1346,7 +1323,8 @@ function bindSettingsModelsAndKeys(c) {
       setProviderHint(r.created ? '已添加并切换为当前服务。' : '已保存（同地址合并模型，Key 未改动）。');
       modelRows = [{ id: '', name: '' }];
       renderModelRows();
-      setTimeout(() => loadSettings(), 500);
+      // 只刷新模型目录与当前选择，不整页重拉：别的输入可能还没保存。
+      setTimeout(() => { void refreshProvidersOnly({ reloadConfig: true }); }, 500);
     } catch (e) {
       setProviderHint(`添加失败：${e.message}`);
     }
@@ -1371,7 +1349,9 @@ function bindSettingsModelsAndKeys(c) {
     // 表现为"获取列表失败/401"，用户会误以为"这家拉不到列表"（2026-09-27 实测反馈）。
     const keyBox = $('#cfg-apikey');
     const hostChanged = oldHost !== newHost;
-    if (keyBox && keyBox.value === '******' && oldHost && hostChanged) {
+    // 掩码和「显示」出来的旧家明文都属于上一家：换主机时一起清掉，避免被当成新 Key 提交。
+    if (keyBox && oldHost && hostChanged
+      && (keyBox.value === '******' || isRevealedSecret('cfg-apikey', keyBox.value))) {
       keyBox.value = '';
       if (note) {
         note.textContent = newHost
@@ -1398,6 +1378,8 @@ function bindSettingsModelsAndKeys(c) {
         seg.classList.remove('dim');
       }
       state.thinkingTouched = true;
+      // 分段控件不是表单控件，不会冒泡 input/change：手动标脏。
+      markSettingsDirty();
       // 记下"动的是哪一家的档位条"：换家后未重新点选时，保存不得把回退显示值物化到新家
       //（审查 2026-09-28）。三个入口（统一条/跟随默认/分设开关）同口径。
       state.thinkingTouchedHost = hostOfUrl($('#cfg-baseurl')?.value || '');
@@ -1452,7 +1434,9 @@ function bindSettingsModelsAndKeys(c) {
     const prov = (state.providers || []).find((x) => x && x.id === pid) || null;
     const sameProviderHost = !!(prov && hostOfUrl(prov.baseURL || '') === hostOfUrl(urlNow));
     const rawKeyNow = String(document.querySelector('#cfg-apikey')?.value || '').trim();
-    const keyKept = !rawKeyNow || rawKeyNow === '******';
+    // 「显示」出来的旧家明文 + 地址换了 origin：按"没填新 Key"处理，不能发给新家。
+    const keyKept = !rawKeyNow || rawKeyNow === '******'
+      || revealedForOtherOrigin('cfg-apikey', rawKeyNow, urlNow);
     // 与后端 storedKeyAllowedFor 同口径（整条 URL 归一化，不只比主机）——否则同主机不同路径
     // 的地址后端不会发已存 Key、前端却不给指引，用户只看到裸 401（复审 2026-09-28）。
     const normUrl = (v) => String(v || '').trim().replace(/\/+$/, '').toLowerCase();
@@ -1585,7 +1569,11 @@ function bindSettingsPersonaAndVision() {
       const card = target?.closest?.('.persona-card');
       const id = card?.dataset?.personaId;
       const tpl = id ? state.personaTemplates[id] : null;
-      if (tpl) applyPersonaDraft(tpl, id);
+      if (tpl) {
+        applyPersonaDraft(tpl, id);
+        // 套卡是程序化写 textarea，不触发 input：不标脏的话切分区会静默丢正文。
+        markSettingsDirty();
+      }
     };
     personaGrid.addEventListener('click', (event) => pickCard(event.target));
     personaGrid.addEventListener('keydown', (event) => {
@@ -1623,6 +1611,7 @@ function bindSettingsPersonaAndVision() {
           const box = personaView.querySelector(`.pd-edit-text[data-sec="${idx}"]`);
           if (box) {
             roleBox.value = replacePersonaSectionBody(roleBox.value, idx, box.value);
+            markSettingsDirty();
             state.personaEditingSection = -1;
             // 刚保存的这一节保持展开：别让它立刻折回去，看起来像"没保存上"
             state.personaCollapsedSections.delete(idx);
@@ -1635,6 +1624,7 @@ function bindSettingsPersonaAndVision() {
           const flushed = flushPersonaSectionEdit();
           if (baseTpl?.builtin) {
             roleBox.value = replacePersonaSectionBody(roleBox.value, idx, personaSectionBody(baseTpl.text, idx));
+            markSettingsDirty();
             state.personaEditingSection = -1;
             state.personaCollapsedSections.delete(idx);
             state.personaEditNote = `${flushed ? '上一节已更新；' : ''}这一节已恢复成卡文件「${baseTpl.name}」里的写法（还没生效）：记得点底部的「保存设置」。`;
@@ -1666,6 +1656,7 @@ function bindSettingsPersonaAndVision() {
     const roleBox = $('#cfg-roletext');
     if (!baseTpl?.builtin || !roleBox) return;
     roleBox.value = baseTpl.text;
+    markSettingsDirty();
     state.personaEditingSection = -1;
     state.personaCollapsedSections = defaultPersonaFold(baseTpl.text);
     state.personaEditNote = `正文已恢复成卡文件「${baseTpl.name}」的原文（还没生效）：点底部的「保存设置」确认。`;
@@ -1712,6 +1703,7 @@ function bindSettingsPersonaAndVision() {
     if (!rule || !box) return;
     if (String(box.value).includes(rule)) return;
     box.value = box.value.trim() ? `${box.value.replace(/\s+$/, '')}\n${rule}` : rule;
+    markSettingsDirty();
     syncPersonaButtons();
   });
   // 换卡后"断奶"：清掉各群的会话交接与线程状态（不动聊天记录与记忆）
@@ -1778,9 +1770,17 @@ function bindSettingsPersonaAndVision() {
     // loadSettings 失败时 personaTemplates 会是空对象，applyPersonaDraft(undefined) 抛
     // TypeError 被同一个 catch 吞掉 → 界面弹"删除失败"，而库里其实已经删掉了）。
     try {
-      await loadSettings();
-      const fallback = state.personaTemplates.xiaojingyu;
-      if (fallback) applyPersonaDraft(fallback, 'xiaojingyu');
+      // 只重拉人设卡库，不整页 loadSettings()：人设正文/规则里可能还有没保存的编辑。
+      await refreshPersonaTemplates();
+      // 只有正用着这张卡（或草稿就是它）才回落到默认卡；删别的卡不该改写当前正文。
+      if (wasInUse || currentPersonaId() === id) {
+        const fallback = state.personaTemplates.xiaojingyu;
+        if (fallback) {
+          applyPersonaDraft(fallback, 'xiaojingyu');
+          markSettingsDirty();
+        }
+      }
+      syncPersonaButtons();
       if (wasInUse) {
         $('#persona-pick-hint').textContent = '已删除。机器人仍在用被删卡的那份正文 —— 点最底下的「保存设置」'
           + '换成默认卡（想用别的卡先在卡库点一张），换完建议再点一次「换人设后清空交接」。';

@@ -34,7 +34,7 @@ import { idList } from './core/list.js';
 import { listSessionFiles, readSessionFile } from './core/session-files.js';
 import { EffectLedger } from './core/effects.js';
 import { reconcileEffectOutbox } from './core/effect-outbox.js';
-import { inspectInstanceLock } from './core/instance-lock.js';
+import { inspectInstanceLock, acquireDataDirTransitionLock } from './core/instance-lock.js';
 import { backupKeyFile, loadBackupKey } from './core/backup-key.js';
 import { runTarCreate } from './core/backup-tar.js';
 import { acquireMaintenanceLock, createSignalGuard } from './core/maintenance.js';
@@ -1042,7 +1042,7 @@ async function auditServer(args) {
   section('8. 运行态');
   if (!consoleInfo.token) skipLine('未设置 QQ_AGENT_CONSOLE_TOKEN，且 config.json 无 server.token，跳过控制台状态接口');
   else {
-    // 令牌必须走请求头：查询串令牌已收窄到 /api/events（2026-10-06 复审），
+    // 令牌必须走请求头：查询串令牌已停用（2026-11-30 复审），
     // 这里还用 ?token= 的话拿到的是 401，而 fetchJson 无论状态码都解析 JSON ——
     // 巡检会打印一条"看着正常"的假数据并误判通过（2026-10-07 复审 P2）。
     const status = await fetchJson(`http://127.0.0.1:${cfg.consolePort}/api/status`, { 'x-console-token': consoleInfo.token });
@@ -1441,11 +1441,20 @@ const BACKUP_MAGIC = Buffer.from('QQAGENT1');
 async function encryptBackupFile(inFile, outFile, key) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const writer = fs.createWriteStream(outFile, { mode: 0o600 });
-  writer.write(BACKUP_MAGIC);
-  writer.write(iv);
-  await pipeline(fs.createReadStream(inFile), cipher, writer);
-  fs.appendFileSync(outFile, cipher.getAuthTag(), { mode: 0o600 });
+  // 直接写最终名时，SIGKILL 会留下“文件名像正常备份、内容缺 auth tag”的坏包；
+  // 下一轮保留窗口还会把好备份挤掉。先写 tmp，完整落盘后再原子改名。
+  const tmp = `${outFile}.${process.pid}.tmp`;
+  try {
+    const writer = fs.createWriteStream(tmp, { mode: 0o600 });
+    writer.write(BACKUP_MAGIC);
+    writer.write(iv);
+    await pipeline(fs.createReadStream(inFile), cipher, writer);
+    fs.appendFileSync(tmp, cipher.getAuthTag(), { mode: 0o600 });
+    fs.renameSync(tmp, outFile);
+  } catch (error) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* 清理失败不覆盖原始错误 */ }
+    throw error;
+  }
 }
 
 async function decryptBackupFile(inFile, outFile, key) {
@@ -1619,8 +1628,7 @@ async function cmdRestore(args) {
   const dryRun = hasFlag(args, '--dry-run');
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-restore-'));
   const tarFile = path.join(temp, 'restore.tar.gz');
-  let restoreLock = null;
-  let restoreGuard = null;
+  let restoreLock = null, transitionLock = null, restoreGuard = null;
   try {
     if (!noEncrypt && from.endsWith('.enc')) {
       await decryptBackupFile(from, tarFile, loadBackupKey({ keyFile }));
@@ -1647,6 +1655,8 @@ async function cmdRestore(args) {
     }
     try {
       restoreLock = acquireMaintenanceLock(cfg.dataDir, { kind: 'restore' });
+      // 数据目录外的交接锁：检查实例锁、目录替换必须和应用启动互斥。
+      transitionLock = acquireDataDirTransitionLock(cfg.dataDir);
     } catch (error) {
       ngLine(`无法开始恢复：${error?.message || error}`);
       return 1;
@@ -1657,6 +1667,13 @@ async function cmdRestore(args) {
     if (!extracted.ok) { ngLine(`解包失败：${(extracted.stderr || '').trim().split('\n')[0] || extracted.code}`); return 1; }
     const dataRoot = locateDataRoot(extractDir);
     if (!dataRoot) { ngLine('归档里没有 config.json，不像 QQ Agent 数据目录'); return 1; }
+    // 正式恢复必须在停服/换目录之前复用演练的数据库校验，坏归档不能把生产目录换掉。
+    const verification = verifyBackupDatabases(dataRoot);
+    if (!verification.ok) {
+      ngLine(`恢复前校验失败：${verification.message}`);
+      return 1;
+    }
+    noteLine(`归档数据库校验通过（${verification.count} 个 SQLite）`);
     // 解包期间收到信号：还没停服务，直接放弃最安全；停服后的信号交给内层 finally
     // 把服务拉起来，不在这里抛（否则会跳过服务恢复）。
     if (restoreGuard.interrupted) {
@@ -1664,10 +1681,7 @@ async function cmdRestore(args) {
       return 130;
     }
 
-    const stamp = formatStamp();
-    // 数据目录可能是软链：恢复要替换链接指向的真实目录，保留软链布局，
-    // 否则 rename 会把链接本身挪走、cpSync 在原路径建一个真实目录，数据落到错误磁盘。
-    let targetDir = cfg.dataDir;
+    const stamp = formatStamp(); let targetDir = cfg.dataDir;
     try { targetDir = fs.realpathSync(cfg.dataDir); } catch { /* 目录不存在/断链：按原路径处理 */ }
     const pre = `${targetDir}.pre-restore-${stamp}`;
     const serviceManaged = serviceLoaded(cfg.service);
@@ -1677,7 +1691,7 @@ async function cmdRestore(args) {
       const stop = systemctlUser(['stop', cfg.service], { timeout: 60000 });
       if (!stop.ok) {
         ngLine(`停止服务失败（返回码 ${stop.code}），已中止恢复；请手动停止 ${cfg.service} 后重试`);
-        systemctlUser(['start', cfg.service], { timeout: 60000 });
+        transitionLock?.release(); systemctlUser(['start', cfg.service], { timeout: 60000 });
         return 1;
       }
     }
@@ -1691,7 +1705,7 @@ async function cmdRestore(args) {
         : lock.state;
       ngLine(`数据目录仍被实例占用（${who}）：${lock.file}`);
       ngLine('请先停止该实例；确认进程已退出后删除锁文件再重试');
-      if (serviceManaged) systemctlUser(['start', cfg.service], { timeout: 60000 });
+      transitionLock?.release(); if (serviceManaged) systemctlUser(['start', cfg.service], { timeout: 60000 });
       return 1;
     }
 
@@ -1704,7 +1718,9 @@ async function cmdRestore(args) {
       fs.mkdirSync(path.dirname(targetDir), { recursive: true });
       fs.cpSync(dataRoot, targetDir, { recursive: true, force: true });
       // 旧归档可能带着源主机的锁/中断标记（pid/hostname 都不属于本机）：恢复后必须清掉。
-      for (const runtimeFile of ['.server.lock', '.auto-update.lock', '.auto-update.lock.takeover',
+      for (const runtimeFile of ['.server.lock', '.server.lock.guard', '.server.lock.guard.sqlite', '.server.lock.guard.sqlite-journal',
+        '.server.lock.guard.sqlite-wal', '.server.lock.guard.sqlite-shm',
+        '.auto-update.lock', '.auto-update.lock.takeover',
         '.deploy.lock', '.deploy.lock.takeover', '.deploy-in-progress', '.maintenance.lock']) {
         try { fs.rmSync(path.join(targetDir, runtimeFile), { recursive: true, force: true }); } catch { /* 忽略 */ }
       }
@@ -1736,7 +1752,8 @@ async function cmdRestore(args) {
       }
       return 1;
     } finally {
-      const canStart = committed || rolledBackPrevious;
+      // 目录替换已完成（或已回滚），释放交接锁再启动服务。
+      transitionLock?.release(); const canStart = committed || rolledBackPrevious;
       if (serviceManaged && !canStart) {
         ngLine('恢复未完成且旧数据未能自动换回：服务保持停止，请人工检查后再启动');
       } else if (serviceManaged) {
@@ -1780,7 +1797,7 @@ async function cmdRestore(args) {
     return 1;
   } finally {
     restoreGuard?.dispose();
-    restoreLock?.release();
+    transitionLock?.release(); restoreLock?.release();
     try { fs.rmSync(temp, { recursive: true, force: true }); } catch { /* 忽略 */ }
   }
 }
@@ -2351,14 +2368,9 @@ async function waitForUrl(url, timeoutSec, child) {
 
 function openBrowser(url) {
   const command = IS_WINDOWS ? 'cmd' : process.platform === 'darwin' ? 'open' : 'xdg-open';
-  // cmd.exe 把 & | ^ < > " 当元字符，而 Node 只对含空格/制表符的参数加引号 —— URL 里
-  // 带控制台令牌时，`/c start "" http://…?token=a&<命令>` 会被当命令分隔符执行本地命令
-  // （2026-10-09 审查）。控制台自己轮换的令牌不含这些字符，但运维注入的令牌可能：
-  // 拒绝并让用户手动复制，别赌。
-  // 2026-10-09 复核补两个：`%VAR%` 在 cmd 里会展开，而展开结果里的元字符会被重新解析
-  //（实测 `set X=^&calc` 再 `echo %X%` 真的会执行 calc），`!` 是延迟展开的同一类风险；
-  // CR/LF/TAB 则直接断行。代价是含 `%` 的合法 URL（如已编码的 `%20`）也会被拒 —— 只影响
-  // "自动打开"这一步（提示里让人手动复制，不阻断任何东西），所以宁可保守。
+  // cmd.exe 把 & | ^ < > " 和 %VAR% / ! 当元字符，URL 里的令牌可能被当成命令执行；
+  // CR/LF/TAB 会断行（2026-10-09 审查）。含这些字符就拒绝自动打开，提示手动复制；
+  // 代价是含 %20 的合法 URL 也不自动开，不影响任何业务。
   if (IS_WINDOWS && /["&|^<>%!\r\n\t]/.test(String(url))) {
     noteLine('（地址里含有 cmd 不接受的字符，为安全起见未自动打开；请手动复制到浏览器）');
     return;
@@ -2395,7 +2407,7 @@ async function cmdConsole(args) {
     ngLine('请设置 SSHHOST=user@host（或 QQ_AGENT_SSH=user@host）');
     return 1;
   }
-  const consoleUrl = `http://127.0.0.1:${target.consolePort}/${target.token ? `?token=${encodeURIComponent(target.token)}` : ''}`;
+  const consoleUrl = `http://127.0.0.1:${target.consolePort}/${target.token ? `#token=${encodeURIComponent(target.token)}` : ''}`;
   const sshArgs = [
     '-N',
     '-o', 'ServerAliveInterval=30',
@@ -2570,8 +2582,10 @@ function healthCheckContext(cfgBase, dataDir) {
       onebotHttpPort,
       onebotHttpUrl,
       onebotToken,
+      consoleToken: String(cfg.server?.token || ''),
       containerRuntime: isContainerRuntime(),
       snowlumaDir: cfgBase.snowlumaDir,
+      installDir: cfgBase.rootDir,
       // NNP 探测用（2026-10-09 审查）：主进程被加固时 sudo 回退必失败，巡检不能拿它当"能用"
       service: cfgBase.service
     }
@@ -3033,14 +3047,22 @@ async function cmdPlugins(args) {
       const result = uninstallPlugin({ id, dataDir: cfg.dataDir, purgeData });
       // 与控制台卸载同口径：授权、凭据、enabledIds/开关都不能留给同 id 的下一个包
       //（2026-11-05 复核 P2；之前 CLI 卸载会继承旧批准）。
-      clearPluginGrants(cfg.dataDir, id);
-      clearPluginSecrets(cfg.dataDir, id);
-      removePluginFromConfig(cfg.dataDir, id, { purgeData });
+      // 三项各自兜底：代码目录已经移走，不能因为第一项失败就把凭据/配置留在原地。
+      const warnings = [];
+      const cleanup = (label, fn) => {
+        try { fn(); } catch (error) { warnings.push(`${label}：${String(error?.message ?? error)}`); }
+      };
+      cleanup('清理插件授权', () => clearPluginGrants(cfg.dataDir, id));
+      cleanup('清理插件凭据', () => clearPluginSecrets(cfg.dataDir, id));
+      cleanup('从配置移除插件', () => removePluginFromConfig(cfg.dataDir, id, { purgeData }));
       okLine(`已卸载 ${result.id}`);
       noteLine(`代码移到了 ${result.removedDir}（只留最近一份，巡检会清理）`);
       noteLine(result.dataPurged ? '插件数据与凭据已删除' : `插件数据保留在 ${result.dataKept}`);
-      noteLine('授权与凭据已清理，并从 enabledIds / 动作开关中移除');
-      return 0;
+      for (const warning of warnings) noteLine(`警告：${warning}`);
+      noteLine(warnings.length
+        ? '代码已卸载，但上述清理未完成：重新安装同 id 前请先手动处理，避免继承旧凭据/批准'
+        : '授权与凭据已清理，并从 enabledIds / 动作开关中移除');
+      return warnings.length ? 1 : 0;
     } catch (error) {
       ngLine(`卸载失败：${error?.message ?? error}${error?.code ? `（${error.code}）` : ''}`);
       return 1;

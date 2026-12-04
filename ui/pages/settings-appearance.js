@@ -5,6 +5,7 @@
 'use strict';
 
 import { currentAppearance, setAppearance } from '../app.js';
+import { state } from '../core/state.js';
 import {
   ACCENTS, ACCENT_SCOPES, BACKGROUNDS, DARK_INTENSITIES, DENSITIES, FONTS, GLASS, MODES, RADII, SCHEMES,
   SIDEBAR_STYLES, TWEAK_VARS, radiusTier, resolveAppearance
@@ -328,6 +329,11 @@ function bindAppearanceControls() {
 
   /** 把当前读到的值立刻套到 <html> 上。`reveal` 只给离散的颜色/明暗变更。 */
   const apply = (ev, reveal = false) => {
+    // 分段控件/色板/预设是 div/按钮，不会触发设置页的 input/change 冒泡：
+    // 这里补上"有未保存改动"，否则外观改了一圈，保存条还以为没动过。
+    state.settingsDirty = true;
+    const note = document.getElementById('cfg-dirty-note');
+    if (note) note.textContent = '有未保存改动';
     const ui = readUI();
     setAppearance(ui, ev, { reveal });
     syncLabels();

@@ -304,13 +304,24 @@ function updatePerGroupNote() {
 function bindPerGroup() {
   const sel = document.getElementById('pergroup-group');
   const clear = document.getElementById('pergroup-clear');
-  if (sel) sel.addEventListener('change', () => renderPerGroupRows());
-  if (clear) clear.addEventListener('click', () => {
-    const g = currentPerGroupId();
-    const draft = perGroupDraft();
-    if (g) delete draft[g];
-    renderPerGroupRows();
-  });
+  // 保存后只补数据时也会走到这里（不重渲染），同一元素不能反复挂 change/click。
+  if (sel && sel.dataset.perGroupBound !== '1') {
+    sel.dataset.perGroupBound = '1';
+    sel.addEventListener('change', () => renderPerGroupRows());
+  }
+  if (clear && clear.dataset.perGroupBound !== '1') {
+    clear.dataset.perGroupBound = '1';
+    clear.addEventListener('click', () => {
+      const g = currentPerGroupId();
+      const draft = perGroupDraft();
+      if (g) delete draft[g];
+      // 按钮点击不会触发设置页的 input/change：手动标脏，别让“清除覆盖”静默丢。
+      state.settingsDirty = true;
+      const note = document.getElementById('cfg-dirty-note');
+      if (note) note.textContent = '有未保存改动';
+      renderPerGroupRows();
+    });
+  }
   renderPerGroupRows();
 }
 

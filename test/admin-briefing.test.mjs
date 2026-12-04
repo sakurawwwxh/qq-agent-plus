@@ -27,7 +27,7 @@ function rowsFor(chatId, count = 12) {
   }));
 }
 
-function fixture({ mode = 'active', owner = OWNER, allow = ['1'], senderResult = null, chats = [] } = {}) {
+function fixture({ mode = 'active', owner = OWNER, allow = ['1'], senderResult = null, chats = [], allowAllWhenEmpty = false } = {}) {
   fs.rmSync(path.join(root, 'admin-briefing-state.json'), { force: true });
   const stats = { modelCalls: 0, sent: [], targets: [], recentKeys: [] };
   const manager = new AdminBriefingManager({
@@ -47,6 +47,7 @@ function fixture({ mode = 'active', owner = OWNER, allow = ['1'], senderResult =
     ...DEFAULT_CONFIG,
     runtime: { ...DEFAULT_CONFIG.runtime, mode },
     allow: { groups: allow, private: [] },
+    allowAllWhenEmpty,
     admin: { ownerUin: owner },
     adminBriefing: { ...DEFAULT_CONFIG.adminBriefing, enabled: true, chats, maxChars: 200 }
   });
@@ -95,6 +96,14 @@ test('正常跑：私聊管理员，样本按小时分散，当天只发一次',
   const second = await f.manager.runOnce({ skipDone: true });
   assert.equal(second.skipped, 'already-sent-today');
   assert.equal(f.stats.sent.length, 1, '当天不能重复发');
+});
+
+test('chats 留空且 allowAllWhenEmpty：从已入库群补全样本', async () => {
+  const f = fixture({ allow: [], allowAllWhenEmpty: true });
+  const r = await f.manager.runOnce();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(f.stats.targets[0], `private:${OWNER}`);
+  assert.match(f.stats.lastPrompt, /【group:1/, '白名单为空但全放行时，要读已入库的群');
 });
 
 test('chats 接受 group: 前缀（控制台写法），且只读被选中的群', async () => {

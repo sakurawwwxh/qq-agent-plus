@@ -49,6 +49,35 @@ it('状态计算：醒着掉精力，睡着回精力，活动随时间段变化'
   assert.equal(zero.energy, 0);
 });
 
+it('#123 早上读取要按昨晚睡眠段回精力，不能整段按清醒扣', () => {
+  cfgWithHumanize();
+  const persona = { botName: '小鲸鱼' };
+  const prevAt = new Date('2026-10-23T23:00:00+08:00').getTime();
+  const now = new Date('2026-10-24T09:30:00+08:00').getTime();
+  const state = computePersonaState({ energy: 20, mood: 0, updatedAt: prevAt }, persona, now);
+  assert.equal(state.sleeping, false);
+  // 23:00-00:00 醒着 -2.2；00:00-07:00 睡 +56；07:00-09:30 醒着 -5.5。
+  assert.ok(state.energy >= 67 && state.energy <= 69, `预期约 68，实际 ${state.energy}`);
+});
+
+it('#123 跨午夜睡眠窗口与跨多天未运行都按段结算', () => {
+  cfgWithHumanize({ personaState: { enabled: true, sleepStart: '22:00', sleepEnd: '06:00' } });
+  const persona = { botName: '小鲸鱼' };
+  const prevAt = new Date('2026-10-23T21:00:00+08:00').getTime();
+  const now = new Date('2026-10-24T07:00:00+08:00').getTime();
+  const state = computePersonaState({ energy: 30, mood: 0, updatedAt: prevAt }, persona, now);
+  // 1h 醒 -2.2；8h 睡 +64；1h 醒 -2.2 → 89.6。
+  assert.ok(state.energy >= 89 && state.energy <= 90, `跨午夜睡眠窗口应回精力，实际 ${state.energy}`);
+
+  cfgWithHumanize();
+  const multiNow = new Date('2026-10-26T12:00:00+08:00').getTime();
+  const multi = computePersonaState({
+    energy: 40, mood: 0, updatedAt: multiNow - 4 * 86400000
+  }, persona, multiNow);
+  assert.ok(multi.energy > 40, '跨多天未运行要按每天睡眠段恢复，不能按"此刻清醒"一路扣到 0');
+  assert.ok(multi.energy <= 100);
+});
+
 it('提示词只输出一句状态，不暴露数值；关闭时返回空串', () => {
   cfgWithHumanize();
   const line = personaStatePrompt({ botName: '小鲸鱼' }, new Date('2026-10-23T10:00:00+08:00').getTime());
@@ -64,6 +93,61 @@ it('提示词只输出一句状态，不暴露数值；关闭时返回空串', (
   assert.equal(personaStatePrompt({ botName: '小鲸鱼', behaviorProfile: 'card' }), '');
   cfgWithHumanize({ respectPersonaCard: false });
   assert.match(personaStatePrompt({ botName: '小鲸鱼', behaviorProfile: 'card' }), /【你现在的状态】/);
+});
+
+it('#123 频繁保存不能吞掉睡眠恢复的小数部分', () => {
+  cfgWithHumanize();
+  const persona = { botName: '频繁保存' };
+  const base = new Date('2026-10-23T00:00:00+08:00').getTime();
+  fs.writeFileSync(path.join(dir, 'persona-state.json'), JSON.stringify({
+    频繁保存: { energy: 20, mood: 0, updatedAt: base, savedAt: base }
+  }));
+  // 每两分钟走一次提示词并落盘，模拟频繁运行；一小时睡眠应恢复约 8 点。
+  for (let i = 1; i <= 30; i += 1) {
+    personaStatePrompt(persona, base + i * 120000);
+  }
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'persona-state.json'), 'utf8')).频繁保存;
+  assert.ok(saved.energy >= 27.5 && saved.energy < 29,
+    `一小时睡眠应从 20 恢复到约 28，实际 ${saved.energy}`);
+});
+
+it('#123 低精力地板会缓慢回升，不会永远卡在 0', () => {
+  cfgWithHumanize();
+  const persona = { botName: '地板测试' };
+  const at = new Date('2026-10-23T17:00:00+08:00').getTime();
+  const state = computePersonaState({ energy: 0, mood: 0, updatedAt: at - 5 * 3600000 }, persona, at);
+  // 5 小时清醒本应一路扣到 0；地板按实际跨度补 5 点（封顶 6）。
+  assert.ok(state.energy >= 4.9 && state.energy <= 5.1, `实际 ${state.energy}`);
+});
+
+it('#123 互动扣减按 0.1/0.2，不再吃掉每日周期净恢复', () => {
+  cfgWithHumanize();
+  const persona = { botName: '扣减测试' };
+  const at = new Date('2026-10-23T12:00:00+08:00').getTime();
+  fs.writeFileSync(path.join(dir, 'persona-state.json'), JSON.stringify({
+    扣减测试: { energy: 50, mood: 0, updatedAt: at, savedAt: at }
+  }));
+  notePersonaInteraction(persona, { kind: 'incoming', at });
+  let saved = JSON.parse(fs.readFileSync(path.join(dir, 'persona-state.json'), 'utf8')).扣减测试;
+  assert.ok(Math.abs(saved.energy - 49.9) < 0.001, `入站应扣 0.1，实际 ${saved.energy}`);
+  notePersonaInteraction(persona, { kind: 'outgoing', at });
+  saved = JSON.parse(fs.readFileSync(path.join(dir, 'persona-state.json'), 'utf8')).扣减测试;
+  assert.ok(Math.abs(saved.energy - 49.7) < 0.001, `出站应扣 0.2，实际 ${saved.energy}`);
+});
+
+it('#123 低精力补偿在阈值附近连续', () => {
+  cfgWithHumanize();
+  const persona = { botName: '阈值测试' };
+  const at = new Date('2026-10-23T17:00:00+08:00').getTime();
+  const prevAt = at - 6 * 3600000;
+  const below = computePersonaState({ energy: 33.1, mood: 0, updatedAt: prevAt }, persona, at);
+  const above = computePersonaState({ energy: 33.3, mood: 0, updatedAt: prevAt }, persona, at);
+  // 6 小时清醒后：33.1 → 19.9，33.3 → 20.1；补偿在 20 附近应连续收敛，
+  // 不能出现 19.9+6=25.9 这种跨阈值跳变。
+  assert.ok(below.energy > 19 && below.energy < 20.1, `实际 ${below.energy}`);
+  assert.ok(above.energy > 20 && above.energy < 20.3, `实际 ${above.energy}`);
+  assert.ok(Math.abs((above.energy - below.energy) - 0.2) < 0.1,
+    `阈值两侧差值应接近 0.2，实际 ${below.energy} / ${above.energy}`);
 });
 
 it('控制台快照：启用时给出状态，card 档标成不注入', () => {

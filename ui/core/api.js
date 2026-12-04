@@ -11,14 +11,16 @@
 import { $ } from './dom.js';
 const CONSOLE_MARKER = 'qq-agent-console';
 
-// 地址栏带 ?token=（快捷方式/脚本免输令牌）时，在模块求值期就把它记下来。
-// app.js 的自动登录是"POST /api/login 拿到 Cookie 再继续启动"，但启动期的第一批 API
-// 请求可能比这次往返更早发出——远程/隧道链路上登录慢，那些请求先吃一个 401，登录框
-// 就被弹了出来，而登录成功后旧实现也不会把它关掉。这里捕获后直接带上令牌，
-// 第一批请求从一开始就是已认证的。它只活在模块闭包里（不写 localStorage、不暴露到
-// window），刷新即失效；登录成功后地址栏里的明文仍会被 app.js 抹掉。
+// 地址栏带 #token=（快捷方式/脚本免输令牌）时，在模块求值期就把它记下来。
+// 用 URL 片段而不是查询串：片段不会进 HTTP 请求、访问日志或 Referer；app.js 的自动登录
+// 拿到后立即 POST /api/login 换 HttpOnly Cookie 并清掉地址栏。启动期的第一批 API 请求
+// 可能比登录往返更早发出——这里捕获后先带请求头，避免先吃 401 把登录框弹出来。
+// 它只活在模块闭包里（不写 localStorage、不暴露到 window），刷新即失效。
 const BOOT_TOKEN = (() => {
-  try { return new URL(location.href).searchParams.get('token') || ''; } catch { return ''; }
+  try {
+    const hash = new URL(location.href).hash.replace(/^#/, '');
+    return new URLSearchParams(hash).get('token') || '';
+  } catch { return ''; }
 })();
 
 async function api(path, options = {}) {

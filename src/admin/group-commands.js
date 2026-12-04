@@ -1,6 +1,7 @@
 // 群内 owner 只读命令：不经过模型，也不进入长期记忆/插件观察。
 // 默认关闭；只在这些群里开启，并且仍只认全局管理员本人。
 import { adminOwnerUin } from '../core/config.js';
+import { storeConfigForChat, conversationConfigForChat } from '../core/config-legacy.js';
 import { budgetStatus } from '../core/budget.js';
 import { idList } from '../core/list.js';
 import { todayKey } from '../core/util.js';
@@ -50,13 +51,20 @@ function decisionText(decision) {
     + `｜待处理 ${decision.pendingCount ?? 0} 条${hits.length ? `｜命中 ${hits.join('/')}` : ''}`;
 }
 
-function behaviorCard(cfg) {
-  const percent = pct(cfg.store?.randomPercent);
-  const mode = cfg.conversation?.mode || 'legacy';
+function behaviorCard(cfg, chatKey) {
+  // 行为卡说的是"本群"：概率、对话模式、游戏白名单都要按这个群实际生效的值取，
+  // 不能拿全局配置冒充（issue #121 同类）。
+  const percent = pct(storeConfigForChat(chatKey, cfg).randomPercent);
+  const mode = conversationConfigForChat(chatKey, cfg).mode || 'legacy';
   const memory = cfg.livingMemory?.enabled === true
     ? (cfg.livingMemory.mode === 'active' ? '开启（回复前会召回本会话记忆）' : '开启（只记录，不注入聊天）')
     : '关闭';
-  const game = cfg.groupGame?.enabled === true ? '开启（由系统主持）' : '关闭';
+  const groupId = String(chatKey || '').split(':')[1] || '';
+  const gameListed = (cfg.groupGame?.chats || []).map(String)
+    .some((key) => key === chatKey || key === groupId);
+  const game = cfg.groupGame?.enabled === true
+    ? (gameListed ? '开启（由系统主持）' : '全局开启，但本群不在游戏白名单')
+    : '关闭';
   return [
     '【本群机器人说明】',
     `回复策略：普通消息约 ${percent}% 概率回应；@、引用、拍一拍优先处理。`,
@@ -174,7 +182,7 @@ export function createGroupCommandService({
       } else if (command === '记忆概览') {
         await sendReply(chatKey, memoryText(cfg, getOrchestrator?.()?.livingMemory, chatKey));
       } else if (command === '行为卡') {
-        await sendReply(chatKey, behaviorCard(cfg));
+        await sendReply(chatKey, behaviorCard(cfg, chatKey));
       } else if (command === '最近决策') {
         await sendReply(chatKey, decisionText(getOrchestrator?.()?.decisionFor?.(chatKey)));
       } else {

@@ -55,12 +55,13 @@ export class PluginHost {
     spawn = spawnChild, spawnSyncImpl = spawnSync, nodePath = process.execPath,
     timeouts = {}, capabilities = null, now = () => Date.now(), requireIsolation = true,
     networkIsolation = true, requireNetworkIsolation = false, limits = {},
-    approveAll = false, httpMock = null
+    approveAll = false, httpMock = null, startGate = null
   } = {}) {
     this.manifest = manifest;
     this.id = manifest.id;
     this.dataDir = dataDir;
     this.log = log;
+    this.startGate = startGate;
     this.getSettings = getSettings;
     this.now = now;
     this.spawnImpl = spawn;
@@ -151,6 +152,15 @@ export class PluginHost {
     // 停机宽限期内不允许重新 spawn：否则旧进程的 exit 会清掉新 child，形成孤儿/双进程。
     if (this.stopping || this.state === 'stopping') return false;
     if (this.starting) return false;
+    // 宿主级启动门禁（控制台空令牌 + 无网络隔离）：崩溃自动重启也必须被挡住，
+    // 不能等 registry 启动时判过一次就默认之后都安全。
+    const gate = this.startGate ? String(this.startGate() || '') : '';
+    if (gate) {
+      this.lastError = gate;
+      this.state = 'idle';
+      this.log(`[plugin:${this.id}] 拒绝启动：${gate}`);
+      return false;
+    }
     this.starting = true;
     try {
       return await this.#startOnce();

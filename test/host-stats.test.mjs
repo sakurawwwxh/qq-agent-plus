@@ -35,6 +35,8 @@ test('hostStats：只读采样各字段形状正确，且缺项为 null 而不�
   // Windows 的 os.loadavg() 恒为 0 → 必须变成 null（不能给页面一个假的 0.00）
   assert.ok(s.loadavg === null || (Array.isArray(s.loadavg) && s.loadavg.length === 3));
   assert.ok(s.process && s.process.pid === process.pid && s.process.rss > 0);
+  assert.ok(s.process.uptimeSec >= 0 && s.process.uptimeSec <= s.uptimeSec + 5,
+    '总览显示的是本进程运行时长，不能拿系统 uptime 冒充');
 });
 
 test('hostStats：磁盘读不到（目录不存在）时不抛错，只是 disk=null', () => {

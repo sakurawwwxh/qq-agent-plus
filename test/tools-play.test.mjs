@@ -93,6 +93,18 @@ test('remind：新增（HH:MM / 分钟）、列表、取消；无 store 时优�
   assert.equal((await tool('remind').execute({ chatKey: 'group:1', kind: 'group' }, { action: 'list' })).isError, true);
 });
 
+test('remind：refAt 记录用户发言时间，跨午夜执行也能给“明天”正确锚点', async () => {
+  const store = new ReminderStore(path.join(dataDir, 'reminders-refat.json'));
+  const ts = Date.parse('2026-12-01T23:59:00+08:00');
+  const ctx = {
+    chatKey: 'group:44', kind: 'group', chatId: '44', reminders: store,
+    triggerEntries: [{ senderId: '42', self: false, text: '明天提醒我', ts }]
+  };
+  const out = parse(await tool('remind').execute(ctx, { action: 'add', minutes: 30, text: '明天开会' }));
+  const item = store.list('group:44').find((x) => x.id === out.id);
+  assert.equal(item.refAt, ts, '“明天”必须锚在用户发言时间，而不是工具执行时刻');
+});
+
 test('remind 归属（2026-10-10 复核版）：from 必须对上本轮消息里的人；对不上/不填都不记', async () => {
   const store = new ReminderStore(path.join(dataDir, 'reminders-attribution-tool.json'));
   const base = { chatKey: 'group:43', kind: 'group', chatId: '43', reminders: store };

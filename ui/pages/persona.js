@@ -309,12 +309,74 @@ function parsePersonaCard(text) {
   return card;
 }
 
+/** 只重拉人设卡库并更新 state（不重渲染设置页，避免冲掉未保存正文）。 */
+async function refreshPersonaTemplates() {
+  const data = await api('/api/persona-templates').catch(() => null);
+  if (!data) return false;
+  state.personaTemplates = {};
+  for (const t of data.templates || []) {
+    state.personaTemplates[t.id] = {
+      name: t.name, text: t.text, customRules: t.customRules || '',
+      behaviorProfile: t.behaviorProfile || 'legacy', builtin: !!t.builtin
+    };
+  }
+  state.personaTemplatesVersion = (state.personaTemplatesVersion || 0) + 1;
+  state.personaTemplatesFailed = data.failed === true;
+  return true;
+}
+
 /** 取某一节的正文（不含小节标题那一行）。 */
 function personaSectionBody(text, index) {
   const source = String(text || '');
   const section = parsePersonaCard(source).sections[index];
   if (!section) return '';
   return source.split(/\r?\n/).slice(section.from + 1, section.to).join('\n').replace(/^\n+|\n+$/g, '');
+}
+
+/**
+ * 把"正在编辑的小节"落回草稿。分节编辑框不是唯一数据源（#cfg-roletext 才是），
+ * 所以保存、折叠、恢复这些会重画视图的动作之前都得先冲一次，否则刚打的字会消失。
+ * @returns {boolean} 有改动被落回时 true
+ */
+function flushPersonaSectionEdit() {
+  if (state.personaEditingSection < 0) return false;
+  const roleBox = $('#cfg-roletext');
+  const box = document.querySelector(`#persona-card-view .pd-edit-text[data-sec="${state.personaEditingSection}"]`);
+  if (!roleBox || !box) return false;
+  // 输入框内容与"按渲染规则解析出来的正文"逐字一致 → 这一节根本没改过，别写回。 replacePersonaSectionBody 会规范化行尾空白与多余空行：原样写回也会让正文与卡文件不再逐字节相同， 保存时 currentPersonaId() 按整串比较就把它当成"自定义" → 静默解绑内置卡（用户什么都没改）。
+  if (box.value === personaSectionBody(roleBox.value, state.personaEditingSection)) return false;
+  const next = replacePersonaSectionBody(roleBox.value, state.personaEditingSection, box.value);
+  if (next === roleBox.value) return false;
+  roleBox.value = next;
+  return true;
+}
+
+/**
+ * 用 newBody 替换第 index 节的正文，其余部分原样保留（小节标题不动）。
+ * "按小节编辑"就落在这里：正文全文仍是唯一数据源，只是改哪节拼哪节。
+ * 标题与正文之间的空行、正文与下一节之间的空行，都按原文的样子决定 ——
+ * 这样"原样写回"逐字节不变，编辑别的节也不会把整篇格式弄乱。
+ */
+function replacePersonaSectionBody(text, index, newBody) {
+  const source = String(text || '');
+  const section = parsePersonaCard(source).sections[index];
+  if (!section) return source;
+  const lines = source.split(/\r?\n/);
+  const blankAfterHeader = lines[section.from + 1] !== undefined && !lines[section.from + 1].trim();
+  const blankBeforeNext = section.to < lines.length && !String(lines[section.to - 1] ?? '').trim();
+  const body = String(newBody ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+$/, ''))
+    .join('\n')
+    .replace(/^\n+|\n+$/g, '');
+  const next = lines.slice(0, section.from + 1);   // 含小节标题那行
+  if (body) {
+    if (blankAfterHeader) next.push('');
+    next.push(...body.split('\n'));
+    if (blankBeforeNext) next.push('');
+  }
+  next.push(...lines.slice(section.to));
+  return next.join('\n');
 }
 
 function renderPersonaBlock(block, { asTags = '' } = {}) {
@@ -610,6 +672,7 @@ function openPersonaCreateModal() {
 
 
 export {
-  applyPersonaDraft, currentPersonaId, defaultPersonaFold, openPersonaCreateModal, parsePersonaCard,
-  personaBaseCardId, personaDraftDirty, personaSectionBody, renderPersonaSection, savedPersonaId, syncPersonaButtons
+  applyPersonaDraft, currentPersonaId, defaultPersonaFold, flushPersonaSectionEdit, openPersonaCreateModal,
+  parsePersonaCard, personaBaseCardId, personaDraftDirty, personaSectionBody, refreshPersonaTemplates,
+  replacePersonaSectionBody, renderPersonaSection, savedPersonaId, syncPersonaButtons
 };

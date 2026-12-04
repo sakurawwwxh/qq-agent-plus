@@ -68,21 +68,37 @@ function mainServiceHasNoNewPrivs(service) {
   }
 }
 
+// health.json 写失败时的内存兜底：磁盘满/只读时不能连"连续失败 3 次才告警"也一起失效，
+// 否则最需要告警的故障反而永远不通知（同一进程内的定时巡检仍能累计连击）。
+const writeFailureCache = new Map();
+
 function loadState(dataDir) {
+  let fileState = null;
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(dataDir, 'health.json'), 'utf8'));
-    return raw && typeof raw === 'object' ? raw : { streaks: {} };
-  } catch {
-    return { streaks: {} };
+    fileState = raw && typeof raw === 'object' ? raw : null;
+  } catch { /* 文件不存在/损坏 */ }
+  // 写失败后文件可能还是旧的：用 lastRunAt 较新的那份，否则"磁盘满"时每轮都从旧 count 重新数，
+  // 永远到不了告警阈值（2026-11-29 复审）。
+  const cached = writeFailureCache.get(dataDir);
+  if (cached && (!fileState || (Number(cached.lastRunAt) || 0) >= (Number(fileState.lastRunAt) || 0))) {
+    return cached;
   }
+  return fileState || { streaks: {} };
 }
 
 function saveState(dataDir, state) {
   const file = path.join(dataDir, 'health.json');
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, file);
-  fs.chmodSync(file, 0o600); // btrfs 兜底（Issue #11：mode 参数在该文件系统上会丢失；2026-10-12 审查）
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    fs.chmodSync(file, 0o600); // btrfs 兜底（Issue #11：mode 参数在该文件系统上会丢失；2026-10-12 审查）
+    writeFailureCache.delete(dataDir);
+  } catch (error) {
+    writeFailureCache.set(dataDir, structuredClone(state));
+    throw error;
+  }
 }
 
 /** Agent 是否处于暂停态（runtime.paused 持久化在 config.json；读不到按未暂停）。 */
@@ -93,6 +109,21 @@ function readRuntimePaused(dataDir) {
   } catch {
     return false;
   }
+}
+
+/**
+ * /healthz 探测地址：控制台可能只绑在具体网卡上（server.host = 192.168.x.x），
+ * 固定打 127.0.0.1 会每轮误报且永远不会自愈。通配地址/本机名仍按回环探测。
+ */
+function consoleProbeHost(dataDir) {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8'));
+    const host = String(cfg?.server?.host || '').trim();
+    if (host && host !== '0.0.0.0' && host !== '::' && host !== 'localhost') {
+      return host.includes(':') ? `[${host}]` : host;   // IPv6 字面量要带方括号
+    }
+  } catch { /* 读不到按回环 */ }
+  return '127.0.0.1';
 }
 
 /** 读插件段（只看开关与授权清单；此处不加载插件、不碰任何插件代码）。 */
@@ -190,6 +221,9 @@ export async function runHealthCheck(opts = {}) {
     isolationProbe = isolationSummary, // 可注入（测试）：返回 isolationSummary() 的形状
     mcpStatus = null,          // 可注入（测试/控制台）：McpManager.status() 的行；ops 巡检没有运行时状态
     systemdDir = '',           // 可注入（测试）：默认 ~/.config/systemd/user
+    installDir = '',           // 部署根目录（含 .deployment.json）：用于识别 systemd 安装
+    consoleToken = '',          // 控制台 server.token：插件网络隔离缺失时要求非空
+    systemctl = null,          // 可注入（测试）：返回 spawnSync 形状
     outboundStaleMs = OUTBOUND_STALE_MS,
     notify = null,
     fetchImpl = globalThis.fetch,
@@ -209,10 +243,15 @@ export async function runHealthCheck(opts = {}) {
   // 巡检不会为它多等一个 undici 默认超时。
   const probeSignal = () => AbortSignal.timeout(fetchTimeoutMs);
 
-  // ① 控制台 /healthz
+  // ① 控制台 /healthz（按实际绑定地址探测，见 consoleProbeHost）
   try {
-    const res = await fetchImpl(`http://127.0.0.1:${consolePort}/healthz`, { signal: probeSignal() });
-    add('console-healthz', res.ok, `HTTP ${res.status}`);
+    const res = await fetchImpl(`http://${consoleProbeHost(dataDir)}:${consolePort}/healthz`, { signal: probeSignal() });
+    const body = await readJsonBounded(res, 64 * 1024).catch(() => ({}));
+    // 只看 HTTP 200 会把 HTML 错误页/别的服务/空 {} 当成健康；必须认出本应用的结构。
+    const valid = res.ok && body?.ok === true && body?.name === 'qq-agent-plus';
+    add('console-healthz', valid,
+      valid ? `HTTP ${res.status}`
+        : res.ok ? 'HTTP 200 但响应不是 qq-agent-plus healthz' : `HTTP ${res.status}`);
   } catch (error) {
     add('console-healthz', false, error?.message ?? String(error));
   }
@@ -227,7 +266,15 @@ export async function runHealthCheck(opts = {}) {
     const res = await fetchImpl(`${onebotBase}/get_status`, { method: 'POST', headers, body: '{}', signal: probeSignal() });
     // 有界读：巡检目标是本机协议端，但"巡检把常驻进程读爆"这类亏不能再吃第二次（2026-10-10 审查）
     const data = await readJsonBounded(res, 256 * 1024).catch(() => ({}));
-    add('onebot-status', res.ok && data?.status === 'ok', res.ok ? `retcode=${data?.retcode ?? '?'}` : `HTTP ${res.status}`);
+    // get_status 顶层 status=ok 只代表"接口调用成功"；QQ 掉线时 data.online/good 会是 false，
+    // 只看顶层会把"协议端明确离线"误报成健康。
+    const online = data?.data?.online;
+    const good = data?.data?.good;
+    const reportedOffline = online === false || good === false;
+    add('onebot-status', res.ok && data?.status === 'ok' && !reportedOffline,
+      !res.ok ? `HTTP ${res.status}`
+        : reportedOffline ? `协议端报告离线（online=${online ?? '?'}, good=${good ?? '?'}）`
+          : `retcode=${data?.retcode ?? '?'}`);
   } catch (error) {
     add('onebot-status', false, error?.message ?? String(error));
   }
@@ -522,6 +569,9 @@ export async function runHealthCheck(opts = {}) {
       // requireNetworkIsolation 会强制启隔离（host.js），与 networkIsolation 是否勾选无关；
       // 只看要求位，否则"要求了但又取消勾选"时插件全被拒载、巡检却报绿。
       const netBlocked = pluginCfg.requireNetworkIsolation === true && !netOk;
+      // registry 的拒载条件同一口径：无令牌且没有网络隔离时，插件一个都不会加载。
+      const tokenBlocked = !String(consoleToken || '').trim()
+        && !(pluginCfg.networkIsolation === true && netOk);
       const revoked = pluginCfg.revoked.length
         ? `撤回名单 ${pluginCfg.revoked.length} 条（${pluginCfg.revoked.slice(0, 3).join(', ')}${pluginCfg.revoked.length > 3 ? ' …' : ''}）`
         : '';
@@ -533,9 +583,10 @@ export async function runHealthCheck(opts = {}) {
         !netOk && pluginCfg.networkIsolation !== false && !pluginCfg.requireNetworkIsolation
           ? '插件进程的网络未隔离（本机没有可用的网络命名空间）：插件能自己连出去，控制台里也会显示'
           : '',
-        netBlocked ? '要求网络隔离但本机做不到，插件不会被加载（换 Linux，或关掉 plugins.requireNetworkIsolation）' : ''
+        netBlocked ? '要求网络隔离但本机做不到，插件不会被加载（换 Linux，或关掉 plugins.requireNetworkIsolation）' : '',
+        tokenBlocked ? '控制台没有设置 server.token，而本机无法隔离插件网络，插件不会被加载（先在控制台设置令牌）' : ''
       ].filter(Boolean).join('；');
-      add('plugins', broken.length === 0 && !cannotRun && !netBlocked, detail);
+      add('plugins', broken.length === 0 && !cannotRun && !netBlocked && !tokenBlocked, detail);
     }
   } catch (error) {
     add('plugins', false, error?.message ?? String(error));
@@ -565,24 +616,94 @@ export async function runHealthCheck(opts = {}) {
 
   // ⑩ systemd 定时器完整性：升级只换代码，不会重跑 install-timers —— 新增 timer
   //（例如 0.9.14 的 backup-drill）在旧安装上会静默缺失，巡检以前完全看不到这类漂移。
-  // 只在"确实用 systemd 定时器"的部署上检查（backup.timer 存在）：Docker、手动部署、
-  // 或只想装部分 timer 的机器不报红。
+  // 识别安装方式不能只看 backup.timer：整套定时器都没装时它也会缺席，会被误判成手动部署。
+  // 部署记录（.deployment.json）或主服务 unit 存在，就说明是 systemd 安装，必须查全 5 个；
+  // Docker/手动部署不报红。定时器还要已启用、正在运行、上次任务成功；从未触发会明确显示。
   if ((process.platform === 'linux' || systemdDir) && !container) {
     const dir = systemdDir || path.join(os.homedir(), '.config', 'systemd', 'user');
     const has = (name) => fs.existsSync(path.join(dir, name));
-    if (has('qq-agent-backup.timer')) {
-      const missing = ['qq-agent-backup-drill.timer', 'process-guard.timer', 'qq-agent-health.timer', 'qq-agent-audit-prune.timer']
-        .filter((name) => !has(name));
-      add('systemd-timers', missing.length === 0,
-        missing.length
-          ? `缺少 ${missing.join('、')}：升级后需执行 node src/ops.js install-timers --confirm`
-          : '5 个定时器齐全');
+    const serviceName = String(service || '').trim();
+    const serviceUnit = serviceName && !serviceName.endsWith('.service') ? `${serviceName}.service` : serviceName;
+    const deploymentFile = installDir ? path.join(installDir, '.deployment.json') : '';
+    const systemdManaged = has('qq-agent-backup.timer')
+      || Boolean(deploymentFile && fs.existsSync(deploymentFile))
+      || Boolean(serviceUnit && has(serviceUnit));
+    if (systemdManaged) {
+      const required = ['qq-agent-backup.timer', 'qq-agent-backup-drill.timer', 'process-guard.timer', 'qq-agent-health.timer', 'qq-agent-audit-prune.timer'];
+      const missing = required.filter((name) => !has(name));
+      if (missing.length) {
+        add('systemd-timers', false, `缺少 ${missing.join('、')}：升级后需执行 node src/ops.js install-timers --confirm`);
+      } else if (typeof systemctl !== 'function' && (systemdDir || process.platform !== 'linux')) {
+        add('systemd-timers', true, '5 个定时器文件齐全（测试目录，未检查运行状态）');
+      } else {
+        const runSystemctl = typeof systemctl === 'function'
+          ? systemctl
+          : (args) => spawnSync('systemctl', args, { encoding: 'utf8', timeout: 3000 });
+        const show = (unit, props) => {
+          const res = runSystemctl(['--user', 'show', unit, ...props.flatMap((p) => ['-p', p])]);
+          if (!res || res.status !== 0) return null;
+          return Object.fromEntries(String(res.stdout || '').split('\n').filter(Boolean).map((line) => {
+            const i = line.indexOf('=');
+            return i < 0 ? [line, ''] : [line.slice(0, i), line.slice(i + 1)];
+          }));
+        };
+        const problems = [];
+        const notes = [];
+        // 按 unit 的实际周期留出宽限；超过说明 timer 虽 active 但已经不再按期触发。
+        const ageLimits = {
+          'qq-agent-backup.timer': 8 * 24 * 60 * 60 * 1000,
+          'qq-agent-backup-drill.timer': 32 * 24 * 60 * 60 * 1000,
+          'process-guard.timer': 30 * 60 * 1000,
+          'qq-agent-health.timer': 20 * 60 * 1000,
+          'qq-agent-audit-prune.timer': 32 * 24 * 60 * 60 * 1000
+        };
+        const parseTrigger = (value) => {
+          if (!value || value === 'n/a') return null;
+          const match = /(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/.exec(String(value));
+          if (!match) return NaN;
+          return Date.parse(`${match[1]}T${match[2]}`);
+        };
+        const ageText = (ms) => {
+          const hours = ms / 3600000;
+          return hours >= 48 ? `${Math.round(hours / 24)} 天` : `${Math.round(hours)} 小时`;
+        };
+        for (const timer of required) {
+          const info = show(timer, ['UnitFileState', 'ActiveState', 'LastTriggerUSec']);
+          if (!info) { problems.push(`${timer} 状态读取失败`); continue; }
+          // enabled-runtime/static/generated 等都不是重启后仍生效的持久启用。
+          if (!/^(enabled|linked)$/.test(info.UnitFileState || '')) {
+            problems.push(`${timer} 未持久启用（${info.UnitFileState || 'unknown'}）`);
+          }
+          if (info.ActiveState !== 'active') problems.push(`${timer} 未运行（${info.ActiveState || 'unknown'}）`);
+          const lastAt = parseTrigger(info.LastTriggerUSec);
+          if (Number.isNaN(lastAt)) problems.push(`${timer} 上次触发时间无法解析（${info.LastTriggerUSec}）`);
+          else if (lastAt === null) notes.push(`${timer} 尚未首次触发`);
+          else {
+            const age = now - lastAt;
+            const limit = ageLimits[timer] || 24 * 60 * 60 * 1000;
+            if (age > limit) problems.push(`${timer} 上次触发距今 ${ageText(age)}，已超过应有周期`);
+          }
+          const service = timer.replace(/\.timer$/, '.service');
+          // 巡检自己的 unit 不能拿"上次退出码"判本轮：一次失败会让下一次永远读到 exit-code，
+          // 形成自锁告警环（本轮的实际 checks 已经能说明问题）。只跳过这一条自引用。
+          if (service === 'qq-agent-health.service') continue;
+          const last = show(service, ['Result', 'ExecMainStatus']);
+          if (!last) problems.push(`${service} 上次结果读取失败`);
+          else if (last.Result && last.Result !== 'success') {
+            problems.push(`${service} 上次结果 ${last.Result}${Number(last.ExecMainStatus) ? `（退出码 ${last.ExecMainStatus}）` : ''}`);
+          } else if (Number(last.ExecMainStatus)) {
+            problems.push(`${service} 上次退出码 ${last.ExecMainStatus}`);
+          }
+        }
+        add('systemd-timers', problems.length === 0,
+          [problems.join('；'), notes.join('；')].filter(Boolean).join('；') || '5 个定时器已持久启用、运行中，最近按期触发，上次任务成功');
+      }
     } else {
       add('systemd-timers', true, '未使用 systemd 定时器（Docker/手动部署）');
     }
   }
 
-  const healthy = checks.every((c) => c.ok);
+  let healthy = checks.every((c) => c.ok);
 
   // ── 抑制与通知：按类别计连击；连续 NOTIFY_AFTER_STREAK 次失败才通知，恢复补发一次 ──
   // persist=false 时（控制台交互体检）不读/不写 health.json，避免覆盖定时巡检的连击状态。
@@ -635,7 +756,20 @@ export async function runHealthCheck(opts = {}) {
       }
     }
   }
-  try { saveState(dataDir, state); } catch { /* health.json 写失败不影响巡检结论 */ }
+  try { saveState(dataDir, state); } catch (error) {
+    // 写不进去不能静默：磁盘满恰恰是最需要看到这条日志的时候。systemd 每次巡检都是新进程，
+    // 内存里的连击状态无法跨轮累积 —— 所以写入失败本身算一项独立失败并立即尝试告警，
+    // 不能等 health.json 里的 streak 到 3（那个文件已经写不进去了）。2026-11-30 复审 P2。
+    const detail = `health.json 写入失败：${error?.message ?? error}`;
+    console.error(`[health] ${detail}`);
+    checks.push({ name: 'health-state', ok: false, detail });
+    healthy = false;
+    if (typeof notify === 'function') {
+      const sent = await tryNotify(notify, `【QQ Agent 健康告警】巡检状态写入失败：${detail}（检查磁盘空间/只读/权限；后续巡检可能无法累计连击）`);
+      if (sent.ok) notified.push('告警:health-state');
+      else console.error(`[health] 状态写入失败告警未送达：${sent.detail}`);
+    }
+  }
   }
 
   return { healthy, checks, notified, code: healthy ? 0 : 1 };

@@ -678,7 +678,20 @@ export class SessionRegistry {
    * 顺序是"写 .gz → rename → 删明文"：任何一步崩溃都至少留一份完整文件，
    * 下次启动按 id 去重时优先明文，压缩会在下一轮重试。
    */
-  async compressSessions(olderThanDays = this.compressAfterDays, { maxFiles = 100 } = {}) {
+  async compressSessions(olderThanDays = this.compressAfterDays, options = {}) {
+    // 互斥：两次压缩会交错读写同一条留档（同一 tmp 名 + "明文不在了就删产物"的清理），
+    // 最早完成者删明文后，后完成者会把自己刚写好的 .gz 当失效产物删掉 —— 明文和压缩包一起丢
+    // （2026-11-29 盲审）。第二次调用直接返回 busy，定时任务/手动按钮都不会丢数据。
+    if (this._compressing) return { compressed: 0, bytesBefore: 0, bytesAfter: 0, busy: true };
+    this._compressing = true;
+    try {
+      return await this.#compressSessionsOnce(olderThanDays, options);
+    } finally {
+      this._compressing = false;
+    }
+  }
+
+  async #compressSessionsOnce(olderThanDays = this.compressAfterDays, { maxFiles = 100 } = {}) {
     const days = clampDays(olderThanDays, 0);
     if (!(days > 0)) return { compressed: 0, bytesBefore: 0, bytesAfter: 0 };
     const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
@@ -1070,6 +1083,14 @@ export class SessionRegistry {
   }
 
   #persist(s) {
+    // 用量先记：token 已经花掉了，会话文件写不进去（磁盘满/被杀软占用）不能连带把预算台账
+    // 也漏掉 —— 否则 dailyYuan 会被静默突破（2026-11-29 盲审）。#persist 只在终态计一次。
+    // 记账本身失败（同一块盘满）只降级成日志，不能反过来把 finish 弄崩。
+    try {
+      if (s.status !== 'running' && s.status !== 'waiting') this.#bumpTodayUsage(s);
+    } catch (error) {
+      console.error('[sessions] 用量记账失败:', error?.message ?? error);
+    }
     try {
       // 会话 JSON 含完整聊天记录、系统提示词与逐轮模型输入输出：目录 0700 / 文件 0600，
       // 与 config.json 的口径一致（原来不带 mode，权限正确性全靠 data/ 恰好是 0700）。
@@ -1082,7 +1103,6 @@ export class SessionRegistry {
       fs.writeFileSync(tmp, JSON.stringify(s), { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tmp, sessionFile(s.id));
       fs.chmodSync(sessionFile(s.id), 0o600);
-      if (s.status !== 'running' && s.status !== 'waiting') this.#bumpTodayUsage(s);
       return true;
     } catch (error) {
       console.error('[sessions] 持久化失败:', error?.message ?? error);

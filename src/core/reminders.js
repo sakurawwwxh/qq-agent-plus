@@ -392,7 +392,7 @@ export class ReminderStore {
    *  createdBy = 谁提的（"a 让你提醒 b"里的 a）；targetName = 提醒谁（b）。
    *  两者都是可选的事实信息，只用于到点派发时的话术归属（2026-10-10 用户反馈：
    *  此前不记归属，派发话术又套着"你给自己留过话"的框架，模型会自己圆归属）。 */
-  add({ chatKey, at, text, createdBy = '', targetName = '', repeat = null, quiet = null }) {
+  add({ chatKey, at, text, createdBy = '', targetName = '', repeat = null, quiet = null, refAt = 0 }) {
     const when = Number(at);
     // 提醒正文是"用户可诱导模型原样搬运"的文本，落盘前统一弱化段头（提示注入面，2026-09-28 审查 P2）
     const body = sanitizeUserText(String(text || '').trim()).slice(0, MAX_REMINDER_TEXT);
@@ -440,6 +440,8 @@ export class ReminderStore {
       targetName: sanitizeUserText(String(targetName || '').trim()).slice(0, 40),
       status: 'pending',
       createdAt: now,
+      // 用户说“明天/今天”时参照的发言时间（工具执行可能已跨过午夜，不能用 createdAt 代替）。
+      refAt: Number(refAt) > 0 ? Number(refAt) : now,
       // originalAt 是承诺时间，deferTo 外因顺延会更新；投递重试不会。
       originalAt: when,
       deliveryAttempts: 0,
@@ -521,6 +523,19 @@ export class ReminderStore {
     hit.originalAt = hit.at;
     // 外因顺延之间没有尝试过，不能把"连续未确认播报"的计数接着累计。
     hit.deliveryAttempts = 0;
+    this.#save();
+    return hit;
+  }
+
+  /**
+   * 发送闸门挡下后的短暂顺延：只改下一次尝试时间，保留承诺时间 originalAt 和已发生的
+   * deliveryAttempts。不能复用 deferTo（那是外因顺延，会重置承诺与重试计数）或
+   * retryLater（那会多记一次失败）。
+   */
+  deferAttempt(id, at) {
+    const hit = this.items.find((x) => x.id === id && x.status === 'pending');
+    if (!hit) return null;
+    hit.at = Number(at) || hit.at;
     this.#save();
     return hit;
   }
@@ -649,13 +664,30 @@ export { EXPIRE_AFTER_MS };
 // "之前有人让你…"且外面套着"你之前给自己留过话"的框架，模型只能自己圆，会把
 // 别人托的提醒说成被提醒人自己设的（2026-10-10 用户反馈）。
 
-const REMINDER_AT_FMT = { timeZone: 'Asia/Shanghai', hour12: false, hour: '2-digit', minute: '2-digit' };
+/** 到点 note 里的日期时间：只写 HH:MM 会让跨午夜的“明天”在模型嘴里变成另一个日期。 */
+function reminderClockLabel(ms, tz = 'Asia/Shanghai') {
+  const p = zonedParts(Number(ms) || Date.now(), tz);
+  return `${p.month}月${p.day}日 ${pad2(p.hour)}:${pad2(p.minute)}`;
+}
+
+/** 把提醒正文里的“今天/明天/后天/大后天”换成具体日期（按用户发言日推算，跟多个相对词也各算各的）。 */
+function reminderBodyWithDates(text, item, tz = 'Asia/Shanghai') {
+  const ref = Number(item?.refAt) || Number(item?.createdAt) || Number(item?.at) || Date.now();
+  const base = zonedParts(ref, tz);
+  return String(text ?? '').replace(/大后天|明天|后天|今天/g, (word) => {
+    const p = addLocalDays(base, RELATIVE_DAY_OFFSET[word] || 0);
+    return `${p.month}月${p.day}日`;
+  });
+}
 
 /** 单条提醒在派发 note 里的预估占用（正文 + 归属名 + 引号/分隔开销）。
  *  派发侧的条数预算（orchestrator 的 REMINDER_NOTE_BODY_MAX）与 note 截断（600 字）
  *  必须同一口径：漏算归属名会让"装得下"的条目在截断后丢内容却照样被标记已触发。 */
 export function reminderNoteCost(item) {
-  return String(item?.text || '').length
+  const text = String(item?.text || '');
+  // note 会把“明天/今天”改写成更长的绝对日期，预算按改写后的长度留余量，避免截断。
+  const datePad = (text.match(/大后天|明天|后天|今天/g) || []).length * 4;
+  return text.length + datePad
     + String(item?.createdBy || '').length
     + String(item?.targetName || '').length
     + 8;
@@ -666,8 +698,10 @@ export function buildReminderNote(items, { now = Date.now(), lateMs = 3 * 60000 
   const list = Array.isArray(items) ? items.filter(Boolean) : [];
   if (!list.length) return '';
   const first = list[0];
-  const at = new Date(first.at).toLocaleTimeString('zh-CN', REMINDER_AT_FMT);
-  const late = now - first.at;
+  // 重试会把 at 推到 now+5min；note 里的时间要用承诺时刻 originalAt，否则跨午夜会写成第二天。
+  const dueAt = (it) => Number(it?.originalAt) || Number(it?.at) || Date.now();
+  const at = reminderClockLabel(dueAt(first));
+  const late = now - dueAt(first);
   const whoOf = (it) => {
     const from = String(it.createdBy || '').trim();
     const to = String(it.targetName || '').trim();
@@ -678,11 +712,450 @@ export function buildReminderNote(items, { now = Date.now(), lateMs = 3 * 60000 
   };
   const body = list.length === 1
     ? `之前${String(first.createdBy || '').trim() || '有人'}让你在 ${at} 提醒`
-      + `${String(first.targetName || '').trim() ? `${String(first.targetName).trim()}：` : '：'}${first.text}`
-    : `到点了，要你提醒的事有 ${list.length} 件：${list.map((x) => `「${x.text}」${whoOf(x) ? `（${whoOf(x)}）` : ''}`).join('、')}`;
+      + `${String(first.targetName || '').trim() ? `${String(first.targetName).trim()}：` : '：'}${reminderBodyWithDates(first.text, first)}`
+    : `到点了，要你提醒的事有 ${list.length} 件：${list.map((x) => `「${reminderBodyWithDates(x.text, x)}」${whoOf(x) ? `（${whoOf(x)}）` : ''}`).join('、')}`;
   const hasNames = list.some((x) => String(x.createdBy || '').trim() || String(x.targetName || '').trim());
   const howto = hasNames
     ? '现在自然地把这些说出来（一两句，别说"系统提醒"）：是谁请你提醒谁的要说清，别猜也别含糊。'
     : '现在自然地把这些说出来（一两句，别说"系统提醒"）：不确定是谁托你提醒的就别猜（说"有人托我提醒"即可），更不要说是被提醒的人自己设的。';
   return `【定时提醒】${body}${late > lateMs ? '（已经迟到了一点，顺口说明下）' : ''}。${howto}`;
+}
+
+function normalizeReminderDelivery(value) {
+  const lowered = String(value ?? '').normalize('NFKC').toLowerCase();
+  return canonicalizeTimes(lowered)
+    // 日期/星期/数量只在关键事实里比较；正文替换成占位符，避免“今天/明天”“周天/周日”
+    // 这类同义写法把动作对比卡死，也避免不同日期靠正文混过去。
+    .replace(DATE_RE, 'dtk')
+    .replace(RELATIVE_DAY_RE, 'dtk')
+    .replace(RELATIVE_WEEK_RE, 'wqk')
+    .replace(/(?:周|星期|礼拜)[一二三四五六日天]/g, 'wtk')
+    .replace(QUANTITY_RE, 'qtk')
+    // “两瓶/2瓶”“三点/3点”在口语和数字写法之间等价；关键事实另有一层严格校验。
+    .replace(/[零一二三四五六七八九十两]+/g, (run) => {
+      const number = parseCnNumber(run);
+      return Number.isFinite(number) ? String(number) : run;
+    })
+    .replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+function isCharSubsequence(needle, haystack) {
+  let index = 0;
+  for (const ch of haystack) {
+    if (ch === needle[index]) index += 1;
+    if (index >= needle.length) return true;
+  }
+  return false;
+}
+
+function reminderTokens(text) {
+  const tokens = new Set();
+  for (const word of text.match(/[a-z0-9]+/g) || []) {
+    if (word.length > 1 && !/\d/.test(word)) tokens.add(word);
+  }
+  for (const run of text.match(/\p{Script=Han}+/gu) || []) {
+    if (run.length === 1) { tokens.add(run); continue; }
+    for (let i = 0; i < run.length - 1; i += 1) {
+      const token = run.slice(i, i + 2);
+      // “提醒701喝水”：数字/框架词不该稀释真正的动作内容，否则模型说“该喝水了”匹配不上。
+      if (!/\d/.test(token) && token !== '提醒') tokens.add(token);
+    }
+  }
+  return tokens;
+}
+
+const NEGATION_RE = /不用|不必|不要|没有|不|没|未|别|勿|取消/;
+
+function wantsNegative(text) {
+  const raw = String(text ?? '');
+  return NEGATION_RE.test(raw) && !/(?:别|不要|勿)忘(?:记)?/.test(raw);
+}
+
+function negatedBefore(text, at) {
+  const before = text.slice(Math.max(0, at - 8), at);
+  return /(?:不用|不必|不要|没有|不|没|未|别|勿|取消)[\s\S]{0,6}$/.test(before);
+}
+
+function negatedAfter(text, at, length) {
+  return /^(?:取消|取消掉|不开了|不了|没开)/.test(text.slice(at + length, at + length + 6));
+}
+
+/** 否定/取消语义：肯定提醒不能被“不开会/不用开会/开会取消”结清；同一段里另有一处肯定说法仍算播报。
+ *  返回 null=没提到动作，true=只提到否定说法，false=至少有一处肯定说法。 */
+function negationState(text, tokens) {
+  const cleaned = text.replace(/(?:别|不要|勿)忘(?:记)?/g, '');
+  let seen = false;
+  for (const token of tokens) {
+    if (token.length < 2) continue;
+    let from = 0;
+    while (true) {
+      const at = cleaned.indexOf(token, from);
+      if (at < 0) break;
+      seen = true;
+      if (!negatedBefore(cleaned, at) && !negatedAfter(cleaned, at, token.length)) return false;
+      from = at + token.length;
+    }
+  }
+  return seen ? true : null;
+}
+
+/** 原文本身出现了，但可能整句都是否定；至少要有一处未被否定的出现。 */
+function hasPositiveOccurrence(text, values) {
+  for (const value of values) {
+    if (!value) continue;
+    let from = 0;
+    while (true) {
+      const at = text.indexOf(value, from);
+      if (at < 0) break;
+      if (!negatedBefore(text, at) && !negatedAfter(text, at, value.length)) return true;
+      from = at + value.length;
+    }
+  }
+  return false;
+}
+
+function reminderMatchScore(itemText, sentText) {
+  const needle = normalizeReminderDelivery(itemText);
+  const text = normalizeReminderDelivery(sentText);
+  if (!needle || !text) return 0;
+  if (text.includes(needle)) return 1000 + needle.length;
+  const core = needle.replace(/^提醒(?:我|你|一下)?\d*/, '') || needle;
+  const chars = new Set([...core].filter((ch) => /\p{Script=Han}|\d/u.test(ch)));
+  let covered = 0;
+  for (const ch of chars) if (text.includes(ch)) covered += 1;
+  const have = reminderTokens(text);
+  const want = reminderTokens(core);
+  let hit = 0;
+  for (const token of want) if (have.has(token)) hit += 1;
+  return (want.size ? hit / want.size : 0) * 10 + (chars.size ? covered / chars.size : 0);
+}
+
+/**
+ * 把本轮发出的文本按提醒 occurrence 绑定成回执。
+ * 每条提醒都有自己的 occurrence ID 与独立内容校验；同一条文本若真的把多条提醒都说全了，
+ * 可以同时带上多个 occurrence ID，但不能用 A 条的时间/动作替 B 条过闸。
+ */
+export function matchReminderReceipts(items, sentTexts = [], options = {}) {
+  const list = (Array.isArray(items) ? items : []).filter(Boolean);
+  const messages = (Array.isArray(sentTexts) ? sentTexts : [])
+    .map((entry) => (typeof entry === 'string' ? { text: entry } : entry))
+    .filter((entry) => entry && typeof entry.text === 'string' && entry.text.trim());
+  const receipts = new Map();
+  for (const item of list) {
+    const key = String(item?.occurrenceId ?? item?.id ?? '');
+    if (!key || receipts.has(key)) continue;
+    let best = -1;
+    let bestScore = -1;
+    for (let i = 0; i < messages.length; i += 1) {
+      if (!reminderSpoken(item, [messages[i].text], { ...options, sentAtMs: messages[i].atMs })) continue;
+      const score = reminderMatchScore(item.text, messages[i].text);
+      if (score > bestScore) {
+        best = i;
+        bestScore = score;
+      }
+    }
+    if (best >= 0) receipts.set(key, messages[best]);
+  }
+  return receipts;
+}
+
+function strongFactKeys(text) {
+  const facts = reminderKeyFacts(text);
+  return new Set([
+    ...facts.times.map((time) => `t:${time.h24}:${time.minute}`),
+    ...facts.dates,
+    ...facts.weekQualifiers,
+    ...facts.weekdays
+  ]);
+}
+
+function allFactCount(text) {
+  const facts = reminderKeyFacts(text);
+  return new Set([
+    ...facts.times.map((time) => `t:${time.h24}:${time.minute}`),
+    ...facts.dates,
+    ...facts.weekQualifiers,
+    ...facts.weekdays,
+    ...facts.quantities
+  ]).size;
+}
+
+const FACT_HEAD = String.raw`(?:(?:下下|下|本|这|上)\s*(?:个)?\s*(?:周|星期|礼拜)|(?:今天|明天|后天|大后天|昨天|前天)|(?:今天|明天|后天|大后天|昨天|前天)?\s*(?:(?:上午|下午|晚上|中午|凌晨|早上)\s*)?(?:[0-9零一二三四五六七八九十两]{1,3}\s*(?:点|时|月|日|号|瓶|个|次|份|张|本|件|杯|碗|盒|包|支|台|人|位|岁|元|块|公里|米|分钟|小时|天|周|年)|(?:周|星期|礼拜)[一二三四五六日天]|(?:[01]?\d|2[0-3]):[0-5]\d))`;
+const CLAUSE_SPLIT_RE = new RegExp(`[。！？；\\n，,、]+|(?:和|跟|与|及|然后|接着|另外|还有|并且|同时)(?=${FACT_HEAD})`);
+
+/** 一条回执里出现多个不同时刻/星期/数量时按小句拆开；同一事项的并列内容仍算同一段。 */
+function receiptGroups(text) {
+  if (allFactCount(text) <= 1) return [text];
+  const segments = String(text).split(CLAUSE_SPLIT_RE).map((part) => part.trim()).filter(Boolean);
+  if (segments.length <= 1) return [text];
+  const groups = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    groups.push(segments[i]);
+    if (!strongFactKeys(segments[i]).size) continue;
+    let merged = segments[i];
+    for (let j = i + 1; j < segments.length && !strongFactKeys(segments[j]).size; j += 1) {
+      merged += segments[j];
+      groups.push(merged);
+    }
+  }
+  return groups;
+}
+
+/**
+ * 一条提醒是否真的被本轮发出的**文本**播报（纯函数）。
+ * 只看文字：表情/图片/语音不算回执；两件提醒只说了其中一件时，另一件不能跟着结清。
+ * 关键事实（时间/日期/星期/数量）必须与同一条回执内文相符；否定和对象变化都不能算播报。
+ */
+export function reminderSpoken(item, sentTexts = [], options = {}) {
+  const raw = (Array.isArray(sentTexts) ? sentTexts : []).map((text) => String(text ?? '')).filter(Boolean);
+  if (!raw.length) return false;
+  const wantText = String(item?.text || '');
+  const needle = normalizeReminderDelivery(wantText);
+  if (!needle) return false;
+  const tzRaw = options.tz || item?.repeat?.tz || 'Asia/Shanghai';
+  const tz = validTimezone(tzRaw) ? tzRaw : 'Asia/Shanghai';
+  const now = Number(options.now) || Date.now();
+  // 相对日期以用户发言时间为锚；回执以真实发送时间为锚（跨午夜时结算时刻可能已过一天）。
+  const itemRelativeRef = Number(item?.refAt) || Number(item?.createdAt) || now;
+  const itemDateRef = Number(item?.at) || itemRelativeRef;
+  const sentRef = Number(options.sentAtMs) || now;
+  const factOptions = {
+    itemDateRef, itemRelativeRef, sentDateRef: sentRef, sentRelativeRef: sentRef, tz
+  };
+  const itemRescheduled = RESCHEDULE_RE.test(wantText);
+  // 去掉“提醒/提醒我/提醒701”这类框架前缀后，名字、动作、数字都参与比较。
+  const core = needle.replace(/^提醒(?:我|你|一下)?\d*/, '') || needle;
+  const want = reminderTokens(core);
+  const chars = new Set([...core].filter((ch) => /\p{Script=Han}|\d/u.test(ch)));
+  if (!want.size && !chars.size) return false;
+  const wantNeg = wantsNegative(wantText);
+  const matches = (rawText) => {
+    // 关键事实必须在这一条回执里全部对上；不能拿另一条消息的时间来救这一条的动作。
+    if (keyFactsMismatch(wantText, rawText, factOptions)) return false;
+    // 星期、数量、时间、日期也不能从别的事项借过来；多出来的事实直接判无法确定。
+    if (extraFactMismatch(wantText, rawText, factOptions)) return false;
+    if (!itemRescheduled && RESCHEDULE_RE.test(rawText)) return false;
+    const text = normalizeReminderDelivery(rawText);
+    if (!text) return false;
+    const clauses = String(rawText).split(/[。！？；\n，,、]+/)
+      .map((part) => normalizeReminderDelivery(part))
+      .filter(Boolean);
+    // 否定词可能出现在上一条小句里；按小句判断，避免“不开会，开会”被前一处的“不”误伤。
+    const states = clauses.map((clause) => negationState(clause, want)).filter((state) => state !== null);
+    if (states.length && (wantNeg ? states.includes(false) || !states.includes(true) : !states.includes(false))) return false;
+    const contained = clauses.some((clause) => clause.includes(needle) || clause.includes(core));
+    if (contained) {
+      if (wantNeg) return true;
+      return clauses.some((clause) => (clause.includes(needle) || clause.includes(core))
+        && hasPositiveOccurrence(clause, [needle, core]));
+    }
+    const have = reminderTokens(text);
+    let hit = 0;
+    for (const token of want) if (have.has(token)) hit += 1;
+    const tokenScore = want.size ? hit / want.size : 0;
+    let covered = 0;
+    for (const ch of chars) if (text.includes(ch)) covered += 1;
+    const charScore = chars.size ? covered / chars.size : 0;
+    // 允许少说/多说少量虚词，但不允许把名字或对象换成同长度的另一个词：
+    // 只要有一边的字序能完整包住另一边，并且覆盖达到 70%，才按省略/补充处理。
+    const coreLen = [...core].length;
+    const textLen = [...text].length;
+    if (Math.min(coreLen, textLen) >= Math.max(2, Math.ceil(coreLen * 0.7))
+      && (isCharSubsequence(core, text) || isCharSubsequence(text, core))) return true;
+    // 换语序但内容齐全（例如“开会改到下午三点”）：token 和字符都要几乎全中。
+    if (tokenScore >= 0.9 && charScore >= 0.95) return true;
+    return false;
+  };
+  for (const rawText of raw) {
+    for (const group of receiptGroups(rawText)) if (matches(group)) return true;
+  }
+  return false;
+}
+
+const CN_NUM = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+function parseCnNumber(raw) {
+  const text = String(raw ?? '');
+  if (/^\d+$/.test(text)) return Number(text);
+  if (text === '半') return 30;
+  if (text.includes('十')) {
+    const [tensRaw, onesRaw] = text.split('十');
+    const tens = tensRaw ? (CN_NUM[tensRaw] ?? NaN) : 1;
+    const ones = onesRaw ? (CN_NUM[onesRaw] ?? NaN) : 0;
+    return Number.isFinite(tens) && Number.isFinite(ones) ? tens * 10 + ones : NaN;
+  }
+  let value = 0;
+  for (const ch of text) {
+    if (!(ch in CN_NUM)) return NaN;
+    value = value * 10 + CN_NUM[ch];
+  }
+  return text ? value : NaN;
+}
+
+const TIME_WORD_RE = /(上午|下午|晚上|中午|凌晨|早上)?\s*([0-9]{1,2}|[零一二三四五六七八九十两]{1,3})\s*(?:点|时)(?:\s*(半|[0-9]{1,2}|[零一二三四五六七八九十]{1,3})\s*分?)?/g;
+const CLOCK_RE = /(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)/g;
+
+function timeParts(hourRaw, minuteRaw, periodRaw, explicit24 = false) {
+  const hourText = String(hourRaw ?? '');
+  const hour = parseCnNumber(hourRaw);
+  const minute = minuteRaw == null || minuteRaw === '' ? 0 : parseCnNumber(minuteRaw);
+  if (!Number.isFinite(hour) || !Number.isFinite(minute) || hour > 24 || minute > 59) return null;
+  const hasPeriod = /上午|下午|晚上|中午|凌晨|早上/.test(periodRaw);
+  const rawPeriod = /上午|早上|凌晨/.test(periodRaw) ? 'am'
+    : /下午|晚上|中午/.test(periodRaw) ? 'pm' : 'none';
+  // 24 小时制本身就带时段信息：15:00 不能和“凌晨三点”算同一件事。
+  const period = rawPeriod === 'none' && hour >= 13 && hour < 24 ? 'pm' : rawPeriod;
+  const h24 = period === 'pm' && hour < 12 ? hour + 12 : hour;
+  // 只有裸写“三点”保留歧义；带时段、带前导零或大于 12 点都属于明确时刻。
+  const explicit = explicit24 || hasPeriod || hour === 0 || hour > 12 || /^0\d/.test(hourText);
+  return { h12: h24 % 12 === 0 ? 12 : h24 % 12, minute, period, h24, explicit };
+}
+
+/** 把“下午三点”“15:00”写成同一种可比文本；时段差异由 keyFactsMismatch 单独把关。 */
+function canonicalizeTimes(text) {
+  return String(text)
+    .replace(TIME_WORD_RE, (match, periodRaw, hourRaw, minuteRaw) => {
+      const parts = timeParts(hourRaw, minuteRaw, periodRaw);
+      return parts ? `t${parts.h12}m${parts.minute}` : match;
+    })
+    .replace(CLOCK_RE, (match, hourRaw, minuteRaw) => {
+      const parts = timeParts(hourRaw, minuteRaw, '', true);
+      return parts ? `t${parts.h12}m${parts.minute}` : match;
+    });
+}
+
+function timeFacts(text) {
+  const facts = [];
+  const push = (hour, minute, periodRaw, explicit24 = false) => {
+    const parts = timeParts(hour, minute, periodRaw, explicit24);
+    if (parts) facts.push(parts);
+  };
+  for (const match of String(text).matchAll(TIME_WORD_RE)) {
+    push(match[2], match[3] ? parseCnNumber(match[3]) : 0, match[1]);
+  }
+  for (const match of String(text).matchAll(CLOCK_RE)) push(Number(match[1]), Number(match[2]), '', true);
+  return facts;
+}
+
+function simpleFacts(text, regex, formatter) {
+  const facts = new Set();
+  for (const match of String(text).matchAll(regex)) {
+    const value = formatter.call(null, match);
+    if (value) facts.add(value);
+  }
+  return facts;
+}
+
+const DATE_RE = /(?:(\d{4})\s*年\s*)?([0-9]{1,2}|[一二三四五六七八九十]{1,3})\s*月\s*([0-9]{1,2}|[一二三四五六七八九十]{1,3})\s*[日号]?/g;
+const RELATIVE_DAY_RE = /大后天|明天|后天|今天|昨天|前天/g;
+const RELATIVE_DAY_OFFSET = { 大后天: 3, 后天: 2, 明天: 1, 今天: 0, 昨天: -1, 前天: -2 };
+const RELATIVE_WEEK_RE = /(下下|下|本|这|上)\s*(?:个)?\s*(?:周|星期|礼拜)/g;
+const WEEK_QUALIFIER = { 下下: 'after-next', 下: 'next', 本: 'this', 这: 'this', 上: 'last' };
+const QUANTITY_RE = /([0-9]+|[零一二三四五六七八九十两]+)\s*(瓶|个|次|份|张|本|件|杯|碗|盒|包|支|台|人|位|岁|元|块|公里|米|分钟|小时|天|周|月|年)/g;
+const RESCHEDULE_RE = /取消|改期|改时间|延期|推迟|另约|改日|不开了|不举行|停止|终止|叫停/;
+
+function pad2(value) {
+  return String(Number(value)).padStart(2, '0');
+}
+
+function dateFact(year, month, day) {
+  return `date:${year}-${pad2(month)}-${pad2(day)}`;
+}
+
+function relativeDateFact(word, refMs, tz) {
+  const shifted = addLocalDays(zonedParts(refMs, tz), RELATIVE_DAY_OFFSET[word] || 0);
+  return dateFact(shifted.year, shifted.month, shifted.day);
+}
+
+/** 只写月日时，取离基准日最近的那一年；同距离优先未来。 */
+function nearestYear(month, day, refMs, tz) {
+  const ref = zonedParts(refMs, tz);
+  const refDay = Date.UTC(ref.year, ref.month - 1, ref.day);
+  let best = null;
+  for (let year = ref.year - 1; year <= ref.year + 1; year += 1) {
+    const diff = Date.UTC(year, month - 1, day) - refDay;
+    if (!best || Math.abs(diff) < Math.abs(best.diff)
+      || (Math.abs(diff) === Math.abs(best.diff) && diff >= 0)) best = { year, diff };
+  }
+  return best.year;
+}
+
+/** 提醒里“说错就完全不同”的关键内容：时间、日期、星期与数量。 */
+function reminderKeyFacts(text, { dateRefMs, relativeRefMs, tz } = {}) {
+  const source = String(text ?? '');
+  const zone = tz || 'Asia/Shanghai';
+  const dates = new Set();
+  for (const match of source.matchAll(DATE_RE)) {
+    const month = parseCnNumber(match[2]);
+    const day = parseCnNumber(match[3]);
+    if (!Number.isFinite(month) || !Number.isFinite(day)) continue;
+    const year = match[1] ? Number(match[1]) : (dateRefMs ? nearestYear(month, day, dateRefMs, zone) : 0);
+    dates.add(dateFact(year, month, day));
+  }
+  for (const match of source.matchAll(RELATIVE_DAY_RE)) {
+    const word = match[0];
+    dates.add(relativeRefMs ? relativeDateFact(word, relativeRefMs, zone) : `rel:${word}`);
+  }
+  const weekQualifiers = new Set();
+  for (const match of source.matchAll(RELATIVE_WEEK_RE)) {
+    weekQualifiers.add(`week:${WEEK_QUALIFIER[match[1]] || match[1]}`);
+  }
+  // 日期里的年月日不是“数量”，先剔掉再抽数量，避免 2027 年被当成 2027 个东西。
+  const withoutDates = source.replace(DATE_RE, ' ');
+  return {
+    times: timeFacts(source),
+    dates,
+    weekQualifiers,
+    weekdays: simpleFacts(source, /(?:周|星期|礼拜)([一二三四五六日天])/g, (m) => `weekday:${m[1] === '日' || m[1] === '天' ? 'sun' : m[1]}`),
+    quantities: simpleFacts(withoutDates, QUANTITY_RE, (m) => {
+      const n = parseCnNumber(m[1]);
+      return Number.isFinite(n) ? `qty:${n}:${m[2]}` : '';
+    })
+  };
+}
+
+function sameTime(want, have) {
+  if (want.h12 !== have.h12 || want.minute !== have.minute) return false;
+  if (want.explicit && have.explicit) {
+    if (want.h24 !== have.h24) return false;
+    return want.period === 'none' || have.period === 'none' || want.period === have.period;
+  }
+  // 提醒写明了上午/下午或 24 小时制，回执不能把时段省掉；裸写“三点”仍允许回执补时段。
+  if (want.explicit && !have.explicit) return false;
+  if (!want.explicit && have.explicit) return true;
+  return true;
+}
+
+function keyFactsMismatch(reminderText, sentText, options = {}) {
+  const want = reminderKeyFacts(reminderText, {
+    dateRefMs: options.itemDateRef, relativeRefMs: options.itemRelativeRef, tz: options.tz
+  });
+  const have = reminderKeyFacts(sentText, {
+    dateRefMs: options.sentDateRef, relativeRefMs: options.sentRelativeRef, tz: options.tz
+  });
+  for (const time of want.times) {
+    if (!have.times.some((other) => sameTime(time, other))) return true;
+  }
+  for (const fact of want.dates) if (!have.dates.has(fact)) return true;
+  for (const fact of want.weekQualifiers) if (!have.weekQualifiers.has(fact)) return true;
+  for (const fact of want.weekdays) if (!have.weekdays.has(fact)) return true;
+  for (const fact of want.quantities) if (!have.quantities.has(fact)) return true;
+  return false;
+}
+
+/** 同一条回执里多出来的星期/数量/时间/日期不能来自别的事项。 */
+function extraFactMismatch(reminderText, sentText, options = {}) {
+  const want = reminderKeyFacts(reminderText, {
+    dateRefMs: options.itemDateRef, relativeRefMs: options.itemRelativeRef, tz: options.tz
+  });
+  const have = reminderKeyFacts(sentText, {
+    dateRefMs: options.sentDateRef, relativeRefMs: options.sentRelativeRef, tz: options.tz
+  });
+  if (want.times.length && have.times.some((time) => !want.times.some((own) => sameTime(own, time)))) return true;
+  const wantWeeks = [...want.weekQualifiers].sort().join('|');
+  const haveWeeks = [...have.weekQualifiers].sort().join('|');
+  if (wantWeeks !== haveWeeks) return true;
+  for (const key of ['dates', 'weekdays', 'quantities']) {
+    if (want[key].size && [...have[key]].some((fact) => !want[key].has(fact))) return true;
+  }
+  return false;
 }

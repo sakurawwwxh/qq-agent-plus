@@ -104,7 +104,8 @@ QARegistry.override('refreshStatus', async function refreshStatus(options = {}) 
     const modeTxt = c?.costMode === 'subscription'
       ? (Number(c.costMonthlyFee) > 0 ? ` · 包月 ¥${Number(c.costMonthlyFee)}/月` : ' · 按月付')
       : (c?.costMode === 'multiplier' ? `（官方价 ×${mulOf(c.costMultiplier)}）` : '');
-    const unpricedTxt = c && c.unpriced ? ' · 含未定价调用' : '';
+    const unpricedTxt = c?.unpriced && (Number(u?.unpricedRuns) > 0 || Number(c.calls) > 0)
+      ? ' · 含未定价调用' : '';
     const rate = s.cacheHitRate;
     const rateTxt = rate > 0 ? ` · 缓存 ${Math.round(rate * 100)}%` : '';
     setStatusLabel('#usage-label', `今日：${u.runs} 次运行 · ${fmtTokens(u.totalTokens)}${rateTxt}${costTxt}${modeTxt}${unpricedTxt}`);

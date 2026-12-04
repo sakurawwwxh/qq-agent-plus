@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,6 +22,28 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // 否则 0.9.1 < v9.9.9 会被判成"有更新"，用例测的就不是 no-update 了。
 const LOCAL_VERSION = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version;
 const LOCAL_TAG = `v${LOCAL_VERSION}`;
+
+/** 给假 GitHub 的 /git/trees 桩件：按真实 git blob 规则算 sha，供更新器校验源码包。 */
+function treeEntriesFor(dir) {
+  const entries = [];
+  const walk = (current, prefix) => {
+    for (const item of fs.readdirSync(current, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${item.name}` : item.name;
+      const full = path.join(current, item.name);
+      if (item.isDirectory()) { walk(full, rel); continue; }
+      const body = fs.readFileSync(full);
+      entries.push({
+        path: rel,
+        mode: (fs.statSync(full).mode & 0o111) ? '100755' : '100644',
+        type: 'blob',
+        sha: crypto.createHash('sha1').update(`blob ${body.length}\0`).update(body).digest('hex'),
+        size: body.length
+      });
+    }
+  };
+  walk(dir, '');
+  return entries;
+}
 
 function writeDeployment(appDir, dataDir) {
   fs.writeFileSync(path.join(appDir, '.deployment.json'), JSON.stringify({
@@ -112,6 +135,17 @@ const server = http.createServer((req, res) => {
     }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ sha: revision }));
+    return;
+  }
+  // GitHub 提交树：更新器用它在解开源码包后核对文件清单/模式/blob sha
+  if (/\\/git\\/trees\\//.test(url)) {
+    if (!Array.isArray(options.tree)) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end('{}');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ sha: revision, truncated: options.treeTruncated === true, tree: options.tree }));
     return;
   }
   // codeload 源码包：/<owner>/<repo>/tar.gz/<sha>
@@ -679,7 +713,8 @@ esac
   const github = await startFakeGitHub({
     status: 'ahead',
     revision: targetRevision,
-    tarballPath
+    tarballPath,
+    tree: treeEntriesFor(tree)
   });
   t.after(() => github.close());
   const result = runUpdater({

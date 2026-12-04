@@ -33,6 +33,18 @@ test('buildDecisionSnapshot：命中、预算、连发和消息 id 都可解释'
   assert.equal(snap.conversationMode, 'lifecycle');
 });
 
+test('buildDecisionSnapshot：判定侧的生效概率优先于全局配置（issue #121）', () => {
+  const snap = buildDecisionSnapshot({
+    chatKey: 'group:2',
+    pendingEntries: [{ id: 1, text: '普通消息' }],
+    cfg: { store: { randomPercent: 30 } },
+    tierResult: { shouldRespond: false, tier: 0, reason: '未触发', percent: 0, roll: 71.5 },
+    outcome: 'skipped'
+  });
+  assert.equal(snap.percent, 0, '按群 0% 时不能记成全局 30');
+  assert.equal(snap.roll, 71.5, '骰子结果也要落盘，方便复盘');
+});
+
 test('createDecisionLog：按会话保留最近 20 条，重启后仍可读', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-decision-log-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -58,7 +58,10 @@ export function hostStats({ dir = process.cwd(), now = Date.now() } = {}) {
   // 进程自身的 RSS / 堆：排查"是不是机器人自己吃内存"时最有用的一格
   try {
     const m = process.memoryUsage();
-    out.process = { pid: process.pid, rss: m.rss, heapUsed: m.heapUsed, heapTotal: m.heapTotal, nodeVersion: process.version };
+    out.process = {
+      pid: process.pid, rss: m.rss, heapUsed: m.heapUsed, heapTotal: m.heapTotal,
+      nodeVersion: process.version, uptimeSec: Math.round(process.uptime())
+    };
   } catch { out.process = null; }
   return out;
 }

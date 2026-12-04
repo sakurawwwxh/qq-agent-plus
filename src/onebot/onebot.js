@@ -80,7 +80,85 @@ export class OneBotActionError extends Error {
     this.outcome = outcome;
     this.retcode = retcode;
     this.httpStatus = httpStatus;
+    // 协议端把"群禁言"常报成 retcode 120；预检没查到禁言时，这里仍要能让工具层识别成
+    // 发送前闸门，避免提醒被当成投递失败并在 4 次后永久停用。
+    if (Number(retcode) === 120 || /禁言|muted|shut/i.test(String(message))) this.code = 'GROUP_MUTED';
   }
+}
+
+// 这些动作成功时必须有 message_id；只回 status:ok 不足以证明消息真的发出去了。
+const MESSAGE_SEND_ACTIONS = new Set([
+  'send_msg', 'send_private_msg', 'send_group_msg',
+  'send_forward_msg', 'send_private_forward_msg', 'send_group_forward_msg'
+]);
+
+/** 发送回执里的 message_id 必须是有效的非零整数（QQ 消息 id 可以为负）。 */
+function isValidMessageId(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value !== 0;
+  if (typeof value === 'string') {
+    if (!/^-?[1-9]\d*$/.test(value)) return false;
+    // 超出安全整数的字符串会被 Number() 悄悄改值（...993 → ...992），
+    // 发送时能过、get_msg 查询时却指向另一条消息；宁可直接判未知。
+    const numeric = Number(value);
+    return Number.isSafeInteger(numeric) && numeric !== 0;
+  }
+  return false;
+}
+
+/**
+ * 统一校验 OneBot 回执：字段类型、status/retcode 一致性、发送动作的 message_id。
+ * 无法确认结果时抛 outcome:'unknown'，明确的业务失败抛 outcome:'failed'。
+ */
+function validateActionResult(action, body, httpStatus = null) {
+  const invalid = (detail) => new OneBotActionError(
+    `OneBot ${action} 回执无效：${detail}`,
+    { action, outcome: 'unknown', retcode: body?.retcode ?? null, httpStatus }
+  );
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw invalid('不是 JSON 对象');
+  const hasStatus = body.status !== undefined && body.status !== null;
+  const hasRetcode = body.retcode !== undefined && body.retcode !== null;
+  if (!hasStatus && !hasRetcode) throw invalid('缺少 status/retcode');
+  if (hasStatus && typeof body.status !== 'string') throw invalid('status 不是字符串');
+  if (hasStatus && !['ok', 'async', 'failed'].includes(body.status)) throw invalid(`未知 status=${body.status}`);
+  if (hasRetcode && (typeof body.retcode !== 'number' || !Number.isFinite(body.retcode))) {
+    throw invalid('retcode 不是有限数字');
+  }
+  // status:'async' 是协议端"已受理、最终结果未知"（OneBot 11 retcode=1），不是矛盾，
+  // 但也不能当已送达返回；按 unknown 抛给上层，让投递账本保留这个区别。
+  if (hasStatus && body.status === 'async') {
+    throw new OneBotActionError(
+      `OneBot ${action} 已受理异步处理（retcode=${body.retcode ?? 1}），最终结果未知`,
+      { action, outcome: 'unknown', retcode: body.retcode ?? 1, httpStatus }
+    );
+  }
+  // 兼容只回 retcode 的适配器：retcode=1 同样表示异步受理，不能按"确定失败"重试。
+  if (!hasStatus && body.retcode === 1) {
+    throw new OneBotActionError(
+      `OneBot ${action} 已受理异步处理（retcode=1），最终结果未知`,
+      { action, outcome: 'unknown', retcode: 1, httpStatus }
+    );
+  }
+  if (hasStatus && hasRetcode) {
+    if ((body.status === 'ok' && body.retcode !== 0)
+      || (body.status === 'failed' && body.retcode === 1)
+      || (body.status === 'failed' && body.retcode === 0)) {
+      throw invalid(`status=${body.status} 与 retcode=${body.retcode} 矛盾`);
+    }
+  }
+  if ((hasStatus && body.status === 'failed') || (!hasStatus && body.retcode !== 0)) {
+    throw new OneBotActionError(
+      `OneBot ${action} 失败: retcode=${body.retcode ?? body.status} ${body.wording ?? ''}`,
+      { action, outcome: 'failed', retcode: body.retcode ?? body.status, httpStatus }
+    );
+  }
+  // 同步成功不只 status:'ok' 一种写法：有些实现只回 { retcode: 0 }。两条路都必须带
+  // 能落到账本里的 message_id，否则"已发送"仍是猜的（false/0/纯文字都不能算 id）。
+  const syncSuccess = body.status === 'ok' || (!hasStatus && body.retcode === 0);
+  if (syncSuccess && MESSAGE_SEND_ACTIONS.has(action)
+    && !isValidMessageId(body.data?.message_id)) {
+    throw invalid('发送成功但缺少有效 message_id');
+  }
+  return body.data;
 }
 
 export class OneBotClient {
@@ -424,23 +502,8 @@ export class OneBotClient {
         }
       );
     }
-    // fail-closed：给了 status 就按 status 判（failed 一律算失败），只有没有 status 时才看 retcode。
-    // 原来写成 `status !== 'ok' && status !== 'async' && retcode !== 0`，于是
-    // {status:'failed', retcode:0} 这种自相矛盾的响应会被当成成功，消息没发却记为 sent。
-    const statusFailed = body.status != null && body.status !== 'ok' && body.status !== 'async';
-    const retcodeFailed = body.status == null && body.retcode != null && Number(body.retcode) !== 0;
-    if (statusFailed || retcodeFailed) {
-      throw new OneBotActionError(
-        `OneBot ${action} 失败: retcode=${body.retcode ?? body.status} ${body.wording ?? ''}`,
-        {
-          action,
-          outcome: 'failed',
-          retcode: body.retcode ?? body.status,
-          httpStatus: res.status
-        }
-      );
-    }
-    return body.data;
+    // 字段类型/结果一致性/发送动作的 message_id 统一在 validateActionResult 里校验。
+    return validateActionResult(action, body, res.status);
   }
 
   get selfId() {
@@ -562,16 +625,8 @@ export class OneBotClient {
         }
       });
     }).then((frame) => {
-      // fail-closed 口径与 call() 逐字一致：给了 status 就按 status 判，没有 status 才看 retcode。
-      const statusFailed = frame.status != null && frame.status !== 'ok' && frame.status !== 'async';
-      const retcodeFailed = frame.status == null && frame.retcode != null && Number(frame.retcode) !== 0;
-      if (statusFailed || retcodeFailed) {
-        throw new OneBotActionError(
-          `OneBot ${action} 失败: retcode=${frame.retcode ?? frame.status} ${frame.wording ?? ''}`,
-          { action, outcome: 'failed', retcode: frame.retcode ?? frame.status }
-        );
-      }
-      return frame.data;
+      // 与 HTTP 同一套字段类型、一致性、发送 message_id 校验。
+      return validateActionResult(action, frame);
     });
   }
 
@@ -1001,7 +1056,10 @@ export function extractMediaFromSegments(segments) {
     if (!seg || typeof seg !== 'object') continue;
     const d = seg.data ?? {};
     if (seg.type === 'image') {
-      media.push({ kind: 'image', file: String(d.file ?? ''), url: String(d.url ?? ''), summary: String(d.summary ?? '') });
+      const file = String(d.file ?? '');
+      // 有些适配器只给 file（它本身可能是 http/base64）；不补到 url，后续取图会把图丢掉。
+      const url = String(d.url ?? '') || (/^(?:https?:\/\/|base64:\/\/)/i.test(file) ? file : '');
+      media.push({ kind: 'image', file, url, summary: String(d.summary ?? '') });
     } else if (seg.type === 'face') {
       media.push({ kind: 'face', faceId: String(d.id ?? '') });
     } else if (seg.type === 'record' || seg.type === 'voice') {
@@ -1020,6 +1078,20 @@ export function extractMediaFromSegments(segments) {
     }
   }
   return media;
+}
+
+/** 图片只有资源名（没有 http/base64）时，让协议端换成可取地址；不支持就保留原值。 */
+export async function resolveOneBotImageUrl(onebot, kind, url, signal) {
+  const value = String(url || '').trim();
+  if (kind !== 'image' || !value || /^(?:https?:\/\/|base64:\/\/)/i.test(value)
+    || typeof onebot?.call !== 'function') return value;
+  try {
+    const resolved = await onebot.call('get_image', { file: value }, 10000, signal);
+    const fresh = String(resolved?.url || resolved?.data?.url || '').trim();
+    return /^(?:https?:\/\/|base64:\/\/)/i.test(fresh) ? fresh : value;
+  } catch {
+    return value;
+  }
 }
 
 /**
@@ -1049,45 +1121,130 @@ export async function expandForwardNodes(nodes, options = {}) {
   return expandNodesOnce(nodes, { ...options, depth: 0 }, state);
 }
 
+function decodeCqValue(value) {
+  return String(value ?? '')
+    .replace(/&#44;/g, ',')
+    .replace(/&#91;/g, '[')
+    .replace(/&#93;/g, ']')
+    .replace(/&amp;/g, '&');
+}
+
+/** 字符串形态的合并转发节点常是 CQ 码；不解析就等于把里面的图片/语音全丢掉。 */
+export function parseCqSegments(text) {
+  const raw = String(text ?? '');
+  const out = [];
+  let last = 0;
+  const re = /\[CQ:([A-Za-z0-9_.-]+)((?:,[^\]]*)?)\]/g;
+  for (const match of raw.matchAll(re)) {
+    if (match.index > last) out.push({ type: 'text', data: { text: decodeCqValue(raw.slice(last, match.index)) } });
+    const data = {};
+    for (const pair of String(match[2] || '').split(',')) {
+      if (!pair) continue;
+      const eq = pair.indexOf('=');
+      if (eq > 0) data[pair.slice(0, eq)] = decodeCqValue(pair.slice(eq + 1));
+      else data[pair] = '';
+    }
+    out.push({ type: match[1], data });
+    last = match.index + match[0].length;
+  }
+  if (last < raw.length) out.push({ type: 'text', data: { text: decodeCqValue(raw.slice(last)) } });
+  return out;
+}
+
+/**
+ * 入站消息可能是段数组，也可能是 message_format=string 的 CQ 码字符串。
+ * 统一成段数组，后面的 @ 判定、媒体提取、引用/转发富化才有一致口径。
+ */
+export function normalizeMessageSegments(message) {
+  if (Array.isArray(message)) return message;
+  if (typeof message === 'string') return parseCqSegments(message);
+  return null;
+}
+
 async function expandNodesOnce(nodes, { maxNodes = 30, maxChars = 3000, depth = 0 } = {}, state) {
   if (!Array.isArray(nodes) || !nodes.length) return null;
   const lines = [];
+  const fullLines = [];
   const media = [];
   let truncated = 0;
+  // complete=false 表示这次只读到一部分（截断、内层取不到/超预算）：调用方不能把
+  // 旧缓存当成"已核实"，否则之前被过滤掉的图会借部分展开重新混进来。
+  let complete = true;
+  // 展示有 maxNodes/maxChars 封顶，但黑名单必须扫到封顶点之后的节点：
+  // 否则把关键词放在后面的节点就能稳定绕过过滤（正文不展示，但图仍会入库）。
+  const scanRemaining = async (from) => {
+    for (let j = from; j < nodes.length; j += 1) {
+      const n = nodes[j] || {};
+      const nm = n.message ?? n.content;
+      const segs = typeof nm === 'string' ? parseCqSegments(nm) : (Array.isArray(nm) ? nm : []);
+      const plain = segs.filter((s) => s?.type !== 'forward');
+      if (plain.length) {
+        const text = sanitizeUserText((await segmentsToText(plain, {})).replace(/\s+/g, ' ').trim());
+        if (text) {
+          const name = sanitizeUserText(String(n.sender?.card || n.sender?.nickname || n.user_id || '?'));
+          fullLines.push(`${name}: ${text}`);
+        }
+      }
+      // 展示封顶点之后的嵌套转发也要按同一预算尝试读取；只扫普通段会漏掉内层正文。
+      for (const seg of segs.filter((s) => s?.type === 'forward')) {
+        const block = await nestedForwardBlock(seg, depth, state);
+        if (block?.text) fullLines.push(block.fullText || block.text);
+      }
+    }
+  };
 
   for (let i = 0; i < nodes.length; i++) {
-    if (lines.length >= maxNodes) { truncated = nodes.length - i; break; }
+    if (lines.length >= maxNodes) {
+      truncated = nodes.length - i;
+      complete = false;
+      await scanRemaining(i);
+      break;
+    }
     const n = nodes[i] || {};
     // 节点名来自 QQ 侧（群名片可任意字符），与消息文本同一套清洗
     const name = sanitizeUserText(String(n.sender?.card || n.sender?.nickname || n.user_id || '?'));
     const nm = n.message ?? n.content;
     let body = '';
     const nestedBlocks = [];
-    if (typeof nm === 'string') {
-      // 字符串形态一般是 CQ 码原文，剥掉 [CQ:xxx] 段保留纯文本
-      body = nm.replace(/\[CQ:[^\]]*\]/g, '').trim();
-    } else if (Array.isArray(nm)) {
-      const plain = nm.filter((s) => s?.type !== 'forward');
+    const allSegments = typeof nm === 'string'
+      ? parseCqSegments(nm)
+      : (Array.isArray(nm) ? nm : []);
+    const plain = allSegments.filter((s) => s?.type !== 'forward');
+    if (plain.length) {
       body = await segmentsToText(plain, {});
       media.push(...extractMediaFromSegments(plain));
-      for (const seg of nm.filter((s) => s?.type === 'forward')) {
-        nestedBlocks.push(await nestedForwardBlock(seg, depth, state));
-      }
     }
-    body = sanitizeUserText(body.replace(/\s+/g, ' ').trim().slice(0, 200));
-    if (body) lines.push(`${name}: ${body}`);
+    // 只有嵌套转发、没有普通段的节点也要展开；内层图片/视频一并带回外层。
+    for (const seg of allSegments.filter((s) => s?.type === 'forward')) {
+      nestedBlocks.push(await nestedForwardBlock(seg, depth, state));
+    }
+    // 展示正文截到 200 字；黑名单要扫完整正文（fullLines），否则关键词放在后面就漏了。
+    body = sanitizeUserText(body.replace(/\s+/g, ' ').trim());
+    if (body) {
+      lines.push(`${name}: ${body.slice(0, 200)}`);
+      fullLines.push(`${name}: ${body}`);
+    }
     // 内层记录单独成行（不受上面 200 字截断），缩进 + ↳ 让"记录里的记录"一眼看出来
     for (const block of nestedBlocks) {
-      if (!block) continue;
-      lines.push(block);
+      if (block?.complete === false) complete = false;
+      if (!block?.text) continue;
+      lines.push(block.text);
+      fullLines.push(block.fullText || block.text);
+      media.push(...(block.media || []));
     }
-    if (lines.join('\n').length > maxChars) { truncated = nodes.length - i - 1; break; }
+    if (lines.join('\n').length > maxChars) {
+      truncated = nodes.length - i - 1;
+      complete = false;
+      await scanRemaining(i + 1);
+      break;
+    }
   }
 
   const head = `[合并转发 共${nodes.length}条]`;
-  if (!lines.length) return { text: head, media };
+  const fullText = fullLines.join('\n');
+  if (!lines.length) return { text: head, media, complete, fullText };
   const tail = truncated > 0 ? `\n…（还有 ${truncated} 条未展开）` : '';
-  return { text: `${head}\n${lines.join('\n')}${tail}`, media };
+  return { text: `${head}\n${lines.join('\n')}${tail}`, media, complete, fullText };
 }
 
 /**
@@ -1096,14 +1253,21 @@ async function expandNodesOnce(nodes, { maxNodes = 30, maxChars = 3000, depth = 
  */
 async function nestedForwardBlock(seg, depth, state) {
   const rid = forwardIdFromData(seg?.data);
-  if (!rid) return '    [嵌套转发（没有资源 id）]';
-  if (!state.fetchNested || depth >= 1) return '    [嵌套转发（未展开）]';
-  if (state.nestedFetches >= state.maxNestedFetches) return '    [嵌套转发（超出取数上限，未展开）]';
+  if (!rid) return { text: '    [嵌套转发（没有资源 id）]', media: [], complete: false };
+  if (!state.fetchNested || depth >= 1) return { text: '    [嵌套转发（未展开）]', media: [], complete: false };
+  if (state.nestedFetches >= state.maxNestedFetches) {
+    return { text: '    [嵌套转发（超出取数上限，未展开）]', media: [], complete: false };
+  }
   state.nestedFetches += 1;
   let nodes = null;
   try { nodes = await state.fetchNested(rid); } catch { nodes = null; }
-  if (!nodes?.length) return '    [嵌套转发（取回失败，未展开）]';
+  if (!nodes?.length) return { text: '    [嵌套转发（取回失败，未展开）]', media: [], complete: false };
   const sub = await expandNodesOnce(nodes, { maxNodes: 8, maxChars: 900, depth: depth + 1 }, state);
-  if (!sub?.text) return '    [嵌套转发（内容为空）]';
-  return sub.text.split('\n').map((line, index) => (index === 0 ? `    ↳ ${line}` : `    ${line}`)).join('\n');
+  if (!sub?.text) return { text: '    [嵌套转发（内容为空）]', media: [], complete: false };
+  return {
+    text: sub.text.split('\n').map((line, index) => (index === 0 ? `    ↳ ${line}` : `    ${line}`)).join('\n'),
+    media: sub.media || [],
+    complete: sub.complete !== false,
+    fullText: sub.fullText || sub.text
+  };
 }

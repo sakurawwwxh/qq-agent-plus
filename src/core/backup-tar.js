@@ -22,7 +22,9 @@ export function runTarCreate({ outFile, dataDir, extra = null, run, isWindows = 
   // 否则每周定时备份会把它们整套再打包一份（2026-10 审查 P3）。
   const excludes = ['--exclude=deploy-backups', '--exclude=update-work', '--exclude=update-repository.git',
     // 运行态锁/标记：备份/恢复跨主机时 pid/hostname 都是旧的，恢复后可能挡住新实例或永久误报
-    '--exclude=.server.lock', '--exclude=.auto-update.lock', '--exclude=.auto-update.lock.takeover',
+    '--exclude=.server.lock', '--exclude=.server.lock.guard', '--exclude=.server.lock.guard.sqlite*',
+    '--exclude=.server.lock.stale-*',
+    '--exclude=.auto-update.lock', '--exclude=.auto-update.lock.takeover',
     '--exclude=.deploy.lock', '--exclude=.deploy.lock.takeover', '--exclude=.deploy-in-progress',
     // 维护锁现在放在数据目录同级；保留这条是为了兼容旧版本可能留下的目录内锁
     '--exclude=.maintenance.lock'];

@@ -87,3 +87,24 @@ it('结果未知的失败仍记成 unknown（持有待人工核对）', async ()
   assert.equal(store.listUnknownOperations('group:1').length, 1, '未知写入要出现在待核对清单里');
   store.close();
 });
+
+it('多分条里第 2 条结果未知时，第 3 条仍要按顺序发出（不能静默丢内容）', async () => {
+  const store = new ChatStore(0, { dataDir: dir });
+  const calls = [];
+  const sender = new SendQueue({
+    store,
+    onebot: {
+      sendText: async (_kind, _id, text) => {
+        calls.push(text);
+        if (text === 'b') throw fetchFailure('ETIMEDOUT');
+        return { message_id: calls.length };
+      }
+    }
+  });
+  const result = await sender.sendTextBatch('group:1', ['a', 'b', 'c'], { runId: 'run-multi' });
+  assert.deepEqual(calls, ['a', 'b', 'c'], '第 3 条不能因为第 2 条未知就被跳过');
+  assert.deepEqual(result.sent.map((s) => s.text), ['a', 'c']);
+  assert.deepEqual(result.failed.map((f) => f.text), ['b']);
+  assert.ok(store.listUnknownOperations('group:1').length >= 1, '第 2 条仍要留人工核对');
+  store.close();
+});

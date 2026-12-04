@@ -268,7 +268,7 @@ function writeConsoleAccess(dataDir, config) {
   const port = Number(server.port) || DEFAULT_SERVER_PORT;
   const file = path.join(dataDir, 'console-access.txt');
   const body = 'QQ Agent Linux\n'
-    + `URL: http://${host}:${port}/?token=${encodeURIComponent(token)}\n`
+    + `URL: http://${host}:${port}/#token=${encodeURIComponent(token)}\n`
     + `Token: ${token}\n`
     + 'Mode: container\n';
   const tmp = `${file}.${process.pid}.tmp`;
@@ -333,7 +333,7 @@ function printBanner(result, log = console.log) {
     log(`[docker] 访问信息已写入 ${result.accessFile}；查看：docker compose exec agent cat ${result.accessFile}`);
     if (truthy(process.env.QQ_AGENT_PRINT_TOKEN)) {
       log(`[docker] QQ_AGENT_PRINT_TOKEN=1：控制台令牌 ${result.token}`);
-      log(`[docker] 直接打开：${url}/?token=${encodeURIComponent(result.token)}`);
+      log(`[docker] 直接打开：${url}/#token=${encodeURIComponent(result.token)}`);
     }
   } else {
     log(`[docker] 控制台：${url}`);

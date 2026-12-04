@@ -61,6 +61,26 @@ test('deploy.sh：失败/回滚路径的防线都在（trap、健康闸门、权
   assert.match(gateLine, /rollback_deployment/, '健康检查失败的分支里必须调 rollback_deployment');
   assert.match(gateLine, /exit 1/, '并且以非 0 退出（不能打印成功）');
 
+  // ②b 控制台存活 ≠ OneBot 就绪：升级前在线过，升级后必须重连；首次安装/原本离线只要求控制台起来
+  assert.match(source, /ONEBOT_WAS_CONNECTED=false/);
+  assert.match(source, /ONEBOT_STATUS_UNKNOWN=false/);
+  assert.match(source, /OLD_PROBE_HOST=.*HEALTH_HOST/);
+  assert.match(source, /OLD_PROBE_PORT=.*PORT/);
+  assert.match(source, /http:\/\/\$OLD_PROBE_HOST:\$OLD_PROBE_PORT\/healthz/,
+    '升级前要探测旧配置里的 host/port，不能拿本次新端口问旧实例');
+  assert.match(source, /ONEBOT_STATUS_UNKNOWN=true/, '旧实例探测失败要保留“状态未知”');
+  assert.match(source, /typeof body\.onebotConnected !== "boolean"/,
+    '旧实例 healthz 缺少连接状态时必须按未知处理，不能默认当成离线');
+  assert.match(source, /body\.onebotConnected === true/);
+  // 健康响应必须是本应用的结构：HTML 200、{}、别的服务占着端口都不能通过部署闸门。
+  assert.equal((source.match(/body\.name !== "qq-agent-plus"/g) || []).length, 2,
+    '升级前探测和部署后健康闸门都要校验 qq-agent-plus 身份');
+  assert.equal((source.match(/body\.ok !== true/g) || []).length, 2,
+    '还要要求 healthz 明确 ok:true，不能只解析出 JSON 就放行');
+  assert.match(source, /ONEBOT_WAS_CONNECTED.*ONEBOT_READY|ONEBOT_READY.*ONEBOT_WAS_CONNECTED/s);
+  assert.match(source, /OneBot was connected before the upgrade but did not reconnect/);
+  assert.match(source, /first install: finish QR login/i);
+
   // ③ 含密钥的产物权限：config.json / console-access.txt / 回滚快照都不能全局可读
   assert.match(source, /^umask 077$/m, '脚本要 umask 077（配置与回滚快照里是明文密钥）');
 

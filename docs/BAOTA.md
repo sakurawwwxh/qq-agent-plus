@@ -206,7 +206,7 @@ proxy_set_header X-Forwarded-Proto $scheme;
 这样登录限流按真实客户端 IP 计数（而不是所有访客共用代理地址），HTTPS 反代下登录
 Cookie 也会带 `Secure`（`HttpOnly; SameSite=Strict` 始终保留）。不配置时仍可正常登录，
 但限流退化为按代理地址计数；`x-forwarded-*` 永远不参与鉴权判定。首次访问使用
-`https://<域名>/?token=<令牌>` 即可免登录，此后浏览器保留 30 天。反向代理一旦对公网开放，
+`https://<域名>/#token=<令牌>` 即可免登录（片段不会进访问日志/Referer），此后浏览器保留 30 天。反向代理一旦对公网开放，
 控制台令牌即为唯一凭据，必须仅限本人使用。
 
 ## 六、全栈部署（SnowLuma / OneBot / Docker）

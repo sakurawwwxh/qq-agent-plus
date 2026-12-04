@@ -58,21 +58,41 @@ export function computePersonaState(prev = {}, persona = {}, now = Date.now()) {
   const cfg = getConfig().humanize?.personaState || {};
   const key = personaKeyOf(persona);
   const updatedAt = Number(prev.updatedAt) || now;
-  const hours = Math.min(72, Math.max(0, (now - updatedAt) / 3600000));
+  const sleepStart = cfg.sleepStart || '00:00';
+  const sleepEnd = cfg.sleepEnd || '07:00';
   const minute = minuteOfDayInZone(now);
-  const sleeping = inWindow(minute, cfg.sleepStart || '00:00', cfg.sleepEnd || '07:00');
+  const sleeping = inWindow(minute, sleepStart, sleepEnd);
   // 0 是合法体力值：不能用 `|| 65`，否则累到 0 后下一轮会跳回 65。
   const prevEnergy = Number(prev.energy);
-  const energyBase = Number.isFinite(prevEnergy) ? prevEnergy : 65;
+  let energy = Number.isFinite(prevEnergy) ? prevEnergy : 65;
   const prevMood = Number(prev.mood);
-  const moodBase = Number.isFinite(prevMood) ? prevMood : 0;
-  const energy = clamp(energyBase + hours * (sleeping ? 8 : -2.2), 0, 100);
-  const mood = clamp(moodBase + hours * (sleeping ? 0.4 : -0.35), -100, 100);
+  let mood = Number.isFinite(prevMood) ? prevMood : 0;
+  // 从 updatedAt 到 now 按睡眠窗口切段，而不是拿"此刻是否在睡"给整段时间计费：
+  // 早上第一次运行时，昨晚的睡眠必须按睡眠段回精力（#123）。窗口最长 72 小时。
+  const span = Math.max(0, now - updatedAt);
+  const settledHours = Math.min(72, span / 3600000);
+  let cursor = now - Math.min(72 * 3600000, span);
+  while (cursor < now) {
+    const step = Math.min(60_000, now - cursor);
+    const segmentSleeping = inWindow(minuteOfDayInZone(cursor), sleepStart, sleepEnd);
+    const hours = step / 3600000;
+    energy = clamp(energy + hours * (segmentSleeping ? 8 : -2.2), 0, 100);
+    mood = clamp(mood + hours * (segmentSleeping ? 0.4 : -0.35), -100, 100);
+    cursor += step;
+  }
+  // 互动扣减会让长期均值缓慢下滑：结算后低于 20 时按实际跨度补一点，最多 6 点，
+  // 避免永远卡在 0（#123 的长期「累」）。补偿随精力接近 20 线性收敛到 0，
+  // 否则 33.1 和 33.3 在阈值两侧会结算出 25.9 / 20.1 的跳变。
+  if (energy < 20) {
+    const bonus = Math.min(settledHours, 6) * (1 - energy / 20);
+    energy = clamp(energy + bonus, 0, 100);
+  }
   return {
     version: 1,
     key,
-    energy: Math.round(energy),
-    mood: Math.round(mood),
+    // 内部保留小数：频繁提示词调用会把状态落盘，先 round 会让每两分钟的睡眠恢复量被截掉。
+    energy,
+    mood,
     activity: activityOf(minute, sleeping),
     sleeping,
     updatedAt: now,
@@ -81,12 +101,14 @@ export function computePersonaState(prev = {}, persona = {}, now = Date.now()) {
 }
 
 function stateLine(state) {
-  const energy = state.energy < 25 ? '很累，话会少一点'
-    : state.energy < 50 ? '有点累'
-      : state.energy < 80 ? '还好' : '精神不错';
-  const mood = state.mood > 25 ? '心情挺好'
-    : state.mood < -25 ? '有点烦，别硬聊'
-      : state.mood < -10 ? '有点低落'
+  const energyValue = Math.round(Number(state.energy) || 0);
+  const moodValue = Math.round(Number(state.mood) || 0);
+  const energy = energyValue < 25 ? '很累，话会少一点'
+    : energyValue < 50 ? '有点累'
+      : energyValue < 80 ? '还好' : '精神不错';
+  const mood = moodValue > 25 ? '心情挺好'
+    : moodValue < -25 ? '有点烦，别硬聊'
+      : moodValue < -10 ? '有点低落'
         : '心情一般';
   const sleepNote = state.sleeping
     ? '这个点通常已经睡了；如果被叫醒，回复短一点、慢一点，别硬撑。'
@@ -128,7 +150,10 @@ export function personaStateSnapshot(persona = {}, now = Date.now()) {
     respectPersonaCard: h?.respectPersonaCard !== false,
     personaStateEnabled: true,
     savedAt: Number(all[key]?.savedAt) || state.updatedAt,
-    ...state
+    ...state,
+    // 控制台展示取整；落盘状态本身保留小数精度。
+    energy: Math.round(state.energy),
+    mood: Math.round(state.mood)
   };
 }
 
@@ -157,7 +182,9 @@ export function notePersonaInteraction(persona = {}, { kind = 'incoming', at = D
     const key = personaKeyOf(persona);
     const prev = all[key] || {};
     const state = computePersonaState(prev, persona, at);
-    state.energy = clamp(state.energy - (kind === 'outgoing' ? 0.5 : 0.3), 0, 100);
+    // 互动扣减按 issue #123 的验证口径降到 0.2/0.1：太高会把每日周期净恢复吃掉，
+    // 高活跃、多群部署长期仍会被拖到 0。
+    state.energy = clamp(state.energy - (kind === 'outgoing' ? 0.2 : 0.1), 0, 100);
     state.mood = clamp(state.mood + (kind === 'incoming' ? 1.2 : 0.4), -100, 100);
     state.lastInteractionAt = at;
     all[key] = { ...state, savedAt: at };

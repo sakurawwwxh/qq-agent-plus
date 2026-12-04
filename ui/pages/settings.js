@@ -6,7 +6,7 @@
 
 
 import {
-  closeModelModal, currentThinkingRaw, loadSettings, modelModalShell, refreshStatus,
+  closeModelModal, currentThinkingRaw, modelModalShell, refreshStatus,
   renderExperimentalSettingsSection, renderSettings, renderThinkingSeg, thinkingStops
 } from '../app.js';
 import { api } from '../core/api.js';
@@ -300,6 +300,30 @@ function markSwitchRows(box) {
   }
 }
 
+/** 搜索服务增删后就地更新下拉与 state，不整页重拉（搜索分区可能有未保存的 Key/条数）。 */
+function applySearchProvidersToSelect(web) {
+  state.config.webSearch = web || {};
+  const sel = $('#cfg-searchprovider');
+  if (!sel) return;
+  sel.querySelectorAll('option[value^="custom:"]').forEach((opt) => opt.remove());
+  for (const p of web?.providers || []) {
+    const opt = document.createElement('option');
+    opt.value = `custom:${p.id}`;
+    opt.textContent = `${p.name || p.baseUrl}（自定义 · ${p.type === 'bing' ? '网页解析' : 'JSON 接口'}）`;
+    sel.append(opt);
+  }
+  sel.value = String(web?.provider || 'bing');
+  // 字段块/管理按钮的显隐挂在 change 上；程序化选中后要补一次（不冒泡，不会误标 dirty）。
+  sel.dispatchEvent(new Event('change'));
+}
+
+/** 程序化写入（分段控件、选择器确认、清除覆盖）不会触发 input/change，手动补脏标记。 */
+function markSettingsDirty() {
+  state.settingsDirty = true;
+  const note = $('#cfg-dirty-note');
+  if (note) note.textContent = '有未保存改动';
+}
+
 /** 任意输入变化 → 保存条显示"有未保存改动"；只绑一次（#settings-form 本身不随 innerHTML 替换）。 */
 function bindDirtyTracking() {
   const box = $('#settings-form');
@@ -380,7 +404,7 @@ function renderSettingsSection(c) {
     <div class="save-bar">
       <button class="btn btn-primary" id="save-cfg-btn">保存设置</button>
       <span id="cfg-dirty-note" class="muted">${state.settingsDirty ? '有未保存改动' : ''}</span>
-      <span id="cfg-save-result" class="muted"></span>
+      <span id="cfg-save-result" class="muted" role="status" aria-live="polite"></span>
     </div>`;
 }
 
@@ -1257,269 +1281,6 @@ function renderOnebotSection(c) {
       ? '容器模式：协议端由 compose 管理，上面两个开关不会执行；升级请改 compose 里的镜像 tag 后重建容器。'
       : '升级只改协议端目录 .env 里的镜像 tag 再重建容器：端口与数据卷都不动，所以 <b>QQ 登录态保留</b>；更新期间机器人会短暂离线（约 10~30 秒）。协议端低于 1.14.20 时，表情包在 QQ 里会显示成图片。'}</div>`;
 }
-
-/** 选择模型：左提供商 / 右模型，点击模型后保存到当前 api 配置并关闭。 */
-function openModelPicker() {
-  const providers = state.providers || [];
-  if (!providers.length) {
-    $('#provider-hint').textContent = '还没有模型：请先在「模型 API」里选服务预设或填地址，再点「获取列表」添加。';
-    return;
-  }
-  const overlay = modelModalShell({
-    head: '选择模型',
-    body: `
-      <div class="model-modal-left" id="mm-left"></div>
-      <div class="model-modal-right" id="mm-right"></div>`,
-    foot: `<button class="btn" id="mm-cancel">取消</button>`
-  });
-  const left = overlay.querySelector('#mm-left');
-  const right = overlay.querySelector('#mm-right');
-  const current = state.config?.api?.provider;
-  let activePid = current || providers[0].id;
-  function renderLeft() {
-    left.innerHTML = providers.map((p) =>
-      `<div class="mm-prov ${p.id === activePid ? 'active' : ''}" data-pid="${esc(p.id)}">${esc(p.displayName || p.id)}</div>`).join('');
-    left.querySelectorAll('.mm-prov').forEach((el) => {
-      el.addEventListener('click', () => { activePid = el.dataset.pid; renderLeft(); renderRight(); });
-    });
-  }
-  function renderRight() {
-    const p = providers.find((x) => x.id === activePid);
-    if (!p) { right.innerHTML = ''; return; }
-    const names = p.modelNames || {};
-    right.innerHTML = p.models.map((m) => `
-      <div class="mm-model" data-pid="${esc(p.id)}" data-model="${esc(m)}">
-        <span class="mm-check">${m === state.config?.api?.model && p.id === current ? '✓' : ''}</span>
-        <span>${esc(names[m] || m)}</span>
-        <span class="muted" style="font-size: var(--fs-xs)">${esc(m)}</span>
-      </div>`).join('') || '<div class="muted" style="padding:10px">该提供商下没有模型</div>';
-    right.querySelectorAll('.mm-model').forEach((el) => {
-      el.addEventListener('click', async () => {
-        const pid = el.dataset.pid;
-        const model = el.dataset.model;
-        try {
-          // 只更新 provider/model/baseUrl；apiKey 保持当前已保存值，不把密钥回写到接口请求里
-          await api('/api/config', {
-            method: 'POST',
-            body: JSON.stringify({ api: { provider: pid, model, baseUrl: p.baseURL } })
-          });
-          closeModelModal(overlay);
-          loadSettings();
-        } catch (e) {
-          $('#provider-hint').textContent = `选择失败：${e.message}`;
-          closeModelModal(overlay);
-        }
-      });
-    });
-  }
-  renderLeft();
-  renderRight();
-  overlay.querySelector('#mm-cancel').addEventListener('click', () => closeModelModal(overlay));
-}
-
-/** “获取列表”后的勾选添加弹窗：已添加的模型显示为已选（不可重复勾选）。 */
-/**
- * “获取列表”后的勾选添加弹窗。
- *
- * 两个针对中转站的优化：
- *   1. 搜索框：中转站常返回几百上千个模型，没有搜索就没法用
- *   2. 双列模式：若模型 id 普遍带 "/"（OpenRouter 风格的 vendor/model），
- *      拆成左厂商 / 右模型两列，比一长条列表好找得多；否则保持单列 + 搜索
- */
-function openModelAddModal(baseUrl, apiKey, remoteModels) {
-  const providers = state.providers || [];
-  const existingProvider = providers.find((p) => (p.baseURL || '').replace(/\/+$/, '') === baseUrl.replace(/\/+$/, ''));
-  const existingIds = new Set(existingProvider?.models || []);
-  const all = (remoteModels || []).slice();
-
-  // 有多少比例的 id 是 vendor/model 形式？超过一半就启用双列
-  const slashed = all.filter((m) => String(m).includes('/'));
-  const dual = all.length > 0 && slashed.length / all.length >= 0.5;
-
-  // 预先按厂商分组（仅双列模式用）
-  const groups = new Map();
-  for (const m of all) {
-    const s = String(m);
-    const vendor = dual ? (s.includes('/') ? s.slice(0, s.indexOf('/')) : '(其他)') : '';
-    if (!groups.has(vendor)) groups.set(vendor, []);
-    groups.get(vendor).push(s);
-  }
-  const vendorList = [...groups.keys()].sort((a, b) => {
-    if (a === '(其他)') return 1;
-    if (b === '(其他)') return -1;
-    return groups.get(b).length - groups.get(a).length;
-  });
-
-  const countText = `共 ${all.length} 个模型${dual ? ` · ${vendorList.length} 个厂商` : ''}`;
-
-  const overlay = modelModalShell({
-    head: '勾选模型加入列表',
-    body: `
-      <div class="ma-toolbar">
-        <input type="text" id="ma-search" placeholder="搜索模型或厂商…" autocomplete="off" />
-        <span class="muted" id="ma-count" style="font-size: var(--fs-sm);white-space:nowrap">${esc(countText)}</span>
-      </div>
-      <div class="ma-body ${dual ? 'dual' : 'single'}">
-        ${dual ? '<div class="model-modal-left" id="ma-left"></div>' : ''}
-        <div class="model-modal-right" id="ma-right"></div>
-      </div>`,
-    foot: `<button class="btn" id="ma-cancel">取消</button>
-           <button class="btn btn-primary" id="ma-apply">加入列表</button>`
-  });
-
-  const searchEl = overlay.querySelector('#ma-search');
-  const countEl = overlay.querySelector('#ma-count');
-  const right = overlay.querySelector('#ma-right');
-  const left = dual ? overlay.querySelector('#ma-left') : null;
-
-  let activeVendor = dual ? vendorList[0] : '';
-  let keyword = '';
-
-  // 渲染成 checkbox 行
-  const rowHtml = (m) => {
-    const added = existingIds.has(m);
-    const modelPart = dual && String(m).includes('/') ? String(m).slice(String(m).indexOf('/') + 1) : String(m);
-    return `
-      <label class="mm-model">
-        <input type="checkbox" class="ma-check" value="${esc(m)}" ${added ? 'checked disabled' : ''} />
-        <span class="mm-model-text">${esc(modelPart)}</span>
-        ${added ? '<span class="muted" style="font-size: var(--fs-xs)">已添加</span>' : ''}
-      </label>`;
-  };
-
-  function matches(m) {
-    if (!keyword) return true;
-    return String(m).toLowerCase().includes(keyword);
-  }
-
-  function renderRight() {
-    const pool = dual ? (groups.get(activeVendor) || []) : all;
-    const list = pool.filter(matches);
-    right.innerHTML = list.length
-      ? list.map(rowHtml).join('')
-      : '<div class="muted" style="padding:10px">没有匹配的模型</div>';
-    // 更新计数：显示当前筛选出来的数量
-    countEl.textContent = keyword
-      ? `${list.length} / ${dual ? pool.length : all.length}`
-      : countText;
-  }
-
-  function renderLeft() {
-    if (!left) return;
-    const vendors = vendorList.filter((v) => (groups.get(v) || []).some(matches));
-    left.innerHTML = vendors.length
-      ? vendors.map((v) => `
-          <div class="mm-prov ${v === activeVendor ? 'active' : ''}" data-vendor="${esc(v)}">
-            ${esc(v)} <span class="muted" style="font-size: var(--fs-xs)">${(groups.get(v) || []).filter(matches).length}</span>
-          </div>`).join('')
-      : '<div class="muted" style="padding:10px">没有匹配的厂商</div>';
-    left.querySelectorAll('.mm-prov').forEach((el) => {
-      el.addEventListener('click', () => {
-        activeVendor = el.dataset.vendor;
-        renderLeft();
-        renderRight();
-      });
-    });
-    // 当前厂商被搜索过滤掉了 → 自动切到第一个可见的
-    if (vendors.length && !vendors.includes(activeVendor)) {
-      activeVendor = vendors[0];
-      renderLeft();
-      renderRight();
-    }
-  }
-
-  // 搜索：输入时同时刷两列（双列模式下左列的计数也要跟着变）
-  searchEl.addEventListener('input', () => {
-    keyword = String(searchEl.value || '').trim().toLowerCase();
-    renderLeft();
-    renderRight();
-  });
-
-  renderLeft();
-  renderRight();
-
-  overlay.querySelector('#ma-cancel').addEventListener('click', () => closeModelModal(overlay));
-  overlay.querySelector('#ma-apply').addEventListener('click', async () => {
-    const picked = [...overlay.querySelectorAll('.ma-check:checked')].map((el) => el.value);
-    const newModels = picked.filter((m) => !existingIds.has(m));
-    if (!newModels.length) {
-      closeModelModal(overlay);
-      return;
-    }
-    try {
-      const body = existingProvider
-        ? { providerId: existingProvider.id, models: newModels.map((m) => ({ id: m, name: m })) }
-        : { baseUrl, apiKey, models: newModels.map((m) => ({ id: m, name: m })) };
-      const endpoint = existingProvider ? '/api/providers/models' : '/api/providers';
-      await api(endpoint, { method: 'POST', body: JSON.stringify(body) });
-      closeModelModal(overlay);
-      $('#provider-action-hint').textContent = `已加入 ${newModels.length} 个模型。`;
-      loadSettings();
-    } catch (e) {
-      $('#provider-action-hint').textContent = `加入失败：${e.message}`;
-      closeModelModal(overlay);
-    }
-  });
-}
-
-/** 删除模型：左提供商 / 右模型（带删除按钮），暗红色调。 */
-function openModelDeleteModal() {
-  const providers = state.providers || [];
-  if (!providers.length) {
-    $('#provider-action-hint').textContent = '模型目录为空，没有可删除的模型。';
-    return;
-  }
-  const overlay = modelModalShell({
-    head: '删除模型',
-    body: `
-      <div class="model-modal-left" id="md-left"></div>
-      <div class="model-modal-right" id="md-right"></div>`,
-    foot: `<button class="btn" id="md-cancel">关闭</button>`,
-    danger: true
-  });
-  const left = overlay.querySelector('#md-left');
-  const right = overlay.querySelector('#md-right');
-  let activePid = providers[0].id;
-  function renderLeft() {
-    left.innerHTML = providers.map((p) =>
-      `<div class="mm-prov ${p.id === activePid ? 'active' : ''}" data-pid="${esc(p.id)}">${esc(p.displayName || p.id)}</div>`).join('');
-    left.querySelectorAll('.mm-prov').forEach((el) => {
-      el.addEventListener('click', () => { activePid = el.dataset.pid; renderLeft(); renderRight(); });
-    });
-  }
-  function renderRight() {
-    const p = providers.find((x) => x.id === activePid);
-    if (!p) { right.innerHTML = ''; return; }
-    const names = p.modelNames || {};
-    right.innerHTML = p.models.map((m) => `
-      <div class="mm-model" data-model="${esc(m)}">
-        <span>${esc(names[m] || m)}</span>
-        <span class="muted" style="font-size: var(--fs-xs)">${esc(m)}</span>
-        <button class="mm-del">删除</button>
-      </div>`).join('') || '<div class="muted" style="padding:10px">该提供商下没有模型</div>';
-    right.querySelectorAll('.mm-model').forEach((el) => {
-      el.querySelector('.mm-del').addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const model = el.dataset.model;
-        if (!await askForConfirmation(`确定从「${p.displayName || p.id}」删除模型 ${model}？`)) return;
-        try {
-          await api('/api/providers/models', {
-            method: 'DELETE',
-            body: JSON.stringify({ providerId: p.id, modelId: model })
-          });
-          renderRight();
-          loadSettings();
-        } catch (err) {
-          alert(`删除失败：${err.message}`);
-        }
-      });
-    });
-  }
-  renderLeft();
-  renderRight();
-  overlay.querySelector('#md-cancel').addEventListener('click', () => closeModelModal(overlay));
-}
-
 // ── 白名单可视化选择器 ──
 async function openWhitelistPicker(kind) {
   const isGroups = kind === 'groups';
@@ -1573,6 +1334,7 @@ async function openWhitelistPicker(kind) {
   $('#pick-apply', overlay).addEventListener('click', () => {
     const picked = $$('input[type=checkbox]:checked', overlay).map((el) => el.value);
     inputEl.value = picked.join(',');
+    markSettingsDirty();
     if (resultEl) resultEl.textContent = `已选 ${picked.length} 个${isGroups ? '群' : '好友'}，记得点"保存设置"`;
     overlay.remove();
   });
@@ -1794,7 +1556,7 @@ function openPriceDialog({ model, vendor } = {}) {
 
 
 export {
-  openBlocklistModal, openModelAddModal, openModelDeleteModal, openModelPicker, openPriceDialog,
-  openWhitelistPicker, renderSettingsImpl, renderTimeRuleEditor, resetMenuReveal, resolveTheme,
-  startListPoller, syncPriceDialogBilling, syncThinkingUi
+  applySearchProvidersToSelect, markSettingsDirty, openBlocklistModal, openPriceDialog, openWhitelistPicker,
+  renderSettingsImpl, renderTimeRuleEditor, resetMenuReveal, resolveTheme, startListPoller,
+  syncPriceDialogBilling, syncThinkingUi
 };

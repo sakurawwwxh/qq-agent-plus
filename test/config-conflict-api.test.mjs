@@ -93,4 +93,8 @@ test('配置冲突 API：默认 409 不写盘，force 才写，reload 读回磁�
   const rejected = await request('/api/config/reload', { method: 'POST', body: {} });
   assert.equal(rejected.status, 409);
   assert.equal(rejected.body.code, 'CONFIG_RELOAD_REJECTED');
+
+  // JSON 字面量 null 是参数错误，不应在 delete patch.runtime 处抛 TypeError 变成 500。
+  const nullBody = await request('/api/config', { method: 'POST', body: null });
+  assert.equal(nullBody.status, 400, JSON.stringify(nullBody.body));
 });

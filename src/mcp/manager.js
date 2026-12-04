@@ -71,6 +71,22 @@ export class McpManager {
     return starting.catch(() => {}).then(() => { this.stop(); });
   }
 
+  /**
+   * 空令牌控制台把任意 loopback 对端当管理员；MCP 子进程默认共享宿主网络，
+   * 能直接读写 127.0.0.1:3210（读 Key、轮换令牌、改配置后 RCE）。
+   * 只认能实际兑现禁网的配置：显式 networkIsolation，或 docker（sandbox.js 会强制
+   * --network none 并校验参数）。首次启动和崩溃重启共用这一道。
+   */
+  #consoleGateError(server) {
+    const consoleToken = String(getConfig().server?.token ?? '').trim();
+    if (consoleToken) return '';
+    const networkIsolated = server.networkIsolation === true
+      || /(^|[\\/])docker(?:\.exe)?$/i.test(String(server.command || ''));
+    if (networkIsolated) return '';
+    return '控制台没有设置 server.token，而该 server 没有可信的网络隔离；'
+      + '请先设置控制台令牌，或给 server 开启 networkIsolation / 使用 docker';
+  }
+
   async start() {
     if (this.closed) {
       this.log.warn?.('MCP manager 已关闭，忽略启动请求');
@@ -110,19 +126,11 @@ export class McpManager {
       return true;
     });
     if (!servers.length) return;
-    const consoleToken = String(getConfig().server?.token ?? '').trim();
     await Promise.all(servers.map(async (server) => {
       const id = String(server.id).trim();
-      // 空令牌控制台把任意 loopback 对端当管理员；MCP 子进程默认共享宿主网络，
-      // 能直接读写 127.0.0.1:3210（读 Key、轮换令牌、改配置后 RCE）。
-      // 只认能实际兑现禁网的配置：显式 networkIsolation，或 docker（sandbox.js 会强制
-      // --network none 并校验参数）。不再把 sandbox.network='none' 或 podman 命令名
-      // 当成隔离证据——前者可能被 mode:'off' 吞掉，后者没有 docker 的硬化分支。
-      const networkIsolated = server.networkIsolation === true
-        || /(^|[\\/])docker(?:\.exe)?$/i.test(String(server.command || ''));
-      if (!consoleToken && !networkIsolated) {
-        this.log.warn(`MCP ${id} 未启动：控制台没有设置 server.token，而该 server 没有可信的网络隔离；`
-          + '请先设置控制台令牌，或给 server 开启 networkIsolation / 使用 docker');
+      const gate = this.#consoleGateError(server);
+      if (gate) {
+        this.log.warn(`MCP ${id} 未启动：${gate}`);
         return;
       }
       const client = new McpStdioClient({
@@ -207,6 +215,13 @@ export class McpManager {
 
   async #restartEntry(id, entry, gen) {
     if (gen !== this.generation || this.clients.get(id) !== entry) return;
+    const gate = this.#consoleGateError(entry.config);
+    if (gate) {
+      entry.starting = false;
+      entry.error = gate;
+      this.log.warn(`MCP ${id} 自动重启被拒绝：${gate}`);
+      return;
+    }
     entry.starting = true;
     const client = new McpStdioClient({
       id,

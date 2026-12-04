@@ -12,6 +12,7 @@ import { rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { safeFetchBinary } from '../llm/safe-fetch.js';
+import { normalizeMessageSegments } from '../onebot/onebot.js';
 import { seedAsrTranscribe } from '../llm/seed-asr.js';
 import {
   asrApiKey, asrConfigured, asrLocalBin, asrLocalModel, asrMaxPerHour, asrMaxPerHourPerChat, asrProvider, getConfig
@@ -109,7 +110,7 @@ export async function currentMessageAudioUrl(ctx, entry) {
   if (entry.mid != null && typeof ctx.onebot?.getMsg === 'function') {
     try {
       const data = await ctx.onebot.getMsg(entry.mid);
-      const segments = Array.isArray(data?.message) ? data.message : [];
+      const segments = normalizeMessageSegments(data?.message) || [];
       const fresh = [];
       for (const seg of segments) {
         const d = seg?.data ?? {};

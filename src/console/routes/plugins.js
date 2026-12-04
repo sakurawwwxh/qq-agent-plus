@@ -7,10 +7,10 @@ import {
   installPlugin, uninstallPlugin, sha256Of, MAX_PLUGIN_ARCHIVE_BYTES, rollbackPlugin
 } from '../../plugins/install.js';
 import { fetchBinaryWithMirrors } from '../../plugins/mirrors.js';
-import { pluginSecretStatus, writePluginSecrets, secretFieldKeys, clearPluginSecrets } from '../../plugins/secrets.js';
+import { pluginSecretStatus, writePluginSecrets, secretFieldKeys, clearPluginSecrets, snapshotPluginSecrets, restorePluginSecrets } from '../../plugins/secrets.js';
 import {
   grantsStatus, listPendingApprovals, approvePendingApproval,
-  rejectPendingApproval, listPluginWrites, clearPluginGrants, listWriteOps, resolveWriteOp
+  rejectPendingApproval, listPluginWrites, clearPluginGrants, listWriteOps, listAllWriteOps, countAllWriteOps, resolveWriteOp
 } from '../../plugins/grants.js';
 import { applyUpgradeSecurity } from '../../plugins/upgrade-security.js';
 
@@ -55,16 +55,51 @@ export function registerPluginRoutes(router, deps = {}) {
       revoked: Array.isArray(getConfig().plugins?.revoked) ? getConfig().plugins.revoked : []
     }));
 
+  // 全局“结果未知的写操作”核对入口：插件卸载后归档仍能在这里查到，不能只靠已安装插件详情。
+  router.add('GET', '/api/plugins/write-ops', async (_req, res) => {
+    try {
+      return json(res, 200, {
+        ok: true,
+        ops: listAllWriteOps(dataDir, { state: 'unknown', limit: 200 }),
+        total: countAllWriteOps(dataDir, { state: 'unknown' })
+      });
+    } catch (error) {
+      return json(res, 500, { ok: false, error: String(error?.message ?? error) });
+    }
+  });
+
   // ── 插件 v2：统一设置面板 / 凭据 / 授权与配额 ─────────────────────────────
   // 插件作者不写 HTML：设置项由 manifest.settings 描述，这里只做"按 schema 读写"。
   const pluginEntryOf = (id) => pluginRegistry.list().plugins.find((row) => row.id === id && row.installed) || null;
   const pluginIdValid = (id) => /^[a-z0-9][a-z0-9-]{1,31}$/.test(id);
+  // 归档损坏时仍要显示当前账本（并带上警告），不能整块设置面板 500。
+  const unknownWriteOpsOf = (id) => {
+    try {
+      return { writeOps: listWriteOps(dataDir, id, { state: 'unknown' }), archiveError: '' };
+    } catch (error) {
+      if (error?.code !== 'E_GRANT_ARCHIVE') throw error;
+      return {
+        writeOps: listWriteOps(dataDir, id, { state: 'unknown', tolerateArchiveError: true }),
+        archiveError: String(error?.message ?? error)
+      };
+    }
+  };
 
   router.add('GET', '/api/plugins/settings', async (req, res) => {
     const id = String(new URL(req.url || '/', 'http://x').searchParams.get('id') || '').trim();
     if (!pluginIdValid(id)) return json(res, 400, { ok: false, error: '插件 id 不合法' });
     const entry = pluginEntryOf(id);
-    if (!entry) return json(res, 404, { ok: false, error: '这个插件没有安装' });
+    if (!entry) {
+      // 卸载后仍可能有归档的“结果未知”写操作：给只读的核对视图，不能 404 掉管理员的入口。
+      const archived = unknownWriteOpsOf(id);
+      if (!archived.writeOps.length) return json(res, 404, { ok: false, error: '这个插件没有安装' });
+      return json(res, 200, {
+        ok: true, id, installed: false, archived: true,
+        schema: { groups: [] }, values: {}, secrets: {}, approvals: [], quotas: {},
+        grants: { approvals: {}, quota: {} }, switches: {}, pending: [], writes: [],
+        ...archived, loginInfo: null
+      });
+    }
     const schema = entry.manifest?.settings || { groups: [] };
     const stored = getConfig().plugins?.settings?.[id] || {};
     const secretKeys = secretFieldKeys(schema);
@@ -91,8 +126,8 @@ export function registerPluginRoutes(router, deps = {}) {
       switches: getConfig().plugins?.switches?.[id] || {},
       pending: listPendingApprovals(dataDir).filter((item) => item.pluginId === id),
       writes: listPluginWrites(dataDir, id, 30),
-      // 结果未知的写操作（崩溃恢复/超时）：控制台人工核对入口
-      writeOps: listWriteOps(dataDir, id, { state: 'unknown' }),
+      // 结果未知的写操作（崩溃恢复/超时）：控制台人工核对入口；归档坏了也要显示当前账本。
+      ...unknownWriteOpsOf(id),
       // 登录徽标（可选）：插件实现了 probe 就带一份实测登录态，面板打开即见
       loginInfo: await pluginRegistry.probePlugin(id).then((r) => (r.ok ? { ...r.info, measuredAt: Date.now() } : null)).catch(() => null)
     });
@@ -140,14 +175,35 @@ export function registerPluginRoutes(router, deps = {}) {
         plainPatch[key] = value;
       }
     }
+    let secretSnapshot = null;
     try {
+      // 先写密钥再写普通字段：密钥文件写失败（加密 key 损坏/权限）是最常见的失败点，
+      // 反过来会让"接口报 400、普通字段却已经改了、插件还没重载"（2026-11-29 盲审）。
+      if (Object.keys(secretPatch).length) {
+        // 普通配置写失败时要把凭据恢复原样：先留原始密文快照（不解密、不进日志）。
+        secretSnapshot = snapshotPluginSecrets(dataDir, id);
+        writePluginSecrets(dataDir, id, secretPatch, secretFieldKeys(schema));
+      }
       if (Object.keys(plainPatch).length) {
         updateConfig({ plugins: { settings: { [id]: plainPatch } } });
       }
-      if (Object.keys(secretPatch).length) {
-        writePluginSecrets(dataDir, id, secretPatch, secretFieldKeys(schema));
-      }
     } catch (error) {
+      let rollbackError = '';
+      if (secretSnapshot) {
+        try { restorePluginSecrets(dataDir, id, secretSnapshot); } catch (rollback) {
+          rollbackError = String(rollback?.message ?? rollback);
+        }
+      }
+      auditWrite('plugins.settings', `plugins:${id}`, {
+        req, ok: false,
+        error: String(error?.message ?? error),
+        secretsRolledBack: Boolean(secretSnapshot) && !rollbackError,
+        rollbackError
+      });
+      if (rollbackError) {
+        const combined = Object.assign(new Error(`${String(error?.message ?? error)}；凭据回滚失败：${rollbackError}`), { code: error?.code });
+        return pluginError(res, combined, 400);
+      }
       return pluginError(res, error, 400);
     }
     // 保存后立刻重载插件：普通设置是进程 init 快照，不重载要等懒启动空闲回收才生效
@@ -199,7 +255,10 @@ export function registerPluginRoutes(router, deps = {}) {
       const uses = Math.max(1, Math.min(100, Math.floor(Number(body.uses) || 1)));
       const ttlMinutes = Math.max(1, Math.min(24 * 60, Math.floor(Number(body.ttlMinutes) || 10)));
       const { grant, pending: hit } = approvePendingApproval(dataDir, pendingId, {
-        uses, ttlMs: ttlMinutes * 60_000
+        uses, ttlMs: ttlMinutes * 60_000,
+        // 控制台批准也要用**当前安装清单**的完整 hash：插件在待批期间只改了设置字段/engines
+        // 时 permissionChanged 可能不触发，旧 hash 会生成一张永远匹配不上的死通行证。
+        manifestHash: typeof pluginRegistry.manifestHash === 'function' ? pluginRegistry.manifestHash(id) : ''
       });
       auditWrite('plugins.approval', `plugins:${id}:${hit.action}`, { req, target: hit.target, uses, ttlMinutes });
       // P1：批准后自动重放原调用（只一次；目标/manifest 变化会在 retryApproved 里跳过）
@@ -239,11 +298,17 @@ export function registerPluginRoutes(router, deps = {}) {
     }
   });
 
-  // 全局待批计数（侧栏红点）：所有插件未批写操作请求的总数
+  // 全局待处理计数（侧栏红点）：待批请求 + 结果未知的写操作（含卸载归档）都要算进去。
   router.add('GET', '/api/plugins/pending-count', async (_req, res) => {
     try {
       const list = listPendingApprovals(dataDir);
-      return json(res, 200, { ok: true, count: list.length });
+      const writeOpCount = countAllWriteOps(dataDir, { state: 'unknown' });
+      return json(res, 200, {
+        ok: true,
+        count: list.length + writeOpCount,
+        pending: list.length,
+        writeOps: writeOpCount
+      });
     } catch (error) {
       return json(res, 500, { ok: false, error: String(error?.message ?? error) });
     }
@@ -630,7 +695,9 @@ export function registerPluginRoutes(router, deps = {}) {
       // 但让一个已卸载插件的进程继续跑也没有道理。
       await pluginRegistry.stopOne(id);
       // 卸载 = 这个安装实例结束：enabledIds/动作开关、对象级批准、凭据、待批与备份都不能
-      // 留给同 id 的下一个包（2026-10 审查 P1）。配置先改，避免卸载后重装即自动运行。
+      // 留给同 id 的下一个包（2026-10 审查 P1）。先真的把文件卸掉，成功后再改配置：
+      // 反过来会出现"卸载失败但插件已被停用、开关和 settings 已被删"的半吊子状态
+      //（2026-11-29 盲审）。
       const plugins = getConfig().plugins || {};
       const enabledIds = (Array.isArray(plugins.enabledIds) ? plugins.enabledIds : [])
         .filter((value) => value !== id);
@@ -643,13 +710,25 @@ export function registerPluginRoutes(router, deps = {}) {
         delete settings[id];
         nextPlugins.settings = { __replace__: settings };
       }
-      updateConfig({ plugins: nextPlugins });
       const result = uninstallPlugin({ id, dataDir: dataDir, purgeData });
-      clearPluginGrants(dataDir, id);
-      clearPluginSecrets(dataDir, id);
-      auditWrite('plugins.uninstall', `plugins:${id}`, { req, purgeData, dataPurged: result.dataPurged });
-      await pluginRegistry.reconfigure();
-      return json(res, 200, { ok: true, ...result, ...pluginRegistry.list() });
+      // 文件已经不在：后面这些清理失败只降级成警告，不能反过来报"卸载失败"。
+      const warnings = [...(Array.isArray(result.warnings) ? result.warnings : [])];
+      try { updateConfig({ plugins: nextPlugins }); } catch (error) {
+        warnings.push(`插件已卸载，但配置清理失败：${String(error?.message ?? error)}`);
+      }
+      try { clearPluginGrants(dataDir, id); } catch (error) {
+        warnings.push(`对象级批准清理失败：${String(error?.message ?? error)}`);
+      }
+      try { clearPluginSecrets(dataDir, id); } catch (error) {
+        warnings.push(`插件凭据清理失败：${String(error?.message ?? error)}`);
+      }
+      auditWrite('plugins.uninstall', `plugins:${id}`, {
+        req, purgeData, dataPurged: result.dataPurged, warnings
+      });
+      await pluginRegistry.reconfigure().catch(() => {});
+      return json(res, 200, {
+        ok: true, ...result, ...pluginRegistry.list(), warning: warnings.join('；')
+      });
     } catch (error) {
       // stopOne 已经把进程收掉了：卸载失败（Windows 上目录被占用等）时按原配置放回去，
       // 否则插件会一直停在"已停"直到下次配置变更或重启（与 rollback 的 catch 同口径）

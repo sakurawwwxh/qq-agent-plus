@@ -22,6 +22,14 @@ function reconcileOne(db, operationId, result, reason) {
   );
   const remaining = Number(db.prepare(`SELECT COUNT(*) AS count FROM outbox
     WHERE run_id=? AND state IN ('sending','unknown')`).get(row.runId).count) || 0;
+  // 同一 run 可能拆成多段：只按“最后一次核对的结果”结算，会让日报结果取决于点击顺序。
+  // 先汇总整个 run 的分段结果，再决定终态；失败分段保留下来供补发。
+  const runRows = db.prepare('SELECT state,payload FROM outbox WHERE run_id=?').all(row.runId);
+  const failedRows = runRows.filter((item) => item.state === 'failed' || item.state === 'reconciled_failed');
+  const allSent = failedRows.length === 0;
+  const failedSegments = failedRows.map((item) => {
+    try { return String(JSON.parse(item.payload || '{}')?.text || ''); } catch { return ''; }
+  }).filter(Boolean);
   if (remaining === 0) {
     // 按 run 释放 held：held 行的 lease_id 记的就是产生它的那个 run（见 failLease）。
     // 此前按 error 文本匹配，而租约过期产生的 held 文本是 'Lease expired or process
@@ -31,9 +39,13 @@ function reconcileOne(db, operationId, result, reason) {
       WHERE chat_key=? AND state='held' AND lease_id=?`).run(row.chatKey, row.runId);
     db.prepare(`UPDATE runs SET state='acked', error=? WHERE id=? AND state='held'`)
       .run('管理员已核对全部未知写入', row.runId);
-    // 这条路径不走 ackLease，已核对的终态行要在这里清掉，否则会长期累积。
-    db.prepare(`DELETE FROM outbox
-      WHERE run_id=? AND state IN ('reconciled_sent','reconciled_failed')`).run(row.runId);
+    // 已核对的终态行不能长期累积；但失败分段要保留，补发时才能知道具体是哪一段。
+    if (allSent) {
+      db.prepare(`DELETE FROM outbox
+        WHERE run_id=? AND state IN ('reconciled_sent','reconciled_failed')`).run(row.runId);
+    } else {
+      db.prepare(`DELETE FROM outbox WHERE run_id=? AND state='reconciled_sent'`).run(row.runId);
+    }
   }
   return {
     operationId: row.id,
@@ -41,7 +53,9 @@ function reconcileOne(db, operationId, result, reason) {
     chatKey: row.chatKey,
     messageId: row.messageId,
     result,
-    remaining
+    remaining,
+    allSent,
+    failedSegments
   };
 }
 

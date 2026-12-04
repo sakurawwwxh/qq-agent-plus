@@ -19,6 +19,16 @@ const STATE_FILE = path.join(DATA_DIR, 'group-digest-state.json');
 const DEFER_MS = 30 * 60 * 1000; // 被观察/暂停挡下时的当日重试间隔
 const DEFER_MAX = 8;             // 最多重试 8 次（约 4 小时覆盖），之后等下一个计划日
 
+/** 账本里保留已发段的最小回执：正文片段 + 消息 id，便于部分失败后核对。 */
+function sentReceipts(list) {
+  return (Array.isArray(list) ? list : [])
+    .map((item) => ({
+      text: String(item?.text ?? '').slice(0, 200),
+      messageId: item?.messageId ?? null
+    }))
+    .filter((item) => item.text);
+}
+
 export class GroupDigestManager {
   constructor({ store, sender, sessions = null, effects = null, log = console.log, now = () => Date.now() } = {}) {
     this.store = store;
@@ -35,6 +45,12 @@ export class GroupDigestManager {
     this.runningTask = null;
     this.stopped = false;
     this.lastRun = null;
+  }
+
+  // 这些失败是"环境暂时不允许发"而不是"今天已经处理完"：要留到 30 分钟后的补跑，
+  // 不能写进 doneChats 让当天日报永久丢失。禁言/限频在 09:30 很常见（2026-11-29 盲审）。
+  #retryableFailure(error) {
+    return /观察\/暂停|还在发送中|禁言|发送频率超限|移出日报白名单/.test(String(error || ''));
   }
 
   #cfg() {
@@ -89,7 +105,7 @@ export class GroupDigestManager {
       const tmp = `${STATE_FILE}.${process.pid}.tmp`;
       // 归属日由调用方传入：一轮跨过午夜时，日期必须还是"开始那一轮"的日子。
       // 用写盘时刻的 todayKey 会把第二天标成已发（2026-10-30 审查 P2）。
-      fs.writeFileSync(tmp, JSON.stringify({ lastRanDay: day, doneChats: [...done] }), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify({ lastRanDay: day, doneChats: [...done] }), { mode: 0o600, flush: true });
       fs.renameSync(tmp, STATE_FILE);
     } catch { /* 状态写不进去只影响重启后的补跑判断 */ }
   }
@@ -179,29 +195,42 @@ export class GroupDigestManager {
     // 归属日：整轮只算一次。跨午夜时发送时刻已经是第二天，但这一轮仍属于开始那天。
     const day = todayKey(this.now());
     {
-      const done = this.#todayDone(day).done;
+      const today = this.#todayDone(day);
+      // 老状态只有 lastRanDay：自动路径按旧口径整体当今天跑过，否则升级当天定时器会把
+      // 已经发过的群再发一遍（reconfigure 的补跑判断已这样处理，这里要同口径）。
+      if (skipDone && today.legacy) return { skipped: 'already-sent-today' };
+      const done = today.done;
       for (const chatKey of cfg.chats) {
         // 只对**自动**路径跳过：控制台手点重跑是明确意图，不该被「今天发过」挡下。
         if (skipDone && done.has(chatKey)) { results.push({ chatKey, ok: true, skipped: 'already-sent-today' }); continue; }
         try {
           const r = await this.#digestOne(chatKey, cfg, day, { forceUnknown });
           results.push({ chatKey, ...r });
-          // 被观察/暂停/白名单挡下的群不算"今天已完成"：否则 30 分钟后的补跑会把它们
-          // 当 already-sent-today 跳过，当天日报永久丢失（2026-10-19 全项目审查 P2）。
-          const blocked = r.ok === false && /观察\/暂停|还在发送中/.test(String(r.error || ''));
-          if (!blocked && !this.stopped) {
+          // 被观察/暂停/白名单挡下、或发送前确定没发出去（连接被拒等）的群不算"今天已完成"：
+          // 否则 30 分钟后的补跑会把它们当 already-sent-today 跳过，当天日报永久丢失。
+          // 结果未知（uncertain）不走这里，继续等人工核对（2026-11-30 复审 P2）。
+          const blocked = r.ok === false && (r.retryable === true || this.#retryableFailure(r.error));
+          if (!blocked && !r.uncertain && !this.stopped) {
             done.add(chatKey);
             this.#writeProgress(done, day);
           }
         } catch (error) {
           const msg = String(error?.message ?? error).slice(0, 200);
-          results.push({ chatKey, ok: false, error: msg });
+          // 非预期异常也要安排补跑：这一群没进 done，若只在启动时补跑，白天一次偶发异常
+          // 就会把当天的日报整天咽掉。账本已在 #digestOne 的 finally 收尾；
+          // 若账本已是 sent/unknown/skipped，补跑会自行跳过，不会重复发送。
+          let retryable = true;
+          try {
+            const state = this.effects?.get?.('digest', `digest:${chatKey}:${day}`)?.state;
+            if (state === 'sent' || state === 'unknown' || state === 'skipped') retryable = false;
+          } catch { /* 读账本失败时按可重试处理，让 skipDone 与账本兜底 */ }
+          results.push({ chatKey, ok: false, error: msg, retryable });
           this.log(`[group-digest] ${chatKey} 失败：${msg}`, error);
         }
       }
       this.lastRun = { at: this.now(), results };
-      // 有群被观察/暂停挡下：30 分钟后重试（skipDone 会跳过已经发成功的群，只补没发的）。
-      const anyBlocked = results.some((r) => r.ok === false && /观察\/暂停|还在发送中/.test(String(r.error || '')));
+      // 有群被观察/暂停挡下、或发送前确定没发出去：30 分钟后重试（skipDone 会跳过已发成功的群）。
+      const anyBlocked = results.some((r) => r.ok === false && (r.retryable === true || this.#retryableFailure(r.error)));
       if (anyBlocked) {
         this.#scheduleDefer();
       } else {
@@ -211,52 +240,127 @@ export class GroupDigestManager {
     }
   }
 
+  /** 账本结算失败不能改判发送结果：已发出去的段若被记成 failed，补跑会重复发。 */
+  #settle(effectId, state, detail) {
+    try {
+      this.effects?.settle(effectId, state, detail);
+    } catch (error) {
+      this.log(`[group-digest] 账本结算失败（${state}）：`, error?.message ?? error);
+    }
+  }
+
+  async #retryUnknownDigestSegments(chatKey, day, existing) {
+    const failedSegments = (Array.isArray(existing?.detail?.failedSegments) ? existing.detail.failedSegments : [])
+      .map((text) => String(text ?? '')).filter(Boolean);
+    if (!failedSegments.length) return { ok: false, error: '没有待补发的日报分段' };
+    if (this.stopped) return { ok: false, error: '群日报已停止' };
+    if (!this.effects?.resolve) return { ok: false, error: '账本不可用，无法核对上次未知发送' };
+    let cleared = true;
+    for (const op of this.store.listUnknownOperations?.(chatKey, 500) || []) {
+      if (String(op.runId || '') !== String(existing.id)) continue;
+      if (typeof this.store.reconcileUnknownOperation !== 'function'
+        || !this.store.reconcileUnknownOperation(op.id, 'failed')) {
+        cleared = false;
+        break;
+      }
+    }
+    if (!cleared) return { ok: false, error: '清理上次未知发送失败，请稍后再试' };
+    if (!this.effects.resolve(existing.id, 'failed', {
+      reason: 'manual-force-partial', failedSegments
+    })) return { ok: false, error: '上次未知日报状态已经变化，请重新核对' };
+    return this.#retryDigestSegments(chatKey, day, failedSegments);
+  }
+
+  async #retryDigestSegments(chatKey, day, segments) {
+    const failedSegments = (Array.isArray(segments) ? segments : []).map((text) => String(text ?? '')).filter(Boolean);
+    if (!failedSegments.length) return { ok: false, error: '没有待补发的日报分段' };
+    if (this.stopped) return { ok: false, error: '群日报已停止' };
+    const idemKey = `digest:${chatKey}:${day}`;
+    const prior = this.effects?.get?.('digest', idemKey);
+    const priorSent = Array.isArray(prior?.detail?.sentSegments) ? prior.detail.sentSegments : [];
+    const priorSentCount = Number(prior?.detail?.sentCount) || 0;
+    let began = this.effects?.begin({ kind: 'digest', chatKey, idemKey, detail: { day } });
+    if (began?.action === 'done') return { ok: true, skipped: 'effect-done' };
+    if (began?.action === 'review') {
+      return { ok: false, error: '上一次日报投递结果未知，已停止自动重试（可在控制台点「立即试跑一次」确认重试）' };
+    }
+    if (began?.action === 'in-flight') return { ok: false, error: '上一轮日报还在发送中' };
+    const effectId = began?.id || null;
+    try {
+      const result = await this.sender.sendTextBatch(chatKey, failedSegments, { runId: effectId });
+      const stillFailed = (Array.isArray(result?.failed) ? result.failed : [])
+        .map((item) => String(item?.text ?? '')).filter(Boolean);
+      const sentCount = priorSentCount + (Array.isArray(result?.sent) ? result.sent.length : 0);
+      const sentSegments = [...priorSent, ...sentReceipts(result?.sent)];
+      if (stillFailed.length) {
+        const uncertain = effectId ? this.store.hasUncertainEffects(effectId) : true;
+        this.#settle(effectId, uncertain ? 'unknown' : 'failed', {
+          stage: 'send-partial-retry', partial: true, sentCount, sentSegments, failedSegments: stillFailed
+        });
+        return {
+          ok: false, partial: true, uncertain, retryable: !uncertain, sentCount, failedSegments: stillFailed,
+          error: uncertain
+            ? `补发日报仍有 ${stillFailed.length} 段结果未知，已停止自动重试，请人工核对`
+            : `补发日报仍有 ${stillFailed.length} 段未发出，稍后只补这些分段`
+        };
+      }
+      this.#settle(effectId, 'sent', {
+        partialRetry: true, segments: failedSegments.length, sentCount, sentSegments, failedSegments: []
+      });
+      return { ok: true, partialRetry: true, segments: failedSegments.length };
+    } catch (error) {
+      const msg = String(error?.message ?? error).slice(0, 200);
+      const uncertain = effectId ? this.store.hasUncertainEffects(effectId) : true;
+      this.#settle(effectId, uncertain ? 'unknown' : 'failed', {
+        stage: 'send-partial-retry', error: msg, sentCount: priorSentCount,
+        sentSegments: priorSent, failedSegments
+      });
+      return {
+        ok: false, uncertain, retryable: !uncertain, failedSegments,
+        error: uncertain ? `补发日报结果未知，已停止自动重试：${msg}` : `补发日报失败：${msg}`
+      };
+    }
+  }
+
   async #digestOne(chatKey, cfg, day = todayKey(this.now()), { forceUnknown = false } = {}) {
     if (!String(chatKey).startsWith('group:')) return { ok: false, error: '只支持群聊' };
     // 门禁放在**读消息与调模型之前**：原来只在最后 sendTextBatch 时才被 access 挡住，
     // 于是观察/暂停模式、已移出白名单（allow）或被手改 deny 的群，每天照样读 400 条消息 +
     // 调一次 chatCompletion 才被拒 —— 白花钱还把群消息送出了网（2026-10-03 全量审查）。
     if (!canRun(chatKey)) return { ok: false, error: '观察/暂停模式，或该会话不在白名单内' };
-    // 账本（docs/EFFECT-LEDGER.md）：幂等键用**归属日**，跨午夜补跑/部署重启都不会把
-    // 同一份日报发两遍；上次结果未知时停止自动重试，等人工核对后再手动运行。
-    let began = this.effects?.begin({
-      kind: 'digest',
-      chatKey,
-      idemKey: `digest:${chatKey}:${day}`,
-      detail: { day }
-    });
-    if (began?.action === 'review') {
-      // 人工点「立即试跑一次」= 明确确认要重试：把 unknown 改判为 failed（留 resolvedBy 审计）
-      // 再重新 begin。自动补跑（skipDone）绝不做这一步 —— unknown 不自动重试。
-      if (forceUnknown && this.effects?.resolve) {
-        // 上次发送留下的 outbox unknown 行还挂在同一个 effect id 上：sender 的
-        // hasUncertainEffects 会在真正发送前直接抛错，不清掉人工恢复永远走不通。
-        // 管理员明确点了重试 = 接受"可能重复"的风险，这里按"确认未发送"核对掉。
-        let cleared = true;
-        for (const op of this.store.listUnknownOperations?.(chatKey, 500) || []) {
-          if (String(op.runId || '') !== String(began.id)) continue;
-          if (!this.store.reconcileUnknownOperation?.(op.id, 'failed')) cleared = false;
+    const idemKey = `digest:${chatKey}:${day}`;
+    // 只读账本预检：已发送/在途/结果未知的日报不该再读消息、调模型。写账本仍放在真正发送前，
+    // 这样进程在生成期间重启不会留下 planned → unknown（2026-11-29 盲审）。
+    const existing = this.effects?.get?.('digest', idemKey) || null;
+    if (existing?.state === 'sent' || existing?.state === 'skipped') {
+      return { ok: true, skipped: 'effect-done' };
+    }
+    if (existing?.state === 'unknown') {
+      const partialSegments = Array.isArray(existing.detail?.failedSegments)
+        ? existing.detail.failedSegments : [];
+      if (partialSegments.length) {
+        if (!forceUnknown) {
+          return {
+            ok: false, uncertain: true,
+            error: '上一次日报只送达一部分，剩余分段结果未知，已停止自动重试（可在控制台点「立即试跑一次」确认补发）'
+          };
         }
-        if (!cleared) return { ok: false, error: '清理上次未知发送失败，请稍后再试' };
-        this.effects.resolve(began.id, 'failed', { reason: 'manual-force' });
-        began = this.effects.begin({
-          kind: 'digest',
-          chatKey,
-          idemKey: `digest:${chatKey}:${day}`,
-          detail: { day }
-        });
-        if (began?.action !== 'proceed') return { ok: false, error: '强制重试没有生效，请检查账本状态' };
-      } else {
-        return { ok: false, error: '上一次日报投递结果未知，已停止自动重试（可在控制台点「立即试跑一次」确认重试）' };
+        return this.#retryUnknownDigestSegments(chatKey, day, existing);
+      }
+      if (!forceUnknown) {
+        return {
+          ok: false, uncertain: true,
+          error: '上一次日报投递结果未知，已停止自动重试（可在控制台点「立即试跑一次」确认重试）'
+        };
       }
     }
-    if (began) {
-      if (began.action === 'done') return { ok: true, skipped: 'effect-done' };
-      if (began.action === 'in-flight') return { ok: false, error: '上一轮日报还在发送中' };
+    if (existing?.state === 'failed' && Array.isArray(existing.detail?.failedSegments)
+      && existing.detail.failedSegments.length) {
+      return this.#retryDigestSegments(chatKey, day, existing.detail.failedSegments);
     }
-    const effectId = began?.id || null;
+    let effectId = null;
     let settled = false;
-    const settle = (state, detail = {}) => { settled = true; if (effectId) this.effects.settle(effectId, state, detail); };
+    const settle = (state, detail = {}) => { settled = true; if (effectId) this.#settle(effectId, state, detail); };
     try {
       const since = this.now() - WINDOW_MS;
       const rows = filterBlockedHistory(
@@ -339,6 +443,48 @@ export class GroupDigestManager {
         settle('skipped', { stage: 'send', reason: 'stopped' });
         return { ok: false, error: '群日报已停止' };
       }
+      // 生成期间管理员可能刚把这个群移出白名单：发送前用当前配置复查，不能发到已移除的群。
+      if (!this.#cfg().chats.includes(chatKey)) {
+        settle('failed', { stage: 'send', reason: 'chat-removed' });
+        return { ok: false, error: '该群已移出日报白名单' };
+      }
+      // 真正要发了才登记账本：幂等键用**归属日**，跨午夜补跑/部署重启都不会把同一份日报
+      // 发两遍；上次结果未知时停止自动重试，等人工核对后再手动运行。
+      let began = this.effects?.begin({
+        kind: 'digest',
+        chatKey,
+        idemKey: `digest:${chatKey}:${day}`,
+        detail: { day }
+      });
+      if (began?.action === 'review') {
+        // 人工点「立即试跑一次」= 明确确认要重试：把 unknown 改判为 failed（留 resolvedBy 审计）
+        // 再重新 begin。自动补跑（skipDone）绝不做这一步 —— unknown 不自动重试。
+        if (forceUnknown && this.effects?.resolve) {
+          // 上次发送留下的 outbox unknown 行还挂在同一个 effect id 上：sender 的
+          // hasUncertainEffects 会在真正发送前直接抛错，不清掉人工恢复永远走不通。
+          let cleared = true;
+          for (const op of this.store.listUnknownOperations?.(chatKey, 500) || []) {
+            if (String(op.runId || '') !== String(began.id)) continue;
+            if (!this.store.reconcileUnknownOperation?.(op.id, 'failed')) cleared = false;
+          }
+          if (!cleared) return { ok: false, error: '清理上次未知发送失败，请稍后再试' };
+          this.effects.resolve(began.id, 'failed', { reason: 'manual-force' });
+          began = this.effects.begin({
+            kind: 'digest',
+            chatKey,
+            idemKey: `digest:${chatKey}:${day}`,
+            detail: { day }
+          });
+          if (began?.action !== 'proceed') return { ok: false, error: '强制重试没有生效，请检查账本状态' };
+        } else {
+          return { ok: false, error: '上一次日报投递结果未知，已停止自动重试（可在控制台点「立即试跑一次」确认重试）' };
+        }
+      }
+      if (began) {
+        if (began.action === 'done') return { ok: true, skipped: 'effect-done' };
+        if (began.action === 'in-flight') return { ok: false, error: '上一轮日报还在发送中' };
+      }
+      effectId = began?.id || null;
       // 发送形态：默认走「聊天记录」卡片（platform.forwardCards，2026-10-07 协议端能力升级）。
       // 卡片把一段较长的汇总收在一个可展开的气泡里，比一长串文字更清爽；
       // 关掉开关（控制台「平台能力」）就回到原来的纯文本发送。
@@ -346,6 +492,7 @@ export class GroupDigestManager {
       // asCard 报告"真的走了卡片"：sender 没有这个能力（老接线/降级）时会回落文本，
       // 只看开关键就会回一个与实际不符的 true（2026-10-07 复审 P3）。
       const asCard = appCfg.platform?.forwardCards !== false && typeof this.sender.sendForwardCard === 'function';
+      let sendResult = null;
       try {
         if (asCard) {
           const nickname = String(appCfg.persona?.selfNickname || '').trim() || '群日报';
@@ -356,7 +503,7 @@ export class GroupDigestManager {
             data: { nickname, content: [{ type: 'text', data: { text } }] }
           }], { runId: effectId });
         } else {
-          await this.sender.sendTextBatch(chatKey, [text], { runId: effectId });
+          sendResult = await this.sender.sendTextBatch(chatKey, [text], { runId: effectId });
         }
       } catch (error) {
         const msg = String(error?.message ?? error).slice(0, 200);
@@ -364,7 +511,30 @@ export class GroupDigestManager {
         settle(uncertain ? 'unknown' : 'failed', { stage: 'send', error: msg });
         return {
           ok: false,
+          uncertain,
+          // 确定没发出去（暂停/非活跃/禁言/连接被拒等）允许 30 分钟后自动补跑；
+          // 结果未知绝不自动重发（宁可少一份，不能重复）。2026-11-30 复审 P2。
+          retryable: !uncertain,
           error: uncertain ? `发送结果未知，已停止自动重试，请人工核对：${msg}` : msg
+        };
+      }
+      // sendTextBatch 可能把长日报拆成多段：一段成功、一段失败时不能整份记 sent，
+      // 否则群里缺一段、后台却显示完成，而且下一次补跑会把已发段再发一遍。
+      const failedItems = Array.isArray(sendResult?.failed) ? sendResult.failed : [];
+      const failedSegments = failedItems.map((item) => String(item?.text ?? '')).filter(Boolean);
+      if (failedItems.length) {
+        const sentCount = Array.isArray(sendResult?.sent) ? sendResult.sent.length : 0;
+        const sentSegments = sentReceipts(sendResult?.sent);
+        const uncertain = effectId ? this.store.hasUncertainEffects(effectId) : true;
+        settle(uncertain ? 'unknown' : 'failed', {
+          stage: 'send-partial', partial: true, sentCount, sentSegments, failedSegments,
+          asCard, chars: text.length, messages: rows.length
+        });
+        return {
+          ok: false, partial: true, uncertain, retryable: !uncertain, sentCount, failedSegments,
+          error: uncertain
+            ? `日报只发出 ${sentCount} 段，余下 ${failedSegments.length} 段结果未知，已停止自动重试，请人工核对`
+            : `日报只发出 ${sentCount} 段，余下 ${failedSegments.length} 段未发出，稍后只补这些分段`
         };
       }
       settle('sent', { asCard, chars: text.length, messages: rows.length });

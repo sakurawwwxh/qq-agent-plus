@@ -20,12 +20,24 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 
 const LOCK_NAME = '.server.lock';
+const GUARD_NAME = '.server.lock.guard.sqlite';
 // 空/半写锁在这个窗口内视为"另一个进程正在创建"，不抢。
 const FRESH_LOCK_GRACE_MS = 5000;
 const MAX_ATTEMPTS = 55;   // ≈ FRESH_LOCK_GRACE_MS / 100ms + 余量
-const activeLocks = new Map();   // resolvedFile -> { count }
+// resolvedFile -> { count, token }。token 标识"这一次持锁记录"：锁被整体释放后
+// 又有人重新获取时 token 会变，旧句柄再 release 不能动新记录。
+const activeLocks = new Map();
+let nextLockToken = 1;
+
+/** 同一物理目录的不同拼写（大小写/软链/./..）必须归并到同一把锁。 */
+function canonicalDataDir(dataDir) {
+  try { return fs.realpathSync.native(dataDir); } catch {
+    try { return fs.realpathSync(dataDir); } catch { return path.resolve(dataDir); }
+  }
+}
 
 function sleep(ms) {
   try {
@@ -41,16 +53,43 @@ function readHolder(file) {
   }
 }
 
+/** Linux: 当前系统启动 id。读不到返回空串（按"身份未知"保守处理）。 */
+function linuxBootId() {
+  if (process.platform !== 'linux') return '';
+  try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch { return ''; }
+}
+
+/**
+ * Linux: 进程启动时间（/proc/<pid>/stat 第 22 字段 starttime，单位 clock tick）。
+ * comm 可能带空格和括号，所以从最后一个 ')' 之后开始数；读不到返回空串。
+ */
+function linuxProcStart(pid) {
+  if (process.platform !== 'linux') return '';
+  try {
+    const stat = fs.readFileSync(`/proc/${Number(pid)}/stat`, 'utf8');
+    const tail = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
+    // tail[0] 是 state（字段 3），starttime 是字段 22 → 下标 19。
+    return String(tail[19] || '');
+  } catch {
+    return '';
+  }
+}
+
 function removeOwnLock(file) {
   const holder = readHolder(file);
   if (!holder || Number(holder.pid) !== process.pid
     || String(holder.hostname || '') !== os.hostname()) return false;
+  // 同名进程号可能被复用（容器/快速重启）：有身份字段时必须对得上才删。
+  const ownBoot = linuxBootId();
+  if (holder.bootId && ownBoot && String(holder.bootId) !== ownBoot) return false;
+  const ownStart = linuxProcStart(process.pid);
+  if (holder.procStart && ownStart && String(holder.procStart) !== ownStart) return false;
   try { fs.unlinkSync(file); return true; } catch { return false; }
 }
 
-function releaseLock(file) {
+function releaseLock(file, token) {
   const state = activeLocks.get(file);
-  if (!state) return false;
+  if (!state || state.token !== token) return false;
   state.count -= 1;
   if (state.count > 0) return true;
   activeLocks.delete(file);
@@ -66,8 +105,17 @@ function lockFsError(action, file, error) {
   return wrapped;
 }
 
-function makeHandle(file) {
-  return { file, release: () => releaseLock(file) };
+function makeHandle(file, token) {
+  // 一个句柄只能释放一次：重复 release 不能把别的持有者的引用计数减掉。
+  let released = false;
+  return {
+    file,
+    release: () => {
+      if (released) return false;
+      released = true;
+      return releaseLock(file, token);
+    }
+  };
 }
 
 let exitHookInstalled = false;
@@ -93,23 +141,53 @@ function lockState(file) {
     return { state: age >= FRESH_LOCK_GRACE_MS ? 'stale' : 'transient', holder, stat };
   }
   if (holder.hostname && String(holder.hostname) !== os.hostname()) return { state: 'foreign', holder, stat };
-  // 同 PID：只可能是本进程里没有登记的遗留锁（上一次容器生命周期 / 同一 PID namespace
-  // 里重启，Docker + init 时 node 常见为 PID 2）。进程内正在使用的锁会在 acquire 入口
-  // 走 activeLocks 重入，不会到这里。
-  if (Number(holder.pid) === process.pid) return { state: 'stale', holder, stat, selfPid: true };
+  // 同 PID：先看启动标识。两项都一致说明就是本进程（另一个模块实例/worker）写的锁，
+  // 不能接管；标识缺失/不一致才是上次生命周期 / PID 复用的遗留锁。
+  if (Number(holder.pid) === process.pid) {
+    const currentBoot = linuxBootId();
+    const holderBoot = String(holder.bootId || '').trim();
+    const currentStart = linuxProcStart(process.pid);
+    const holderStart = String(holder.procStart || '').trim();
+    if (currentBoot && holderBoot && currentStart && holderStart
+      && currentBoot === holderBoot && currentStart === holderStart) {
+      return { state: 'live', holder, stat, sameProcess: true };
+    }
+    return { state: 'stale', holder, stat, selfPid: true };
+  }
   try {
     process.kill(holder.pid, 0);
-    return { state: 'live', holder, stat };
   } catch (error) {
-    // ESRCH = 进程不存在；EPERM 等一律按"可能还活着"处理（fail-closed）。
-    return { state: error?.code === 'ESRCH' ? 'stale' : 'live', holder, stat };
+    // ESRCH = 进程不存在；EPERM 只说明我们没权限发信号，不代表 PID 没被复用 ——
+    // 继续用 bootId/starttime 判断，只有身份无法确认时才保守保留锁。
+    if (error?.code === 'ESRCH') return { state: 'stale', holder, stat, reason: 'pid-missing' };
   }
+  // 进程号存在不等于还是原来的进程：Linux 上再用 bootId + starttime 校验。
+  const currentBoot = linuxBootId();
+  const holderBoot = String(holder.bootId || '').trim();
+  if (currentBoot && holderBoot && currentBoot !== holderBoot) {
+    return { state: 'stale', holder, stat, reason: 'boot-changed' };
+  }
+  const currentStart = linuxProcStart(holder.pid);
+  const holderStart = String(holder.procStart || '').trim();
+  if (currentStart && holderStart) {
+    return currentStart === holderStart
+      ? { state: 'live', holder, stat }
+      : { state: 'stale', holder, stat, reason: 'pid-reused' };
+  }
+  // 旧锁没有启动标识、或系统信息读不到：不能证明 PID 被复用，按保守规则保留锁。
+  return { state: 'live', holder, stat, identityUnknown: true };
 }
 
 /** 先写临时文件，再原子发布到锁名。返回 true=拿到，false=已存在（走状态判断）。 */
 function publishLock(file) {
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  const payload = JSON.stringify({ pid: process.pid, hostname: os.hostname(), startedAt: Date.now() });
+  const payload = JSON.stringify({
+    pid: process.pid,
+    hostname: os.hostname(),
+    startedAt: Date.now(),
+    bootId: linuxBootId(),
+    procStart: linuxProcStart(process.pid)
+  });
   let fd;
   try {
     fd = fs.openSync(tmp, 'wx', 0o600);
@@ -198,13 +276,25 @@ function takeOverStale(file, expected) {
   const sameHolder = expected?.holder
     ? Boolean(holder
       && Number(holder.pid) === Number(expected.holder.pid)
-      && String(holder.hostname || '') === String(expected.holder.hostname || ''))
+      && String(holder.hostname || '') === String(expected.holder.hostname || '')
+      && String(holder.bootId || '') === String(expected.holder.bootId || '')
+      && String(holder.procStart || '') === String(expected.holder.procStart || ''))
     : !holder;
   if (!sameFile || !sameHolder) {
     // 移走的是别人刚发布的活锁：尽量放回去，绝不继续 publish。
     let restored = false;
-    try { fs.linkSync(moved, file); restored = true; } catch { /* 锁名已被第三个进程占用 */ }
-    try { fs.unlinkSync(moved); } catch { /* ignore */ }
+    try { fs.linkSync(moved, file); restored = true; } catch { /* 无硬链接或锁名已被占用 */ }
+    if (!restored) {
+      // 无硬链接文件系统上退回按内容复制：锁语义只看内容，removeOwnLock 也按内容校验。
+      try {
+        const raw = fs.readFileSync(moved);
+        const fd = fs.openSync(file, 'wx', 0o600);
+        try { fs.writeSync(fd, raw); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        try { fs.chmodSync(file, 0o600); } catch { /* 某些文件系统不支持 */ }
+        restored = true;
+      } catch { /* 锁名已被第三个进程占用：保留 moved 给运维，绝不能删掉别人的活锁 */ }
+    }
+    if (restored) { try { fs.unlinkSync(moved); } catch { /* ignore */ } }
     return restored ? 'restored' : 'lost';
   }
   try { fs.unlinkSync(moved); } catch { /* ignore */ }
@@ -212,53 +302,123 @@ function takeOverStale(file, expected) {
 }
 
 /**
+ * SQLite 内核互斥：BEGIN EXCLUSIVE 是跨进程的文件锁，进程崩溃/被 SIGKILL 时由内核释放。
+ * 不用文件“接管”来做互斥，否则保护锁自己也会遇到同一套陈旧接管竞态。
+ */
+function acquireSqliteMutex(dbPath, { timeoutMs = FRESH_LOCK_GRACE_MS, label = '实例锁保护锁' } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let db = null;
+    try {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
+      db = new DatabaseSync(dbPath);
+      try { fs.chmodSync(dbPath, 0o600); } catch { /* 某些文件系统不支持 */ }
+      // 不用 busy_timeout 阻塞：拿不到就自己短暂退避，便于超时与清理。
+      db.exec('PRAGMA busy_timeout = 0');
+      db.exec('BEGIN EXCLUSIVE');
+      let released = false;
+      return {
+        path: dbPath,
+        release: () => {
+          if (released) return;
+          released = true;
+          try { db.exec('ROLLBACK'); } catch { /* 已断开/已回滚 */ }
+          try { db.close(); } catch { /* 忽略 */ }
+        }
+      };
+    } catch (error) {
+      try { db?.close(); } catch { /* 忽略 */ }
+      if (!/SQLITE_BUSY|database is locked/i.test(String(error?.message ?? error))) {
+        throw lockFsError(`获取${label}`, dbPath, error);
+      }
+      sleep(25);
+    }
+  }
+  const error = new Error(`无法获取${label}（并发争用）：${dbPath}`);
+  error.code = 'E_INSTANCE_LOCKED';
+  throw error;
+}
+
+/**
+ * 跨进程保护锁：把"重新检查 + 接管陈旧锁 + 发布新锁"放进同一段互斥。
+ */
+function acquireGuard(file) {
+  return acquireSqliteMutex(path.join(path.dirname(file), GUARD_NAME));
+}
+
+/**
+ * 数据目录恢复/启动交接锁：放在数据目录**外面**（数据目录会被 restore 整体改名），
+ * restore 从检查实例锁到目录替换完成都持有它，应用启动先拿它再拿实例锁。
+ */
+export function acquireDataDirTransitionLock(dataDir, { timeoutMs = 10 * 60 * 1000 } = {}) {
+  const resolved = path.resolve(dataDir);
+  const lockPath = `${resolved}.restore.lock.sqlite`;
+  return acquireSqliteMutex(lockPath, { timeoutMs, label: '数据目录恢复/启动锁' });
+}
+
+/**
  * 获取数据目录锁。成功返回 { file, release() }；失败抛 E_INSTANCE_LOCKED。
  * @param {string} dataDir
  * @param {{log?: Function}} [options]
  */
-export function acquireInstanceLock(dataDir, { log = () => {} } = {}) {
-  const file = path.resolve(path.join(dataDir, LOCK_NAME));
-  const existing = activeLocks.get(file);
-  if (existing) {
-    existing.count += 1;
-    return makeHandle(file);
+export function acquireInstanceLock(dataDir, options = {}) {
+  // 实例锁在数据目录内，restore 会把整个目录改名；启动必须先在目录外和恢复交接。
+  const transition = acquireDataDirTransitionLock(dataDir);
+  try {
+    return acquireInstanceLockInner(dataDir, options);
+  } finally {
+    transition.release();
   }
+}
+
+function acquireInstanceLockInner(dataDir, { log = () => {} } = {}) {
   try {
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   } catch (error) {
     throw lockFsError('创建数据目录', dataDir, error);
   }
+  const file = path.join(canonicalDataDir(dataDir), LOCK_NAME);
+  const existing = activeLocks.get(file);
+  if (existing) {
+    existing.count += 1;
+    return makeHandle(file, existing.token);
+  }
+  const register = () => {
+    const token = nextLockToken;
+    nextLockToken += 1;
+    activeLocks.set(file, { count: 1, token });
+    installExitHook();
+    return makeHandle(file, token);
+  };
 
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
-    let published = false;
+    const guard = acquireGuard(file);
     try {
-      published = publishLock(file);
-    } catch (error) {
-      throw lockFsError('写入实例锁', file, error);
-    }
-    if (published) {
-      activeLocks.set(file, { count: 1 });
-      installExitHook();
-      return makeHandle(file);
-    }
-    const { state, holder, stat } = lockState(file);
-    if (state === 'live' || state === 'foreign') {
-      const who = holder
-        ? `pid ${holder.pid}${holder.hostname ? ` @ ${holder.hostname}` : ''}`
-        : '无法确认持有者';
-      const error = new Error(
-        `数据目录已被另一个实例占用（${who}）：${file}。`
-        + '同一数据目录只能跑一个实例；确认旧进程已退出后可删除该锁文件再启动。'
-      );
-      error.code = 'E_INSTANCE_LOCKED';
-      error.holder = holder;
-      throw error;
-    }
-    if (state === 'transient') {
-      sleep(100);
-      continue;
-    }
-    if (state === 'stale') {
+      let published = false;
+      try {
+        published = publishLock(file);
+      } catch (error) {
+        throw lockFsError('写入实例锁', file, error);
+      }
+      if (published) return register();
+      const { state, holder, stat, identityUnknown } = lockState(file);
+      if (state === 'live' || state === 'foreign') {
+        const who = holder
+          ? `pid ${holder.pid}${holder.hostname ? ` @ ${holder.hostname}` : ''}`
+          : '无法确认持有者';
+        const oldHint = identityUnknown
+          ? '该锁缺少进程启动标识（可能是旧版本或本机系统信息不可读），无法确认 PID 是否已被复用；请先确认原实例已经退出，再手动删除该锁文件。'
+          : '同一数据目录只能跑一个实例；确认旧进程已退出后可删除该锁文件再启动。';
+        const error = new Error(`数据目录已被另一个实例占用（${who}）：${file}。${oldHint}`);
+        error.code = 'E_INSTANCE_LOCKED';
+        error.holder = holder;
+        throw error;
+      }
+      if (state === 'transient') {
+        sleep(100);
+        continue;
+      }
+      if (state !== 'stale') continue;
       log(`[lock] 接管陈旧实例锁：${file}（${holder?.pid ? `pid ${holder.pid} 已不存在` : '内容损坏且已过窗口期'}）`);
       const outcome = takeOverStale(file, { holder, stat });
       if (outcome === 'lost') {
@@ -268,6 +428,15 @@ export function acquireInstanceLock(dataDir, { log = () => {} } = {}) {
         error.code = 'E_INSTANCE_LOCKED';
         throw error;
       }
+      // 接管和发布都还在保护锁内：不能留下锁名暂时空着的窗口给第三个进程。
+      try {
+        published = publishLock(file);
+      } catch (error) {
+        throw lockFsError('写入实例锁', file, error);
+      }
+      if (published) return register();
+    } finally {
+      guard.release();
     }
   }
   const error = new Error(`无法获取数据目录锁（并发争用）：${file}`);
@@ -281,7 +450,7 @@ export function acquireInstanceLock(dataDir, { log = () => {} } = {}) {
  * @returns {{file: string, state: 'absent'|'live'|'foreign'|'stale'|'transient', holder: object|null}}
  */
 export function inspectInstanceLock(dataDir) {
-  const file = path.resolve(path.join(dataDir, LOCK_NAME));
+  const file = path.join(canonicalDataDir(dataDir), LOCK_NAME);
   const { state, holder } = lockState(file);
   return { file, state, holder };
 }

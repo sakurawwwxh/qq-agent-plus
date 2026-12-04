@@ -467,6 +467,41 @@ test('share_bilibili：先发标题链接再发封面，并把候选标记为 sh
   assert.equal(manager.candidate('BV1share'), null, '分享后应从候选队列移除');
 });
 
+test('share_bilibili：发送前被暂停挡下要退回额度，不报结果未知', async (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, 'life-feed.json'), JSON.stringify({
+    version: 1,
+    candidates: [{
+      id: 'BVpre', source: 'bilibili', title: '暂停测试', up: 'UP', upMid: 1,
+      duration: 600, play: 1000, tags: [], cover: '', url: 'https://www.bilibili.com/video/BVpre',
+      desc: '', score: 10, addedAt: NOW
+    }],
+    offers: [], records: [], seen: []
+  }));
+  const manager = new LifeFeedManager({ dataDir: dir, config: () => ({ lifeFeed: { enabled: true } }), now: () => NOW });
+  const before = manager.shareQuotaLeft();
+  const ctx = {
+    chatKey: 'group:1',
+    session: { id: 's1', leaseId: 'lease', sent: [] },
+    getLifeFeed: () => manager,
+    sender: {
+      sendTextBatch: async () => {
+        throw Object.assign(new Error('Send blocked: observe/paused mode or chat not allowed'), {
+          code: 'SEND_BLOCKED', beforeWrite: true
+        });
+      }
+    },
+    emit: () => {}
+  };
+  const { buildToolDefs, executeTool } = await import('../src/tools/tools.js');
+  const tool = buildToolDefs().find((item) => item.name === 'share_bilibili');
+  const result = await executeTool([tool], ctx, 'share_bilibili', JSON.stringify({ bvid: 'BVpre' }));
+  assert.equal(result.isError, true);
+  assert.doesNotMatch(String(result.content), /结果未知/);
+  assert.equal(manager.shareQuotaLeft(), before, '确定没发出去要退回分享额度');
+  assert.ok(manager.candidate('BVpre'), '候选不能被当成已分享');
+});
+
 test('分享配置：模式默认自动，目标群与兴趣来源群相互独立', () => {
   const cfg = normalizedLifeFeedConfig({
     enabled: true,
@@ -802,4 +837,26 @@ test('★ 回归：B 站按 UP 名排除（修复前 haystack 不含 up，必然
   const ids = items.map((x) => x.id);
   assert.deepEqual(ids, ['BV1ok'], `UP 名含"央视"的必须被排除，实际留下：${JSON.stringify(ids)}`);
   assert.equal(matchExcludeKeyword({ up: '央视农业', title: 'x' }, ['央视']), '央视');
+});
+
+test('启动时把离谱的远期 nextForageAt 夹回正常间隔，避免永久不觅食', (t) => {
+  const dir = tempDir(t);
+  const cfg = { lifeFeed: { enabled: true, forageIntervalMinutes: 360 } };
+  fs.writeFileSync(path.join(dir, 'life-feed.json'), JSON.stringify({
+    nextForageAt: NOW + 365 * 24 * 60 * 60 * 1000
+  }));
+  const manager = new LifeFeedManager({
+    dataDir: dir,
+    store: { recent: () => [], listChats: () => [] },
+    config: () => cfg,
+    now: () => NOW,
+    random: () => 0.5
+  });
+  t.after(() => manager.stop());
+  const started = manager.start();
+  assert.equal(started.active, true);
+  assert.ok(
+    started.nextForageAt <= NOW + 360 * 60000 * 2,
+    `远期时间要夹回正常间隔，实际 ${started.nextForageAt - NOW}`
+  );
 });

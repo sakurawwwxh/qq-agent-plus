@@ -30,7 +30,7 @@ test('send_voice：语音合成失败时回落成文字，不把这轮回复吞�
   const ctx = {
     chatKey: 'group:123',
     signal: new AbortController().signal,
-    session: {},
+    session: { sent: [] },
     sender: {
       voice: async () => { voiceCalled = true; throw new Error('不应该走到发送语音'); },
       sendTextBatch: async (chatKey, messages, options) => {
@@ -56,4 +56,6 @@ test('send_voice：语音合成失败时回落成文字，不把这轮回复吞�
   assert.equal(sent[0].chatKey, 'group:123');
   assert.deepEqual(sent[0].messages, ['今天有点累……']);
   assert.equal(ctx.session.visibleReply, true);
+  assert.equal(ctx.session.sent.length, 1, '文字兜底也要进回执，提醒结算才不会重复播报');
+  assert.equal(ctx.session.sent[0].text, '今天有点累……');
 });

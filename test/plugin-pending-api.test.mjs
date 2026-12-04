@@ -11,7 +11,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-plugin-pending-api-'));
 process.env.QQ_AGENT_DATA_DIR = root;
 const { DEFAULT_CONFIG, updateConfig } = await import('../src/core/config.js');
 const { createApp } = await import('../src/console/app.js');
-const { requestPendingApproval, markPendingNotified } = await import('../src/plugins/grants.js');
+const { requestPendingApproval, markPendingNotified, grantApproval, admitWrite, settleWriteOp } = await import('../src/plugins/grants.js');
 
 async function freePort() {
   const server = http.createServer();
@@ -65,4 +65,20 @@ test('GET /api/plugins/pending：字段齐全、按过期时间排序、通知�
 
   const count = await (await fetch(`http://127.0.0.1:${port}/api/plugins/pending-count`)).json();
   assert.equal(count.count, 2);
+
+  // 单插件设置接口遇到坏归档：仍要返回当前账本，并单独报告 archiveError。
+  const pluginDir = path.join(root, 'plugins', 'good');
+  fs.mkdirSync(path.dirname(pluginDir), { recursive: true });
+  fs.cpSync(path.resolve('test/fixtures/plugins/good'), pluginDir, { recursive: true });
+  grantApproval(root, 'good', 'write', { target: 'A', preview: 'x', uses: 2 });
+  const op = admitWrite(root, 'good', 'write', { target: 'A', preview: 'x', quotaLimit: 2, floorMs: 0 });
+  settleWriteOp(root, 'good', op.opId, { outcome: 'unknown' });
+  fs.writeFileSync(path.join(root, 'plugin-grants', 'good.json.unknown.json'), '{broken');
+  const settingsRes = await fetch(`http://127.0.0.1:${port}/api/plugins/settings?id=good`);
+  assert.equal(settingsRes.status, 200, '坏归档不能把设置接口打成 500');
+  const settings = await settingsRes.json();
+  assert.equal(settings.id, 'good');
+  assert.equal(settings.writeOps.length, 1, '当前账本里的 unknown 要保留');
+  assert.equal(settings.writeOps[0].id, op.opId);
+  assert.match(String(settings.archiveError), /归档/);
 });

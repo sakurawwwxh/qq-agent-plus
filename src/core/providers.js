@@ -451,7 +451,15 @@ export function removeModelFromProvider(providerId, modelId) {
     p.modelNames = modelNames;
   }
   archiveInlineProviderKeys(providers);   // 内联 Key 先归档，别被下面的重建剥掉
-  updateConfig({ providers: providers.map((x) => { const { apiKey, ...rest } = x; return rest; }) });
+  const cfg = getConfig();
+  const removingCurrent = String(cfg.api?.provider || '') === String(providerId)
+    && String(cfg.api?.model || '') === String(modelId);
+  updateConfig({
+    providers: providers.map((x) => { const { apiKey, ...rest } = x; return rest; }),
+    // 删掉的正是当前模型：把 api.model 切到该家剩余的第一个，不能留着指向不存在的 id，
+    // 否则下一轮请求直接 404/400（控制台看起来还一切正常）。
+    ...(removingCurrent ? { api: { model: p.models[0] || '' } } : {})
+  });
   return p;
 }
 

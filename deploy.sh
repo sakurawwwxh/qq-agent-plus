@@ -633,6 +633,62 @@ rollback_deployment() {
 }
 trap rollback_deployment ERR INT TERM HUP
 
+# 健康检查要拼 URL，IPv6 字面量必须加方括号（http://::1:3210 不是合法 URL，fetch 会直接 reject，
+# 于是 90 次探测全失败 → 回滚 → "这类机器每次更新都回滚"）。'::1' 是配置层明确支持的监听地址，
+# 别的 IPv6 字面量同理；只有已带方括号的才原样用。
+probe_host() {
+  case "$1" in
+    0.0.0.0) printf '%s' 127.0.0.1 ;;
+    ::|\[::\]) printf '%s' '[::1]' ;;
+    \[*\]) printf '%s' "$1" ;;
+    *:*) printf '%s' "[$1]" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+HEALTH_HOST="$(probe_host "$HOST")"
+
+# 升级前探测必须问**旧实例**：用户可能同时改 host/port，新端口上还没有服务，
+# 拿新端点去问会把"旧实例原来在线"误判成离线，升级后 OneBot 没重连也能过闸门。
+OLD_PROBE_HOST="$HEALTH_HOST"
+OLD_PROBE_PORT="$PORT"
+if [[ -f "$DATA_DIR/config.json" ]]; then
+  OLD_ENDPOINT="$("$NODE_BIN" -e '
+    const fs = require("fs");
+    try {
+      const cfg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const server = cfg.server || {};
+      process.stdout.write(`${server.host || ""}\t${server.port || ""}`);
+    } catch { /* 旧配置读不到就按本次参数探测 */ }
+  ' "$DATA_DIR/config.json" 2>/dev/null || true)"
+  if [[ -n "$OLD_ENDPOINT" ]]; then
+    IFS=$'\t' read -r OLD_CONFIG_HOST OLD_CONFIG_PORT <<< "$OLD_ENDPOINT"
+    if [[ -n "$OLD_CONFIG_HOST" ]]; then OLD_PROBE_HOST="$(probe_host "$OLD_CONFIG_HOST")"; fi
+    if [[ -n "$OLD_CONFIG_PORT" ]]; then OLD_PROBE_PORT="$OLD_CONFIG_PORT"; fi
+  fi
+fi
+
+# 升级前先记下旧实例的 OneBot 是否在线：在线过就必须在升级后恢复；原本离线/首次安装只要求
+# 控制台起来（扫码登录可能还要等）。healthz 免鉴权且只返回连接状态，不碰配置/令牌。
+ONEBOT_WAS_CONNECTED=false
+ONEBOT_STATUS_UNKNOWN=false
+if [[ "$WAS_ACTIVE" == true ]]; then
+  OLD_HEALTH="$("$NODE_BIN" -e '
+    fetch(process.argv[1], { signal: AbortSignal.timeout(2000) })
+      .then(async (r) => {
+        if (!r.ok) process.exit(1);
+        const body = await r.json().catch(() => null);
+        if (!body || body.ok !== true || body.name !== "qq-agent-plus") process.exit(1);
+        // 连接状态必须是布尔值；缺失时不能默认成 false（那会把"状态未知"误判成"原来离线"）。
+        if (typeof body.onebotConnected !== "boolean") process.exit(1);
+        process.stdout.write(body.onebotConnected === true ? "1" : "0");
+      })
+      .catch(() => {});
+  ' "http://$OLD_PROBE_HOST:$OLD_PROBE_PORT/healthz" 2>/dev/null || true)"
+  if [[ "$OLD_HEALTH" == "1" ]]; then ONEBOT_WAS_CONNECTED=true
+  elif [[ -z "$OLD_HEALTH" ]]; then ONEBOT_STATUS_UNKNOWN=true
+  fi
+fi
+
 # 从这里到健康检查通过是"服务可能停着、代码可能半拷贝"的窗口：先落标记。
 # 即使服务原本是 stopped，也必须标记：SIGKILL/掉电后下一次启动要能发现半更新。
 mark_deploy_in_progress
@@ -679,17 +735,8 @@ if [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)" != y
     printf '警告：启用 linger 失败（sudo 不可用或被拒绝）；本次部署不受影响，但当前登录会话一断开，systemd 就会连同用户管理器一起停掉服务（机器人掉线），服务下次开机也不会自启。\n请在服务账号的交互终端执行一次：sudo loginctl enable-linger %s（执行后立即生效，之后退出终端服务不受影响）\n' "$USER" >&2
   fi
 fi
-# 健康检查要拼 URL，IPv6 字面量必须加方括号（http://::1:3210 不是合法 URL，fetch 会直接 reject，
-# 于是 90 次探测全失败 → 回滚 → "这类机器每次更新都回滚"）。'::1' 是配置层明确支持的监听地址，
-# 别的 IPv6 字面量同理；只有已带方括号的才原样用。
-case "$HOST" in
-  0.0.0.0) HEALTH_HOST=127.0.0.1 ;;
-  ::|\[::\]) HEALTH_HOST='[::1]' ;;
-  \[*\]) HEALTH_HOST="$HOST" ;;
-  *:*) HEALTH_HOST="[$HOST]" ;;
-  *) HEALTH_HOST="$HOST" ;;
-esac
 HEALTHY=false
+ONEBOT_READY=false
 # 90 秒窗口：慢机器冷启动（大库迁移、慢磁盘）可能超过旧版 50×0.2s≈10-20 秒，
 # 被误判失败会触发回滚，形成"每次更新都回滚"的怪圈；deploy-all 对同服务给的是
 # 30-90 秒，这里对齐同一量级。
@@ -697,15 +744,43 @@ HEALTH_DEADLINE=$((SECONDS + 90))
 for _ in {1..90}; do
   # 单次 fetch 必须有硬超时：服务接受连接但不响应时，undici 默认可能拖几百秒，
   # 90 次循环就不再是 90 秒窗口，更新 unit 会先被杀掉、回滚也跑不到。
-  if "$NODE_BIN" -e 'fetch(process.argv[1], { signal: AbortSignal.timeout(2000) }).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))' \
-      "http://$HEALTH_HOST:$PORT/healthz"; then
+  # 同时读 onebotConnected：控制台起来 ≠ OneBot 已就绪，升级前在线过的必须恢复连接。
+  BODY="$("$NODE_BIN" -e '
+    fetch(process.argv[1], { signal: AbortSignal.timeout(2000) })
+      .then(async (r) => {
+        if (!r.ok) process.exit(1);
+        const body = await r.json().catch(() => null);
+        // 必须是本应用的 healthz 结构：HTML 200 / {} / 其它服务的 200 不能当成"部署成功"。
+        if (!body || body.ok !== true || body.name !== "qq-agent-plus") process.exit(1);
+        process.stdout.write(JSON.stringify({ connected: body.onebotConnected === true }));
+      })
+      .catch(() => {});
+  ' "http://$HEALTH_HOST:$PORT/healthz" 2>/dev/null || true)"
+  if [[ -n "$BODY" ]]; then
     HEALTHY=true
-    break
+    if [[ "$BODY" == *'"connected":true'* ]]; then ONEBOT_READY=true; fi
+    if [[ "$ONEBOT_WAS_CONNECTED" != true || "$ONEBOT_READY" == true ]]; then
+      break
+    fi
   fi
   (( SECONDS < HEALTH_DEADLINE )) || break
   sleep 1
 done
 [[ "$HEALTHY" == true ]] || { printf 'Service health check failed\n' >&2; rollback_deployment; exit 1; }
+if [[ "$ONEBOT_WAS_CONNECTED" == true && "$ONEBOT_READY" != true ]]; then
+  printf 'OneBot was connected before the upgrade but did not reconnect; rolling back.\n' >&2
+  rollback_deployment
+  exit 1
+fi
+if [[ "$ONEBOT_WAS_CONNECTED" == true ]]; then
+  printf 'Service healthy: console up, OneBot reconnected.\n'
+elif [[ "$ONEBOT_STATUS_UNKNOWN" == true ]]; then
+  printf 'Service healthy: console up; previous OneBot state was unknown (old probe failed or the listen address changed). Verify the QQ connection.\n'
+elif [[ "$WAS_ACTIVE" == true ]]; then
+  printf 'Service healthy: console up; OneBot was offline before this deploy and is still offline.\n'
+else
+  printf 'Service healthy: console up; OneBot not connected yet (first install: finish QR login).\n'
+fi
 trap - ERR INT TERM HUP
 clear_deploy_marker
 # 每份快照是整个安装目录（含 node_modules），而自动更新会无人值守地反复部署：

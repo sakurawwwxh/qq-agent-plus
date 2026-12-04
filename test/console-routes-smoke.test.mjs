@@ -141,6 +141,12 @@ test('拆出的六个域接口 smoke', async (t) => {
   });
 
   await t.test('M2/M3 拆分域的只读接口 smoke', async (t2) => m2m3Smoke(t2, request));
+
+  await t.test('管理员早报手动试跑：没有 confirm 时返回 409', async () => {
+    const res = await request('POST', '/api/admin-briefing/run', {});
+    assert.equal(res.status, 409);
+    assert.match(String(res.body.error || ''), /确认/);
+  });
 });
 
 async function m2m3Smoke(t, request) {

@@ -323,12 +323,13 @@ The console is reachable at `http://HOST:PORT`; the token is obtained with
 credentials are not returned by `/api/config`. On an untrusted network, TLS must
 be terminated in front of the service. Plain HTTP on the LAN is not encrypted.
 `/healthz` returns liveness plus the deployed version and the OneBot connection
-state. API endpoints accept
-`x-console-token`. The `?token=` query parameter is accepted **only by `/api/events`** (the SSE
-endpoint, which cannot set request headers); every other route takes the token via cookie or the
-`x-console-token` header — script callers (e.g. `ops.js`) use the header. Treat any `?token=` URL
-as a full credential: use it only for the auto-login shortcut, never paste it elsewhere, and never
-over plain HTTP to a host you do not control.
+state. API endpoints accept `x-console-token`; the SSE endpoint uses the login
+cookie (EventSource sends it automatically). Query-string tokens are rejected on
+every route. Browser auto-login links use the URL fragment (`#token=...`), which
+the page POSTs to `/api/login` and clears from the address bar immediately; the
+fragment is never sent to the server in the request. Treat such a link as a full
+credential: use it only for the auto-login shortcut, never paste it elsewhere, and
+never over plain HTTP to a host you do not control.
 
 The top selector changes observe/active mode. Observe stores messages but makes
 no automatic model calls and blocks text, stickers, pokes and test sends.

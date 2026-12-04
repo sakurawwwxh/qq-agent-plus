@@ -165,8 +165,8 @@ printf '① 打开控制台\n'
 printf '   推荐：在你自己的电脑上建 SSH 隧道（不用下载项目）：\n'
 printf '     ssh -N -L %s:127.0.0.1:%s -L %s:127.0.0.1:%s -L %s:127.0.0.1:%s <你的登录用户>@<服务器公网IP>\n' \
   "$CONSOLE_PORT" "$CONSOLE_PORT" "$SNOWLUMA_PORT" "$SNOWLUMA_PORT" "$NOVNC_PORT" "$NOVNC_PORT"
-printf '   然后打开（链接已带登录令牌）：http://127.0.0.1:%s/?token=%s\n' "$CONSOLE_PORT" "$CONSOLE_TOKEN"
-printf '   只有当你已经在云安全组放行 %s 时，才能直接打开：%s/?token=%s\n' \
+printf '   然后打开（链接已带登录令牌）：http://127.0.0.1:%s/#token=%s\n' "$CONSOLE_PORT" "$CONSOLE_TOKEN"
+printf '   只有当你已经在云安全组放行 %s 时，才能直接打开：%s/#token=%s\n' \
   "$CONSOLE_PORT" "$CONSOLE_URL" "$CONSOLE_TOKEN"
 printf '   也可以只下载一个连接脚本（Windows / macOS / Linux 都有，不用克隆项目）：\n'
 printf '     Windows:  scp <你的登录用户>@<服务器公网IP>:%s/app/console-tunnel.bat .  然后双击\n' "$ROOT_GUESS"

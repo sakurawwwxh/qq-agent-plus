@@ -322,6 +322,14 @@ export class LifeFeedManager {
       this.#schedule(60000);
       return;
     }
+    // 手动觅食已经把 nextForageAt 推后了：旧定时器到点不能再抓一次，
+    // 否则每次点「觅食」都会额外多一轮外发请求（2026-11-29 盲审）。
+    const now = this.now();
+    const due = Number(this.state.nextForageAt) || 0;
+    if (due > now) {
+      this.#schedule(due - now);
+      return;
+    }
     await this.#runForage({ reason: 'schedule' });
     if (!this.started) return;
     const next = Number(this.state.nextForageAt) || (this.now() + this.#intervalMs(cfg));
@@ -357,6 +365,10 @@ export class LifeFeedManager {
     } else if (!this.state.nextForageAt) {
       // 第一次开启：1 分钟后先跑一次，让用户很快看到队列；之后按 interval。
       this.state.nextForageAt = this.now() + 60_000;
+      this.#save();
+    } else if (Number(this.state.nextForageAt) - this.now() > this.#intervalMs(cfg) * 2) {
+      // 状态被手改成远期/系统时钟大幅回拨：夹回正常间隔，避免 #tick 一直"还没到点"永久停摆。
+      this.state.nextForageAt = this.now() + this.#intervalMs(cfg);
       this.#save();
     }
     this.started = true;

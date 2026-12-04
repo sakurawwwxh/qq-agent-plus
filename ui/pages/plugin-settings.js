@@ -128,6 +128,9 @@ function settingsFormHtml(data) {
     </div>` : '';
   // 崩溃/超时留下的 unknown 写操作：必须人工核对。确认未执行才退批准与当天配额。
   const unknownOps = Array.isArray(data.writeOps) ? data.writeOps : [];
+  const archiveWarning = data.archiveError
+    ? `<div class="plugin-note">待核对归档读取失败：${esc(String(data.archiveError).slice(0, 160))}（当前账本里的记录仍可核对）</div>`
+    : '';
   const opsHtml = unknownOps.length ? `
     <div class="pd-settings-group">
       <div class="pd-settings-group-title">待核对写操作（结果未知，不会自动重试）</div>
@@ -142,10 +145,10 @@ function settingsFormHtml(data) {
         </span>
       </div>`).join('')}
     </div>` : '';
-  if (!groupsHtml && !approvalHtml && !pendingHtml && !writesHtml && !opsHtml) {
+  if (!groupsHtml && !approvalHtml && !pendingHtml && !writesHtml && !opsHtml && !archiveWarning) {
     return '<div class="plugin-note">这个插件没有需要填写的设置。</div>';
   }
-  return `${secretError}${loginBadge}${groupsHtml}${pendingHtml}${opsHtml}${approvalHtml}${writesHtml}
+  return `${secretError}${loginBadge}${archiveWarning}${groupsHtml}${pendingHtml}${opsHtml}${approvalHtml}${writesHtml}
     <div class="pd-settings-actions">
       <button type="button" class="btn btn-primary btn-small" data-pd-settings-save="${esc(data.id)}">保存设置</button>
       <button type="button" class="btn btn-small" data-pd-probe="${esc(data.id)}">检测登录</button>

@@ -26,6 +26,16 @@ describe('ChatStore', () => {
     assert.deepEqual(store.recent('group:1', { limit: 1, offset: 1 }).map((m) => m.mid), ['1']);
   });
 
+  it('media 列坏 JSON 只丢附件，不阻断会话读取', (t) => {
+    const { store } = fixture(t);
+    const m = append(store, 'bad-media');
+    store.db.prepare('UPDATE messages SET media = ? WHERE id = ?').run('{not json', m.id);
+    const hit = store.recent('group:1', { limit: 10 }).find((x) => x.mid === 'bad-media');
+    assert.ok(hit, '坏 media 不能让整条会话读不出来');
+    assert.deepEqual(hit.media, []);
+    assert.equal(store.findByMid('group:1', 'bad-media')?.media.length, 0);
+  });
+
   it('maintain() 能截断 WAL 并刷新查询计划统计', (t) => {
     const { store } = fixture(t);
     append(store, 1);
@@ -190,6 +200,37 @@ describe('ChatStore', () => {
     assert.equal(two.remaining, 0);
     assert.equal(store.findByMid('group:9', message.mid).state, 'acked');
     assert.equal(store.getChatMeta('group:9').held, 0);
+  });
+
+  it('同 run 多段核对顺序不影响汇总结果，失败分段保留', (t) => {
+    const { store } = fixture(t);
+    const runCase = (chatKey) => {
+      store.appendIncoming(chatKey, { mid: Number(chatKey.split(':')[1]), ts: Date.now(), senderId: '42', text: chatKey });
+      const lease = store.claimUnread(chatKey);
+      const one = store.beginSend(chatKey, lease.id, { type: 'text', text: 'one' });
+      const two = store.beginSend(chatKey, lease.id, { type: 'text', text: 'two' });
+      store.finishSend(one, { error: 'response lost' });
+      store.finishSend(two, { error: 'response lost' });
+      store.failLease(lease.id, 'Delivery uncertain; batch held for operator review');
+      return { lease, one, two };
+    };
+
+    const a = runCase('group:21');
+    assert.equal(store.reconcileUnknownOperation(a.one, 'sent').remaining, 1);
+    const aLast = store.reconcileUnknownOperation(a.two, 'failed');
+    assert.equal(aLast.remaining, 0);
+    assert.equal(aLast.allSent, false, '一段失败时整份不能记成 sent');
+    assert.deepEqual(aLast.failedSegments, ['two']);
+    assert.equal(store.db.prepare('SELECT state FROM outbox WHERE id=?').get(a.two).state, 'reconciled_failed',
+      '失败分段要保留，补发时要知道是哪一段');
+
+    // 反向顺序：先核对未发段、再核对已发段，最终也必须是失败，而不是 sent。
+    const b = runCase('group:22');
+    assert.equal(store.reconcileUnknownOperation(b.two, 'failed').remaining, 1);
+    const bLast = store.reconcileUnknownOperation(b.one, 'sent');
+    assert.equal(bLast.remaining, 0);
+    assert.equal(bLast.allSent, false, '顺序反过来也不能变成 sent');
+    assert.deepEqual(bLast.failedSegments, ['two']);
   });
 
   it('reconcile 不允许把仍在发送的 sending 行提前改成终态', (t) => {

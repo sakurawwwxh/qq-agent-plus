@@ -243,3 +243,25 @@ test('启动重排：旧 accepted 账本也不能把已删人物补回白名单'
   await f.manager.reindex();
   assert.deepEqual(f.whitelisted, [], '墓碑存在时启动/重排同步必须跳过');
 });
+
+test('协议端明确拒绝（HTTP 4xx / outcome=failed）要按 failed 收口，不误标成结果未知', async (t) => {
+  const f = await fixture(t, {
+    onCall: async (action) => {
+      if (action === 'set_friend_add_request') {
+        throw Object.assign(new Error('OneBot set_friend_add_request HTTP 401'), {
+          outcome: 'failed', httpStatus: 401
+        });
+      }
+    }
+  });
+  seedPerson(f.manager);
+  const request = await seedRequest(f.manager);
+  const result = await f.manager.decideIncomingFriendRequest(
+    request.request.id,
+    'approve',
+    { decidedBy: '900001' }
+  );
+  assert.equal(result.execution, 'failed', '4xx 是确定没送达，不该让管理员去 QQ 里核对');
+  assert.equal(result.request.status, 'failed');
+  assert.deepEqual(f.whitelisted, [], '没成功就不能加白');
+});

@@ -65,7 +65,7 @@ for /f "usebackq delims=" %%t in (`ssh %SSH_READ% %SRV% "%REMOTE_CMD%"`) do >>"%
 endlocal
 if exist "%TOKEN_FILE%" set /p TOKEN=<"%TOKEN_FILE%"
 del "%TOKEN_FILE%" >nul 2>&1
-if "%TOKEN%"=="" (set "URL=http://127.0.0.1:%CONSOLE_PORT%/") else (set "URL=http://127.0.0.1:%CONSOLE_PORT%/?token=%TOKEN%")
+if "%TOKEN%"=="" (set "URL=http://127.0.0.1:%CONSOLE_PORT%/") else (set "URL=http://127.0.0.1:%CONSOLE_PORT%/#token=%TOKEN%")
 
 where ssh >nul 2>&1 || goto nossh
 

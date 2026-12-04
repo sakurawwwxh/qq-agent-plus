@@ -649,8 +649,14 @@ export class IdentityPilotManager {
             : '已拒绝好友请求。'
       };
     } catch (error) {
-      const definiteFailure = /OneBot set_friend_add_request 失败: retcode=/i
-        .test(String(error?.message ?? error));
+      // "确定没送达"不止一种形态：协议端 retcode 失败、HTTP 4xx（OneBotActionError 带 outcome=failed）、
+      // 连接被拒/域名解析失败都是可以安全重来的；只有超时/5xx 才算结果未知。以前只认 retcode 文案，
+      // 4xx 和 ECONNREFUSED 会被误标成 held_unknown，既误导管理员、又长期挡住该用户的好友候选
+      // （2026-11-29 盲审）。
+      const evidence = `${String(error?.message ?? error)} ${error?.cause?.code || ''} ${error?.cause?.message || ''}`;
+      const definiteFailure = error?.outcome === 'failed'
+        || (Number(error?.httpStatus) >= 400 && Number(error?.httpStatus) < 500)
+        || /retcode=|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH/i.test(evidence);
       const completed = this.identityStore.completeIncomingFriendRequestDecision(
         request.id,
         request.actionAttemptId,

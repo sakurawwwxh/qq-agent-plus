@@ -81,7 +81,12 @@ function makeDataDir({ withDb = true, withUpdaterState = false, withMarker = fal
   return dir;
 }
 
-const okFetch = async () => ({ ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0 }) });
+const okFetch = async (url) => {
+  const body = String(url).includes('/healthz')
+    ? { ok: true, name: 'qq-agent-plus', version: '1.0.1', onebotConnected: true }
+    : { status: 'ok', retcode: 0, data: { online: true, good: true } };
+  return { ok: true, status: 200, json: async () => body };
+};
 const badFetch = async () => { throw new Error('ECONNREFUSED'); };
 const okStatfs = () => ({ bavail: 100, bsize: 1024 * 1024 * 1024 });          // 100GB
 const lowStatfs = () => ({ bavail: 0.2, bsize: 1024 * 1024 * 1024 });          // 0.2GB
@@ -189,12 +194,200 @@ test('全绿：控件/OneBot/水位/磁盘/完整性都过 → healthy，退出�
   assert.equal(r.checks.find((c) => c.name === 'sqlite-integrity').ok, true);
 });
 
+test('控制台 /healthz 返回 HTML 200 / 空对象 也要报红', async () => {
+  for (const body of ['<html>not the app</html>', '{}', JSON.stringify({ ok: true })]) {
+    const dir = makeDataDir();
+    const fetchImpl = async (url) => String(url).includes('/healthz')
+      ? { ok: true, status: 200, text: async () => body }
+      : { ok: true, status: 200, text: async () => JSON.stringify({ status: 'ok', retcode: 0, data: { online: true, good: true } }) };
+    const r = await runHealthCheck({ dataDir: dir, fetchImpl, statfs: okStatfs, notify: null });
+    const item = r.checks.find((c) => c.name === 'console-healthz');
+    assert.equal(item.ok, false, `响应 ${body} 不能算健康`);
+    assert.equal(r.healthy, false);
+  }
+});
+
+test('OneBot 明确离线（get_status 顶层 ok 但 data.online=false）→ 必须报红', async () => {
+  const dir = makeDataDir();
+  const offlineFetch = async (url) => {
+    const body = String(url).includes('/get_status')
+      ? { status: 'ok', retcode: 0, data: { online: false, good: false } }
+      : { ok: true };
+    return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+  };
+  const r = await runHealthCheck({ dataDir: dir, fetchImpl: offlineFetch, statfs: okStatfs, notify: null });
+  const item = r.checks.find((c) => c.name === 'onebot-status');
+  assert.equal(item.ok, false, '协议端明确离线不能报通过');
+  assert.match(item.detail, /online=false|good=false/);
+  assert.equal(r.healthy, false);
+});
+
 test('控制台不可达 → 该项失败、healthy=false、退出码 1', async () => {
   const dir = makeDataDir();
   const r = await runHealthCheck({ dataDir: dir, fetchImpl: badFetch, statfs: okStatfs, notify: null });
   assert.equal(r.healthy, false);
   assert.equal(r.code, 1);
   assert.match(r.checks.find((c) => c.name === 'console-healthz').detail, /ECONNREFUSED/);
+});
+
+test('控制台绑具体网卡时按该地址探测 /healthz（固定 127.0.0.1 会永远误报）', async () => {
+  const dir = makeDataDir();
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ server: { host: '192.168.1.10' } }));
+  const urls = [];
+  const fetchImpl = async (url) => {
+    urls.push(String(url));
+    return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0 }) };
+  };
+  await runHealthCheck({ dataDir: dir, consolePort: 4321, fetchImpl, statfs: okStatfs, notify: null });
+  assert.ok(urls.includes('http://192.168.1.10:4321/healthz'), JSON.stringify(urls));
+  assert.equal(urls.some((url) => url.includes('127.0.0.1:4321')), false);
+});
+
+test('health.json 写不进去时连击仍能累计并告警（磁盘满不能把告警通道一起弄哑）', async () => {
+  const dir = makeDataDir();
+  const notified = [];
+  // 关键前提：文件存在且已是旧的 count=1。只有"文件不存在"时才用内存兜底的话，
+  // 磁盘满场景会每轮读回旧 count，永远到不了阈值（2026-11-29 复审）。
+  fs.writeFileSync(path.join(dir, 'health.json'), JSON.stringify({
+    streaks: { 'console-healthz': { count: 1, lastDetail: 'old' } }, lastRunAt: 1
+  }));
+  const realWrite = fs.writeFileSync;
+  fs.writeFileSync = function patched(target, ...rest) {
+    if (String(target).includes('health.json')) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    return realWrite.call(fs, target, ...rest);
+  };
+  try {
+    for (let i = 0; i < 3; i += 1) {
+      await runHealthCheck({
+        dataDir: dir, fetchImpl: badFetch, statfs: okStatfs,
+        notify: async (text) => { notified.push(text); }
+      });
+    }
+  } finally { fs.writeFileSync = realWrite; }
+  assert.ok(notified.some((text) => /健康告警/.test(text)), '写失败也要能累计到阈值并告警');
+});
+
+test('health.json 写失败当轮就是独立失败并立即告警（systemd 新进程不靠内存连击）', async () => {
+  const dir = makeDataDir();
+  const notified = [];
+  const realWrite = fs.writeFileSync;
+  fs.writeFileSync = function patched(target, ...rest) {
+    if (String(target).includes('health.json')) throw Object.assign(new Error('read-only fs'), { code: 'EROFS' });
+    return realWrite.call(fs, target, ...rest);
+  };
+  try {
+    const r = await runHealthCheck({
+      dataDir: dir, fetchImpl: okFetch, statfs: okStatfs,
+      notify: async (text) => { notified.push(text); }
+    });
+    assert.equal(r.healthy, false);
+    assert.equal(r.code, 1);
+    const stateCheck = r.checks.find((c) => c.name === 'health-state');
+    assert.equal(stateCheck?.ok, false, '写盘失败要成为独立巡检项');
+    assert.match(String(stateCheck.detail), /health\.json 写入失败/);
+    assert.ok(notified.some((text) => /巡检状态写入失败/.test(text)), '当轮就要尝试告警');
+  } finally { fs.writeFileSync = realWrite; }
+});
+
+test('systemd 定时器：未启用/未运行/上次失败都要报红，未触发只提示', async (t) => {
+  const dataDir = makeDataDir({});
+  const unitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-health-units-live-'));
+  t.after(() => {
+    fs.rmSync(unitDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const timers = ['qq-agent-backup.timer', 'qq-agent-backup-drill.timer', 'process-guard.timer', 'qq-agent-health.timer', 'qq-agent-audit-prune.timer'];
+  for (const name of timers) fs.writeFileSync(path.join(unitDir, name), '');
+  const systemctl = (args) => {
+    const unit = args[2];
+    if (unit.endsWith('.timer')) {
+      const disabled = unit === 'process-guard.timer';
+      const inactive = unit === 'qq-agent-health.timer';
+      const never = unit === 'qq-agent-audit-prune.timer';
+      return {
+        status: 0,
+        stdout: [
+          `UnitFileState=${disabled ? 'disabled' : 'enabled'}`,
+          `ActiveState=${inactive ? 'inactive' : 'active'}`,
+          `LastTriggerUSec=${never ? 'n/a' : 'Sun 2026-11-30 01:00:00 CST'}`
+        ].join('\n')
+      };
+    }
+    return {
+      status: 0,
+      stdout: [
+        `Result=${unit === 'qq-agent-backup-drill.service' ? 'exit-code' : 'success'}`,
+        `ExecMainStatus=${unit === 'qq-agent-backup-drill.service' ? '1' : '0'}`
+      ].join('\n')
+    };
+  };
+  const r = await runHealthCheck({
+    dataDir, fetchImpl: okFetch, statfs: okStatfs, notify: null,
+    systemdDir: unitDir, systemctl, containerRuntime: false, persist: false, integrityCheck: false
+  });
+  const item = r.checks.find((c) => c.name === 'systemd-timers');
+  assert.equal(item.ok, false);
+  assert.match(String(item.detail), /process-guard\.timer 未持久启用/);
+  assert.match(String(item.detail), /qq-agent-health\.timer 未运行/);
+  assert.match(String(item.detail), /qq-agent-backup-drill\.service 上次结果 exit-code/);
+  assert.match(String(item.detail), /qq-agent-audit-prune\.timer 尚未首次触发/);
+});
+
+test('systemd 定时器：enabled-runtime、超期未触发、上次退出码非零都要报红', async (t) => {
+  const dataDir = makeDataDir({});
+  const unitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-health-units-runstate-'));
+  t.after(() => {
+    fs.rmSync(unitDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const timers = ['qq-agent-backup.timer', 'qq-agent-backup-drill.timer', 'process-guard.timer', 'qq-agent-health.timer', 'qq-agent-audit-prune.timer'];
+  for (const name of timers) fs.writeFileSync(path.join(unitDir, name), '');
+  const now = new Date(2026, 11, 1, 12, 0, 0).getTime();
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = (agoMs) => {
+    const d = new Date(now - agoMs);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  };
+  const states = new Map();
+  const reset = () => {
+    for (const name of timers) {
+      states.set(name, { UnitFileState: 'enabled', ActiveState: 'active', LastTriggerUSec: stamp(5 * 60 * 1000) });
+    }
+    states.set('qq-agent-backup.service', { Result: 'success', ExecMainStatus: '0' });
+  };
+  const systemctl = (args) => {
+    const unit = args[2];
+    const info = states.get(unit) || (unit.endsWith('.timer')
+      ? { UnitFileState: 'enabled', ActiveState: 'active', LastTriggerUSec: stamp(5 * 60 * 1000) }
+      : { Result: 'success', ExecMainStatus: '0' });
+    return { status: 0, stdout: Object.entries(info).map(([key, value]) => `${key}=${value}`).join('\n') };
+  };
+  const run = () => runHealthCheck({
+    dataDir, fetchImpl: okFetch, statfs: okStatfs, notify: null, now,
+    systemdDir: unitDir, systemctl, containerRuntime: false, persist: false, integrityCheck: false
+  });
+  const item = async () => (await run()).checks.find((c) => c.name === 'systemd-timers');
+
+  reset();
+  assert.equal((await item()).ok, true, '5 个 timer 都持久启用、运行中、按期触发时应为绿');
+
+  reset();
+  states.set('process-guard.timer', { UnitFileState: 'enabled-runtime', ActiveState: 'active', LastTriggerUSec: stamp(5 * 60 * 1000) });
+  const runtime = await item();
+  assert.equal(runtime.ok, false);
+  assert.match(String(runtime.detail), /process-guard\.timer 未持久启用（enabled-runtime）/);
+
+  reset();
+  states.set('qq-agent-health.timer', { UnitFileState: 'enabled', ActiveState: 'active', LastTriggerUSec: stamp(21 * 60 * 1000) });
+  const stale = await item();
+  assert.equal(stale.ok, false);
+  assert.match(String(stale.detail), /qq-agent-health\.timer 上次触发距今 .*超过应有周期/);
+
+  reset();
+  states.set('qq-agent-backup.service', { Result: 'success', ExecMainStatus: '7' });
+  const exitCode = await item();
+  assert.equal(exitCode.ok, false);
+  assert.match(String(exitCode.detail), /qq-agent-backup\.service 上次退出码 7/);
 });
 
 test('observe 模式跳过出站水位（不发消息不算故障）', async () => {
@@ -563,7 +756,9 @@ test('插件：总开关关着跳过；开着且 manifest 合法为绿；manifes
     fs.mkdirSync(path.join(dir, 'plugins', 'demo'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'plugins', 'demo', 'plugin.json'), JSON.stringify(body));
   };
-  const run = () => runHealthCheck({ dataDir: dir, fetchImpl: okFetch, statfs: okStatfs, notify: null });
+  const run = () => runHealthCheck({
+    dataDir: dir, fetchImpl: okFetch, statfs: okStatfs, notify: null, consoleToken: 'test-token'
+  });
   const itemOf = (result) => result.checks.find((c) => c.name === 'plugins');
 
   writeCfg({ enabled: false });
@@ -680,6 +875,32 @@ test('systemd 定时器漂移：缺 backup-drill 时报红，补齐后转绿（�
   assert.match(String(skipped.detail), /未使用 systemd/);
 });
 
+test('systemd 安装整套定时器缺失：主服务 unit 或部署记录仍能识别出来', async (t) => {
+  const dataDir = makeDataDir({});
+  const unitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-health-units-missing-'));
+  const installDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-health-install-'));
+  t.after(() => {
+    for (const dir of [unitDir, installDir, dataDir]) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const run = (extra) => runHealthCheck({
+    dataDir, fetchImpl: okFetch, statfs: okStatfs, notify: null,
+    systemdDir: unitDir, containerRuntime: false, persist: false, integrityCheck: false,
+    ...extra
+  });
+  // 备份 timer 也缺，但主服务 unit 在：这是 systemd 安装，不能判成手动部署。
+  fs.writeFileSync(path.join(unitDir, 'qq-agent-linux.service'), '');
+  const byUnit = (await run({ service: 'qq-agent-linux.service' })).checks.find((c) => c.name === 'systemd-timers');
+  assert.equal(byUnit.ok, false, '整套定时器缺失必须报红');
+  assert.match(String(byUnit.detail), /qq-agent-backup\.timer/);
+
+  // 没有 unit 文件时，部署记录也能识别。
+  fs.rmSync(path.join(unitDir, 'qq-agent-linux.service'));
+  fs.writeFileSync(path.join(installDir, '.deployment.json'), '{}');
+  const byDeploy = (await run({ installDir })).checks.find((c) => c.name === 'systemd-timers');
+  assert.equal(byDeploy.ok, false, '.deployment.json 存在说明是 systemd 部署');
+  assert.match(String(byDeploy.detail), /缺少/);
+});
+
 test('mcp-isolation：要求隔离却没隔离 → 报红；显式信任的未沙箱只做说明', async () => {
   const dir = makeDataDir({});
   const run = (mcpStatus) => runHealthCheck({
@@ -713,4 +934,27 @@ test('mcp-isolation：要求隔离却没隔离 → 报红；显式信任的未�
   ])).checks.find((c) => c.name === 'mcp-isolation');
   assert.equal(good.ok, true, good.detail);
   assert.match(String(good.detail), /显式未沙箱/);
+});
+
+test('巡检：插件因空控制台令牌且无网络隔离被拒载时要报红', async () => {
+  const dir = makeDataDir({ withDb: false });
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({
+    plugins: {
+      enabled: true,
+      enabledIds: [],
+      requireIsolation: false,
+      networkIsolation: true,
+      requireNetworkIsolation: false
+    }
+  }));
+  const run = (extra) => runHealthCheck({
+    dataDir: dir, fetchImpl: okFetch, statfs: okStatfs, notify: null,
+    isolationProbe: () => ({ net: false }), ...extra
+  });
+  const itemOf = async (extra) => (await run(extra)).checks.find((c) => c.name === 'plugins');
+  const blocked = await itemOf();
+  assert.equal(blocked.ok, false, blocked.detail);
+  assert.match(String(blocked.detail), /server\.token/);
+  const allowed = await itemOf({ consoleToken: 'secret-token' });
+  assert.equal(allowed.ok, true, allowed.detail);
 });

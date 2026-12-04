@@ -183,7 +183,7 @@ import { esc } from './core/dom.js';
       row.className = 'control-key-row';
       row.id = 'experiment-relationship-row';
       row.innerHTML = `
-        <span style="min-width:300px;flex:1">
+        <span>
           <strong>关系状态 / 好感度</strong>
           <small id="experiment-relationship-state">读取中…</small>
           <small>V1 固定 Shadow Mode：只记录 familiarity / affinity / friction 与事件账本，不影响聊天回复。数值仅用于实验观察。</small>

@@ -672,7 +672,17 @@ async function loadChats({ quiet = false } = {}) {
       // 否则用户滚出来的内容会被每 15 秒的轮询刷回去。
       loadChatMessages(state.currentChatKey, { keepView: true });
     }
-  } catch (e) { if (!quiet) console.error(e); }
+  } catch (e) {
+    if (!quiet) console.error(e);
+    // 首次加载失败不能什么都不显示：空白列表看起来像"没有存档"，用户不会想到去重试。
+    if (!state.chats.length) {
+      const box = $('#chat-items');
+      if (box) {
+        box.innerHTML = `<div class="list-head muted">存档读取失败：${esc(e?.message ?? e)} <button type="button" class="btn btn-small" id="chat-list-retry">重试</button></div>`;
+        $('#chat-list-retry')?.addEventListener('click', () => loadChats());
+      }
+    }
+  }
 }
 
 function chatControlIcon(chat) {
@@ -839,8 +849,9 @@ async function openUnknownOperations(chatKey) {
         button.disabled = true;
         await reconcile(ids, button.dataset.unknownBatch);
       } catch (error) {
-        button.disabled = false;
         alert(`批量核对失败：${error.message}`);
+      } finally {
+        button.disabled = false;   // 确认框取消时 reconcile 正常返回，只有 finally 能恢复
       }
     });
   });
@@ -863,8 +874,9 @@ async function openUnknownOperations(chatKey) {
       await reconcile([button.dataset.operationId], button.dataset.unknownResult);
     } catch (error) {
       // 失败时保留弹窗（用户可以再试或关掉），并给出明确反馈
-      button.disabled = false;
       alert(`核对写入失败：${error.message}`);
+    } finally {
+      button.disabled = false;   // 取消确认时 reconcile 正常返回，只有 finally 能恢复
     }
   });
   await load();
@@ -1011,6 +1023,13 @@ async function loadChatMessages(key, { keepView = false, refreshAll = false } = 
     void loadChatDecisionHistory(key);
   } catch (e) {
     if (state.currentChatKey !== key) return;
+    // 后台刷新/轮询失败不能把整个详情换成错误页：换了之后下一次增量刷新找不到表体，
+    // 页面会永久卡在"加载失败"（只能重开）。保留现有 DOM，只提示本次刷新失败。
+    if (keepView || refreshAll) {
+      const status = $('#chat-wake-result');
+      if (status) status.textContent = `自动刷新失败：${e.message}`;
+      return;
+    }
     const box = $('#chat-detail');
     if (box) box.innerHTML = `<div class="empty-hint">加载失败：${esc(e.message)}</div>`;
   }
@@ -1126,6 +1145,8 @@ function renderChatMessages() {
         ? `<button type="button" class="icon-btn" id="chat-runtime-control" title="更改会话运行模式" aria-label="更改会话运行模式">${chatControlIcon(meta).icon}</button>`
         : ''}
       <span class="muted chat-action-result" id="chat-wake-result" role="status"></span>
+      <a class="btn btn-small" href="/api/chats/${esc(key.replace(':', '_'))}/export?format=csv" download>导出 CSV</a>
+      <a class="btn btn-small" href="/api/chats/${esc(key.replace(':', '_'))}/export?format=jsonl" download>导出 JSONL</a>
       <button class="btn btn-small" id="chat-read-btn">全部标为已读</button>
       <button class="btn btn-small" id="chat-retry-btn">重试失败批次</button>
       <button class="btn btn-small" id="chat-resolve-btn">核对未知写入</button>
@@ -1160,8 +1181,11 @@ function renderChatMessages() {
   $('#chat-runtime-control')?.addEventListener('click', () =>
     openChatRuntimeControl(key).catch((error) => alert(error.message)));
   $('#chat-read-btn').addEventListener('click', async () => {
+    if (!await askForConfirmation('把这个会话的全部未读标为已读？这批消息不会再被回复。')) return;
     try {
-      await api(`/api/chats/${key.replace(':', '_')}/mark-read`, { method: 'POST', body: '{}' });
+      await api(`/api/chats/${key.replace(':', '_')}/mark-read`, {
+        method: 'POST', body: JSON.stringify({ confirm: true })
+      });
       loadChats();
       // 保持视图：用户可能已经滚到中间了，别把他弹回顶部
       loadChatMessages(key, { keepView: true });

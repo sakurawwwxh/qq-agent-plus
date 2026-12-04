@@ -51,6 +51,13 @@ test('群游戏接口：chatKey 写错 400、没有局时 404、status 报告开
   assert.equal(status0.body.enabled, true, '开关状态要如实报告');
   assert.deepEqual(status0.body.running, [], '还没有局时列表为空');
 
+  // 群策略表按已入库会话列行：groupGame.chats 存的就是 group:<id>，
+  // 不能把它再拼一次前缀（否则白名单里的群永远显示"未启用"）。
+  app.store.appendIncoming('group:1', { mid: 101, text: 'hi', senderId: '42', senderName: 'member-42' });
+  const policy = await request('/api/group-policy');
+  const policyRow = policy.body.rows.find((item) => item.chatKey === 'group:1');
+  assert.equal(policyRow?.groupGame, true, '白名单里的群要显示群游戏开启');
+
   const bad = await request('/api/group-game/stop', { method: 'POST', body: { chatKey: 'private:1' } });
   assert.equal(bad.status, 400, JSON.stringify(bad));
   assert.match(bad.body.error, /group:/, bad.body.error);

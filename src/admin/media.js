@@ -5,7 +5,7 @@
 // 数据目录里的 config.json/密钥读出去。
 import path from 'node:path';
 import { assertPublicUrlLiteral } from '../llm/safe-fetch.js';
-import { extractMediaFromSegments, segmentsToText } from '../onebot/onebot.js';
+import { extractMediaFromSegments, normalizeMessageSegments, segmentsToText } from '../onebot/onebot.js';
 
 export const MAX_ADMIN_ITEMS = 10;
 export const MAX_ADMIN_TEXT = 4000;
@@ -30,7 +30,7 @@ export function normalizeMessageId(value) {
 
 function segmentsOf(info) {
   const raw = info?.message ?? info?.data?.message ?? info?.data ?? [];
-  return Array.isArray(raw) ? raw : [];
+  return normalizeMessageSegments(raw) || [];
 }
 
 async function freshSegments({ onebot, messageId }) {

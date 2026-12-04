@@ -62,3 +62,26 @@ test('反复卸载只保留最近 1 份 .removed-* 残留', async (t) => {
     .filter((name) => name.startsWith('.removed-demo.'));
   assert.equal(leftover.length, 1, leftover.join(','));
 });
+
+test('备份清理失败不能把卸载变成半截：代码仍移走，后续清理继续，只回传警告', async (t) => {
+  const dir = tempDir(t);
+  await install(dir);
+  fs.mkdirSync(path.join(dir, 'plugins', '.backup-demo.100'), { recursive: true });
+  const original = fs.rmSync;
+  fs.rmSync = (file, ...args) => {
+    if (String(file).includes('.backup-demo.')) {
+      throw Object.assign(new Error('file is locked'), { code: 'EBUSY' });
+    }
+    return original.call(fs, file, ...args);
+  };
+  let result;
+  try {
+    result = uninstallPlugin({ id: 'demo', dataDir: dir, now: () => 4000 });
+  } finally {
+    fs.rmSync = original;
+  }
+  assert.equal(result.ok, true);
+  assert.equal(fs.existsSync(path.join(dir, 'plugins', 'demo')), false, '代码目录仍要移走');
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /删除失败/);
+});

@@ -11,7 +11,7 @@ process.env.QQ_AGENT_DATA_DIR = dataDir;
 process.on('exit', () => { try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch { /* 句柄占用就算了 */ } });
 
 const { parsePluginManifest, V2_CAPABILITIES } = await import('../src/plugins/manifest.js');
-const { readPluginSecrets, writePluginSecrets, pluginSecretStatus, secretFieldKeys } = await import('../src/plugins/secrets.js');
+const { readPluginSecrets, writePluginSecrets, clearPluginSecrets, pluginSecretStatus, secretFieldKeys, snapshotPluginSecrets, restorePluginSecrets } = await import('../src/plugins/secrets.js');
 const { grantApproval, checkApproval, consumeQuota, grantsStatus } = await import('../src/plugins/grants.js');
 const { createCapabilities } = await import('../src/plugins/capabilities.js');
 const { CAP_METHODS } = await import('../src/plugins/protocol.js');
@@ -99,6 +99,48 @@ test('凭据：加密落盘、控制台只看到配置状态、未声明字段�
   // 空值 = 删除
   writePluginSecrets(dataDir, id, { sessdata: '' }, allowed);
   assert.equal(readPluginSecrets(dataDir, id).sessdata, undefined);
+});
+
+test('凭据清理失败要抛错，目标仍在，不能假装卸载清干净', () => {
+  const id = 'vault-clear-fail';
+  const allowed = secretFieldKeys(v2().settings);
+  writePluginSecrets(dataDir, id, { sessdata: 'keep-me' }, allowed);
+  const originalRm = fs.rmSync;
+  fs.rmSync = (file, ...args) => {
+    if (String(file).endsWith(`${id}.json`)) {
+      throw Object.assign(new Error('file is locked'), { code: 'EBUSY' });
+    }
+    return originalRm.call(fs, file, ...args);
+  };
+  try {
+    assert.throws(() => clearPluginSecrets(dataDir, id), /凭据文件删除失败/);
+  } finally {
+    fs.rmSync = originalRm;
+  }
+  assert.equal(readPluginSecrets(dataDir, id).sessdata, 'keep-me', '删除失败时凭据不能被当作已清');
+});
+
+test('凭据快照/恢复：已有文件按字节恢复，首次配置回滚会删掉新文件', () => {
+  const allowed = secretFieldKeys(v2().settings);
+  const existing = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-secret-snap-'));
+  const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-secret-fresh-'));
+  try {
+    writePluginSecrets(existing, 'snap', { sessdata: 'old-cookie' }, allowed);
+    const snap = snapshotPluginSecrets(existing, 'snap');
+    writePluginSecrets(existing, 'snap', { sessdata: 'new-cookie' }, allowed);
+    assert.equal(readPluginSecrets(existing, 'snap').sessdata, 'new-cookie');
+    restorePluginSecrets(existing, 'snap', snap);
+    assert.equal(readPluginSecrets(existing, 'snap').sessdata, 'old-cookie', '普通配置失败要恢复旧凭据');
+
+    const empty = snapshotPluginSecrets(fresh, 'snap');
+    assert.equal(empty.existed, false);
+    writePluginSecrets(fresh, 'snap', { sessdata: 'first-cookie' }, allowed);
+    restorePluginSecrets(fresh, 'snap', empty);
+    assert.equal(fs.existsSync(path.join(fresh, 'plugin-secrets', 'snap.json')), false, '首次配置回滚不能留下新凭据');
+  } finally {
+    fs.rmSync(existing, { recursive: true, force: true });
+    fs.rmSync(fresh, { recursive: true, force: true });
+  }
 });
 
 test('授权：默认拒绝、按次消费、过期失效', () => {

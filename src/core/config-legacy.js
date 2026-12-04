@@ -2612,8 +2612,8 @@ export function reloadConfig() {
  * 关闭 → 群聊查 groupSliderPos（存的就是概率），换算出该群的 tier/randomPercent，
  * 其余字段（各档读取条数、关键词表）沿用全局值。私聊永远跟随全局档位。
  */
-export function storeConfigForChat(chatKey) {
-  const store = getConfig().store || {};
+export function storeConfigForChat(chatKey, cfgNow = null) {
+  const store = (cfgNow || getConfig()).store || {};
   if (store.unifiedTier !== false) return store;
   const [kind, id] = String(chatKey || '').split(':');
   if (kind !== 'group' || !id) return store;
@@ -2628,8 +2628,8 @@ export function storeConfigForChat(chatKey) {
 }
 
 /** 获取某个会话实际生效的对话引擎配置。私聊始终使用全局模式。 */
-export function conversationConfigForChat(chatKey) {
-  const conversation = getConfig().conversation || {};
+export function conversationConfigForChat(chatKey, cfgNow = null) {
+  const conversation = (cfgNow || getConfig()).conversation || {};
   if (conversation.unifiedMode !== false) return conversation;
   const [kind, id] = String(chatKey || '').split(':');
   if (kind !== 'group' || !id) return conversation;

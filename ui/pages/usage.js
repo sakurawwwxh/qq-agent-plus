@@ -301,6 +301,14 @@ function refreshModelPriceCard() {
   if (noteEl) noteEl.textContent = sourceTxt;
 }
 
+/** 保存/删除自定义价后重拉价格表：currentDetail 是后端算的派生值，只改 state.config 不会更新它。 */
+async function refreshModelPrices() {
+  try {
+    const data = await api('/api/model-prices');
+    if (data) state.modelPrices = data;
+  } catch { /* 拉不到就保留旧值，卡片下次轮询再更新 */ }
+}
+
 /** 保存定价弹窗：只写 modelPrices 的一条（键 = 渠道：模型 或 模型）。 */
 async function savePriceDialog() {
   const st = state.priceDialogState;
@@ -343,6 +351,7 @@ async function savePriceDialog() {
     }
     if (result) { result.textContent = `已保存：${key}`; result.className = 'control-result success'; }
     closeDialog($('#price-dialog'));
+    await refreshModelPrices();
     refreshModelPriceCard();
     // 用量页正在看的话，让它重算（价格变了）
     if (state.tab === 'usage') loadUsageView({ force: true });
@@ -358,7 +367,14 @@ async function deletePriceDialog() {
   if (!st?.model) return;
   const vendor = String($('#price-dialog-channel')?.value || '');
   const key = vendor ? `${vendor}：${st.model}` : st.model;
-  const next = { ...((state.config?.api?.modelPrices) || {}) };
+  // 删除也要基于**刚取的现值**：拿页面加载时的旧快照整表替换，会把别的标签页刚加的价删掉
+  //（与记忆页的"提交前重取现值再拼整表"同款，2026-11-29 盲审）。
+  const fresh = await api('/api/config').catch(() => null);
+  if (!fresh) {
+    if (result) { result.textContent = '读取当前价格失败，请重试（避免覆盖别处刚加的价）。'; result.className = 'control-result error'; }
+    return;
+  }
+  const next = { ...((fresh?.api?.modelPrices) || {}) };
   if (!(key in next)) {
     if (result) { result.textContent = `没有找到 ${key} 这条自定义价。`; result.className = 'control-result error'; }
     return;
@@ -377,6 +393,7 @@ async function deletePriceDialog() {
     }
     if (result) { result.textContent = `已删除：${key}`; result.className = 'control-result success'; }
     closeDialog($('#price-dialog'));
+    await refreshModelPrices();
     refreshModelPriceCard();
     if (state.tab === 'usage') loadUsageView({ force: true });
   } catch (error) {
@@ -538,11 +555,24 @@ function openBatchPriceModal() {
   overlay.querySelector('#bp-cancel').addEventListener('click', () => closeModelModal(overlay));
   overlay.querySelector('#bp-save').addEventListener('click', async () => {
     // 保存的就是 edits 本身（输入时已实时同步，不用再扫 DOM）
-    const next = edits;
+    let next = edits;
     try {
       hintEl.textContent = '保存中…';
       // 用 __replace__ 整体替换：普通深合并传对象是删不掉旧键的，
-      // 用户点"清除"某行后保存，旧条目会复活。
+      // 用户点"清除"某行后保存，旧条目会复活。替换前先取现值，把别的标签页刚加的键并回来：
+      // 只删"打开弹窗时存在、这次编辑里被清除"的键，不碰并发新增（2026-11-29 盲审）。
+      const fresh = await api('/api/config').catch(() => null);
+      // 取不到现值就中止：整表替换用旧快照会把别的标签页刚加的价删掉。
+      if (!fresh) {
+        hintEl.textContent = '读取当前价格失败，请重试（避免覆盖别处刚加的价）。';
+        return;
+      }
+      const serverMap = fresh?.api?.modelPrices;
+      if (serverMap && typeof serverMap === 'object' && !Array.isArray(serverMap)) {
+        next = { ...serverMap };
+        for (const key of Object.keys(customMap)) if (!(key in edits)) delete next[key];
+        Object.assign(next, edits);
+      }
       await api('/api/config', {
         method: 'POST',
         body: JSON.stringify({ api: { modelPrices: { __replace__: next } } })
@@ -552,6 +582,7 @@ function openBatchPriceModal() {
       state.config.api = state.config.api || {};
       state.config.api.modelPrices = next;
       closeModelModal(overlay);
+      await refreshModelPrices();
       refreshModelPriceCard();
       $('#provider-action-hint').textContent = `已保存 ${Object.keys(next).length} 个模型的自定义单价。`;
     } catch (e) {
@@ -657,36 +688,44 @@ function renderUsagePage(stats, st, prices) {
 
       <div data-block="days">
         <h3 class="usage-h3">按天</h3>
-        <table class="usage-table clickable" data-table="days">
-          <thead><tr><th>日期</th><th class="r">调用</th><th class="r">输入</th><th class="r">输出</th><th class="r">缓存命中</th><th class="r">命中率</th><th class="r">走势</th><th class="r">成本</th></tr></thead>
-          <tbody></tbody>
-        </table>
+        <div class="table-wrap">
+          <table class="usage-table clickable" data-table="days">
+            <thead><tr><th>日期</th><th class="r">调用</th><th class="r">输入</th><th class="r">输出</th><th class="r">缓存命中</th><th class="r">命中率</th><th class="r">走势</th><th class="r">成本</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
       </div>
 
       <div data-block="chats">
         <h3 class="usage-h3">按会话</h3>
-        <table class="usage-table clickable" data-table="chats">
-          <thead><tr><th>会话</th><th class="r">调用</th><th class="r">输入</th><th class="r">输出</th><th class="r">命中率</th><th class="r">成本</th></tr></thead>
-          <tbody></tbody>
-        </table>
+        <div class="table-wrap">
+          <table class="usage-table clickable" data-table="chats">
+            <thead><tr><th>会话</th><th class="r">调用</th><th class="r">输入</th><th class="r">输出</th><th class="r">命中率</th><th class="r">成本</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
       </div>
 
       <div data-block="models">
         <h3 class="usage-h3">按模型
           <button class="btn btn-small ub-expand" id="models-expand" style="display:none">展开全部</button>
         </h3>
-        <table class="usage-table clickable" data-table="models">
-          <thead><tr><th>模型（渠道：模型 id）</th><th class="r">调用</th><th class="r">输入</th><th class="r">输出</th><th class="r">命中率</th><th class="r">成本</th></tr></thead>
-          <tbody></tbody>
-        </table>
+        <div class="table-wrap">
+          <table class="usage-table clickable" data-table="models">
+            <thead><tr><th>模型（渠道：模型 id）</th><th class="r">调用</th><th class="r">输入</th><th class="r">输出</th><th class="r">命中率</th><th class="r">成本</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
       </div>
 
       <div data-block="features">
         <h3 class="usage-h3">今日按功能</h3>
-        <table class="usage-table" data-table="features">
-          <thead><tr><th>功能</th><th class="r">调用</th><th class="r">Token</th><th class="r">成本</th></tr></thead>
-          <tbody></tbody>
-        </table>
+        <div class="table-wrap">
+          <table class="usage-table" data-table="features">
+            <thead><tr><th>功能</th><th class="r">调用</th><th class="r">Token</th><th class="r">成本</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
       </div>
     </div>`;
 
@@ -1077,13 +1116,14 @@ async function loadUsageView({ force = false } = {}) {
     // 首载失败过的话，错误页里没有 [data-field] 骨架：轮询只改数值会永远停在"加载失败"
     // （切走再回来才自愈）。发现没有骨架就直接走一次强制重建（2026-10-12 审查）。
     if (!$('#usage-page [data-field="runs"]')) return loadUsageView({ force: true });
+    const range = state.usageRange;   // 轮询在途时用户可能切了范围：回来只认同一范围
     try {
       const [stats, st] = await Promise.all([
-        api(`/api/usage/stats?range=${state.usageRange}`),
+        api(`/api/usage/stats?range=${range}`),
         api('/api/status')
       ]);
-      // 用户可能已经切走页签了，那就别动了
-      if (state.tab !== 'usage') return;
+      // 用户可能已经切走页签或换了范围，那就别把旧范围的数据写回去
+      if (state.tab !== 'usage' || state.usageRange !== range) return;
       state.usageStats = stats;
       // ⚠️ 价格不用再请求：启动时已加载进 state.modelPrices（/api/model-prices），
       //    更新时按需拉取即可。曾经这里请求了一个**不存在的** /api/usage/prices，

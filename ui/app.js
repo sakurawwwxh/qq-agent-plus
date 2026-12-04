@@ -767,6 +767,11 @@ async function runStorageCompress() {
   if (out) { out.className = 'control-result muted'; out.textContent = '正在压缩…'; }
   try {
     const result = await api('/api/storage/compress', { method: 'POST', body: '{}' });
+    // 定时压缩正在跑时后端返回 busy：不能显示成"压缩了 0 个"的绿色成功。
+    if (result.busy) {
+      if (out) { out.className = 'control-result muted'; out.textContent = '已有压缩任务在进行，等它跑完再试。'; }
+      return;
+    }
     const saved = Math.max(0, Number(result.bytesBefore) - Number(result.bytesAfter));
     if (out) {
       out.className = 'control-result success';
@@ -1100,18 +1105,36 @@ $('#pause-btn').addEventListener('click', async () => {
   }
 });
 
-// 登录框的 Token 是"正在输入"的（没有已保存的明文可回读）→ 本地明文开关，
-// 免得粘贴/手打的 40 位令牌看不出对不对。
+// 登录框的 Token 是"正在输入"的（没有已保存的明文可回读）→ 本地明文开关，免得粘贴/手打的 40 位令牌看不出对不对。
 bindPeekToggle('console-token-peek', 'console-token');
 
 $('#console-login-form')?.addEventListener('submit', async (event) => {
   event.preventDefault();
-  const response = await fetch('/api/login', {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ token: $('#console-token').value })
-  });
-  if (response.ok) { location.reload(); return; }
-  $('#console-login-error').textContent = 'Token 不正确';
+  const errorEl = $('#console-login-error');
+  const button = event.target.querySelector('button[type="submit"]');
+  const fail = (message) => { if (errorEl) errorEl.textContent = message; };
+  if (button) button.disabled = true;
+  try {
+    const response = await fetch('/api/login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: $('#console-token').value })
+    });
+    if (response.ok) { location.reload(); return; }
+    // 优先用服务端文案：429 的"尝试过于频繁"、5xx 的反代错误与 401 的"Token 不正确"是三种处理方式。
+    let message = 'Token 不正确';
+    if (response.status === 429) message = '尝试过于频繁，请稍后再试';
+    else if (response.status === 403) message = '令牌没有被允许登录控制台，请检查 server.token';
+    else if (response.status >= 500) message = `控制台服务暂时不可用（HTTP ${response.status}），请稍后重试`;
+    try {
+      const data = await response.json();
+      if (data?.error) message = String(data.error);
+    } catch { /* 非 JSON 响应保留默认文案 */ }
+    fail(message);
+  } catch {
+    fail('无法连接控制台服务，请检查网络或服务是否在运行');
+  } finally {
+    if (button) button.disabled = false;
+  }
 });
 
 $('#runtime-mode')?.addEventListener('change', async (event) => {
@@ -1165,6 +1188,7 @@ function connectSSE() {
       messages: data.messages || [],
       triggerKind: data.triggerKind || '',
       triggerReason: data.triggerReason || '',
+      persona: data.persona || '',
       conversationMode: data.conversationMode || 'legacy',
       threadId: data.threadId ?? null,
       threadState: data.threadState ?? null,
@@ -1245,6 +1269,13 @@ function connectSSE() {
     // 只有停在记忆页时才操作 DOM / 刷新列表
     if (state.tab !== 'memory') return;
 
+    // 详情里有未保存的编辑（交接/备注输入框有焦点）时不许整块重绘：
+    // loadMemoryDetail 会先写"加载中"再重建，把用户输入冲掉。整理完成的 SSE 同样要守这条。
+    const detail = $('#memory-detail');
+    const active = document.activeElement;
+    const editing = Boolean(detail && active && detail.contains(active)
+      && (/^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName || '') || active.isContentEditable));
+
     if (phase === 'consolidate-start') {
       const btn = $('#mem-consolidate-btn');
       const status = $('#mem-consolidate-status');
@@ -1256,7 +1287,8 @@ function connectSSE() {
       const status = $('#mem-consolidate-status');
       if (btn) btn.disabled = false;
       if (status) status.textContent = data.note || '整理完成';
-      loadMemoryView();
+      if (editing) renderMemoryList();
+      else loadMemoryView();
     } else if (phase === 'consolidate-error') {
       const btn = $('#mem-consolidate-btn');
       const status = $('#mem-consolidate-status');
@@ -1264,12 +1296,7 @@ function connectSSE() {
       if (status) status.textContent = `整理失败：${data.error || '未知错误'}`;
       renderMemoryList();
     } else {
-      // 用户正在详情里编辑（交接/备注输入框有焦点）时不要整块重绘：SSE 由模型写回触发，
-      // loadMemoryDetail 会先写"加载中"再重建，把未保存的输入冲掉。只刷左侧列表。
-      const detail = $('#memory-detail');
-      const active = document.activeElement;
-      const editing = Boolean(detail && active && detail.contains(active)
-        && (/^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName || '') || active.isContentEditable));
+      // 模型写回的通用刷新：编辑中只刷左侧列表，详情留给用户自己保存/放弃。
       if (editing) renderMemoryList();
       else loadMemoryView();
     }
@@ -1386,7 +1413,9 @@ function connectSSE() {
 // 顶层语句只留"注册/绑定 DOM"这类不读 state 的动作，真要开跑的挪进 init()。
 // 真模块语义下加载整棵 ui/ 的用例（test/ui-real-modules.test.mjs）盯这件事。
 
+let configLoadEpoch = 0; function invalidateConfigLoads() { configLoadEpoch += 1; }
 async function loadSettings() {
+  const epoch = configLoadEpoch;
   let cfg; let tplData; let provData; let visionData; let priceData;
   try {
     [cfg, tplData, provData, visionData, priceData] = await Promise.all([
@@ -1397,12 +1426,11 @@ async function loadSettings() {
       api('/api/model-prices').catch(() => ({ prices: [], current: null }))
     ]);
   } catch (error) {
-    // 配置接口是这一页的根数据，挂掉时整页渲染不了：要**看得见**地说一句，
-    // 而不是留一个未处理的 Promise 拒绝（控制台里静默一片、页面还是上一次的内容）。
-    // 其余四个接口各自带 .catch，所以只有 /api/config 会走到这里（2026-10-08 二轮审查）。
-    setBoxError($('#settings-form'), `<div class="empty-hint">读取配置失败：${esc(error?.message || error)}</div>`);
+    if (epoch !== configLoadEpoch) return; // 旧加载失败也不许盖当前页
+    setBoxError($('#settings-form'), `<div class="empty-hint">读取配置失败：${esc(error?.message || error)}</div>`); // 配置接口挂掉时整页渲染不了，要看得见地说一句
     return;
   }
+  if (epoch !== configLoadEpoch) return; // 旧设置页加载晚回来，不能盖掉取消固化/保存后的新状态
   state.config = cfg;
   // 配置已从服务端重读，页面上任何"未保存"提示都不再成立（切走再回来时尤其明显）。
   state.settingsDirty = false;
@@ -1474,8 +1502,7 @@ async function loadFriendFeaturePageImpl() {
     state.config = cfg;
     syncGraduatedFeatureNavigation(cfg);
     renderFriendFeaturePage(cfg, status);
-    // 三个列表各自把失败显示在自己的框里（各自的 try/catch）：用 allSettled 而不是 all，
-    // 一个接口出错不会把整页（含下面的设置表单与刷新按钮）换成一整块错误信息。
+    // 三个列表各自把失败显示在自己的框里（各自的 try/catch）：用 allSettled 而不是 all，一个接口出错不会把整页（含下面的设置表单与刷新按钮）换成一整块错误信息。
     await Promise.allSettled([
       loadIncomingFriendRequests(status),
       loadFriendProposals(status),
@@ -1549,37 +1576,22 @@ function renderThinkingSeg(id, stops, cur, service, withOn) {
 }
 
 // ── 模型选择/添加/删除 模态框 ──
-/**
- * 关弹窗。先加 `.closing` 播退场（150ms：整层淡出 + 卡片微收 + 糊一下），再摘节点。
- * 为什么需要兜底计时器：`.closing` 只是个"变透明"的类，万一过渡没跑（用户开了"关闭全部动效"、
- * 或者浏览器不支持 `@starting-style` 那套），节点会一直挂在页面上 —— 那是"关不掉的弹窗"，
- * 比没有动画严重得多。所以 220ms 后无条件摘掉，且只摘一次。
- */
+/** 关弹窗：先播退场动画；220ms 兜底摘节点，防止过渡没跑（关掉动效/老浏览器）时弹窗关不掉。 */
 function closeModelModal(overlay) {
   if (!overlay || overlay.dataset.closing === '1') return;
   overlay.dataset.closing = '1';
   overlay.classList.add('closing');
-  const done = () => { if (overlay.isConnected) overlay.remove(); };
+  const done = () => { if (overlay.isConnected) overlay.remove(); const back = overlay._returnFocus; if (back?.isConnected) back.focus({ preventScroll: true }); };
   overlay.addEventListener('transitionend', (e) => { if (e.target === overlay) done(); });
   setTimeout(done, 220);
 }
 
-/**
- * 弹窗外壳。
- * 主体方向判定：body **以 `<div class="model-modal-left"` 开头**才加 .row（横向），
- * 其余一律纵向堆叠。
- * ⚠️ 曾经只要 body 里"包含" model-modal-left 就加 row —— 但复合结构的弹窗
- *    （顶部工具栏 + 中部双栏 + 底部提示，如批量价格编辑、模型添加）需要的是
- *    外层纵向、双栏在 .ma-body 内部横向。误判成 row 后，工具栏与提示文
- *    两个 flex 项把宽度吃光，.ma-body（flex:1, basis 0）被挤成 0 宽，
- *    整个内容区隐形（2026-09-05 批量价格弹窗"空白"事故）。
- */
- 
+/** 弹窗外壳。body 以 `<div class="model-modal-left"` 开头才横排；按“包含”判断会把复合弹窗误判成横排（2026-09-05 空白事故）。 */
 function modelModalShell({ head, body, foot = '', danger = false }) {
   const overlay = document.createElement('div');
   overlay.className = 'model-modal-overlay';
   overlay.innerHTML = `
-    <div class="model-modal ${danger ? 'danger' : ''}">
+    <div class="model-modal ${danger ? 'danger' : ''}" tabindex="-1" role="dialog" aria-modal="true" aria-label="${esc(head)}">
       <div class="model-modal-head">
         <span>${esc(head)}</span>
         <button class="model-modal-close">×</button>
@@ -1587,21 +1599,31 @@ function modelModalShell({ head, body, foot = '', danger = false }) {
       <div class="model-modal-body${/^\s*<div class="model-modal-left"/.test(String(body)) ? ' row' : ''}">${body}</div>
       ${foot ? `<div class="model-modal-foot">${foot}</div>` : ''}
     </div>`;
+  overlay._returnFocus = typeof document.activeElement?.focus === 'function' ? document.activeElement : null;
   document.body.appendChild(overlay);
   overlay.addEventListener('click', (e) => {
     if (e.target === overlay) closeModelModal(overlay);
   });
   overlay.querySelector('.model-modal-close').addEventListener('click', () => closeModelModal(overlay));
+  overlay.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); closeModelModal(overlay); return; }
+    if (e.key !== 'Tab') return;
+    const f = [...overlay.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')]
+      .filter((n) => !n.disabled && n.offsetParent !== null);
+    if (!f.length) return;
+    if (!f.includes(document.activeElement)) { e.preventDefault(); (e.shiftKey ? f[f.length - 1] : f[0]).focus(); return; }
+    if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f[f.length - 1].focus(); }
+    else if (!e.shiftKey && document.activeElement === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
+  });
+  const modal = overlay.querySelector('.model-modal');
+  if (modal && typeof modal.focus === 'function') modal.focus({ preventScroll: true });
   return overlay;
 }
 
 // ── 人设选择/添加 模态框 ──
 
 // ── 标签页切换 ──
-// ⚠️ 必须统一走 switchTab：曾经这里把切换逻辑 inline 复制了一份，
-//    结果漏了 usage 分支 —— 点「用量」页签只切了视图、从不加载内容，
-//    页面永远空白（轮询走的是"只更新数值"路径，骨架从未建立也救不回来）。
-//    两条路径各维护一份必然再次分叉，所以这里只准调 switchTab。
+// ⚠️ 必须统一走 switchTab：曾经这里把切换逻辑 inline 复制了一份，结果漏了 usage 分支 —— 点「用量」页签只切了视图、从不加载内容，页面永远空白（轮询走的是"只更新数值"路径，骨架从未建立也救不回来）。两条路径各维护一份必然再次分叉，所以这里只准调 switchTab。
 $$('.tab').forEach((tab) => {
   tab.addEventListener('click', () => switchTab(tab.dataset.tab));
 });
@@ -1614,8 +1636,7 @@ document.querySelector('[data-pending-badge]')?.addEventListener('click', (event
 
 // ── 启动 ──
 async function init() {
-  // 先在配置就绪之前把轮询跑起来（兜底间隔，见下面 startListPoller 的注释）——
-  // 放到这里而不是模块顶层，是因为模块求值期读 state 会踩 TDZ。
+  // 先在配置就绪之前把轮询跑起来（兜底间隔，见下面 startListPoller 的注释）——放到这里而不是模块顶层，是因为模块求值期读 state 会踩 TDZ。
   startListPoller();
   // 原生 select 的展开列表接管成主题内的 listbox（幂等，一次性委托）
   initSelectMenus();
@@ -1673,26 +1694,26 @@ async function init() {
   $('#price-dialog-cancel')?.addEventListener('click', () => closeDialog($('#price-dialog')));
   $('#price-dialog-billing')?.addEventListener('change', syncPriceDialogBilling);
 
-  // 地址栏带 ?token= 时先自动登录（供快捷方式/脚本免输令牌）；
-  // 成功后清掉地址栏里的明文令牌再重载，避免留在浏览历史里。
+  // 地址栏带 #token= 时先自动登录；片段不会进 HTTP 请求/访问日志。拿到后立即清掉地址栏，
+  // 再 POST /api/login 换 HttpOnly Cookie；登录失败就显示登录框并把原因写回去。
   try {
     const u = new URL(location.href);
-    const t = u.searchParams.get('token');
+    const hash = new URLSearchParams(u.hash.replace(/^#/, ''));
+    const t = hash.get('token') || '';
     if (t) {
+      u.hash = '';
+      history.replaceState(null, '', `${u.pathname}${u.search}`);
       const res = await fetch('/api/login', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ token: t })
       });
       if (res.ok) {
-        // 只把地址栏里的明文令牌抹掉（不重载页面）：重载会让控制台白屏闪一下。
-        // 服务器已在响应里下发 Cookie，抹掉地址栏后继续正常启动即可。
-        u.searchParams.delete('token');
-        history.replaceState(null, '', u.toString());
-        // 兜底：早于这次登录发出的请求可能已经拿到 401 并把登录框弹了出来
-        // （令牌此时已经生效，再让人输一遍没有意义）。api() 侧已经用地址栏令牌
-        // 避免了这条 401，这里只处理其它来源留下的框。
-        const loginDialog = $('#console-login');
-        if (loginDialog?.open) loginDialog.close();
+        // 兜底：早于这次登录发出的请求可能已经拿到 401 并把登录框弹了出来。
+        const dialog = $('#console-login'); if (dialog?.open) dialog.close();
+      } else {
+        const data = await res.json().catch(() => ({}));
+        const err = $('#console-login-error'); if (err) err.textContent = data.error || 'Token 不正确';
+        const dialog = $('#console-login'); if (dialog && !dialog.open) dialog.showModal();
       }
     }
   } catch { /* 自动登录失败就按原流程弹登录框 */ }
@@ -1770,7 +1791,7 @@ else document.addEventListener('DOMContentLoaded', init, { once: true });
 
 export {
   applyAppearance, applyTheme, closeModelModal, currentAppearance, currentThinkingRaw,
-  getAppearancePref, getThemePref, loadFriendFeaturePage,
+  getAppearancePref, getThemePref, invalidateConfigLoads, loadFriendFeaturePage,
   loadIdentityFeaturePage, loadIncidentFeaturePage, loadSettings, modelModalShell, refreshStatus,
   renderBanner, renderControlHub, renderExperimentalSettingsSection, renderLifecycleOverview,
   renderSettings, renderThinkingSeg, setAppearance, switchTab, thinkingStops, updateProgressElapsed

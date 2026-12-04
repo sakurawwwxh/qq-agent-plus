@@ -19,6 +19,8 @@ const { OneBotClient } = await import('../src/onebot/onebot.js');
 const { buildToolDefs, resetPlatformQuotasForTest } = await import('../src/tools/tools-core.js');
 const { faceNameOf, faceIdByName, refreshFaceCatalog, resetFaceCatalogForTest } = await import('../src/onebot/face-catalog.js');
 const { transcribeMessageAudio } = await import('../src/tools/audio-transcribe.js');
+const { todayKey } = await import('../src/core/util.js');
+const { dailySignedDay, dailyTodo, resetDailyMarks } = await import('../src/tools/daily-marks.js');
 const { DEFAULT_CONFIG, setRuntimeConfig } = await import('../src/core/config.js');
 
 const cfg = structuredClone(DEFAULT_CONFIG);
@@ -343,11 +345,85 @@ it('群签到 / 群待办：只进群、参数正确', async () => {
   };
   await tool('group_sign').execute(ctx, {});
   assert.deepEqual(calls.at(-1), ['set_group_sign', { group_id: 433 }]);
+  // 签到去重要落盘：进程重启（部署/自动更新）后当天不能再真签一次
+  const marks = JSON.parse(fs.readFileSync(path.join(dir, 'daily-marks.json'), 'utf8'));
+  assert.equal(marks.signed['group:433'], todayKey());
   await tool('set_group_todo').execute(ctx, { messageId: '#77' });
   assert.deepEqual(calls.at(-1), ['set_group_todo', { group_id: 433, message_id: 77 }]);
 
   const priv = await tool('group_sign').execute({ kind: 'private', chatId: '2', chatKey: 'private:2' }, {});
   assert.equal(priv.isError, true);
+});
+
+it('群签到：先落占位再外发；确定失败释放，未知保留', async () => {
+  const makeCtx = (chatKey, error, counter) => ({
+    kind: 'group', chatId: chatKey.split(':')[1], chatKey,
+    onebot: { call: async () => { counter.calls += 1; throw error; } }
+  });
+  const definite = { calls: 0 };
+  const defCtx = makeCtx('group:435', Object.assign(new Error('connect ECONNREFUSED'), { outcome: 'failed' }), definite);
+  const first = await tool('group_sign').execute(defCtx, {});
+  assert.equal(first.isError, true);
+  assert.equal(dailySignedDay('group:435'), '', '确定没发出去要释放占位');
+  await tool('group_sign').execute(defCtx, {});
+  assert.equal(definite.calls, 2, '释放后允许下一次真正重试');
+
+  const unknown = { calls: 0 };
+  const unkCtx = makeCtx('group:436', Object.assign(new Error('socket timeout'), { outcome: 'unknown' }), unknown);
+  const lost = await tool('group_sign').execute(unkCtx, {});
+  assert.equal(lost.isError, true);
+  assert.equal(dailySignedDay('group:436'), todayKey(), '结果未知要保留占位');
+  const state = JSON.parse(fs.readFileSync(path.join(dir, 'daily-marks.json'), 'utf8'));
+  assert.equal(state.signed['group:436'], todayKey(), '占位必须已落盘（重启后仍生效）');
+  await tool('group_sign').execute(unkCtx, {});
+  assert.equal(unknown.calls, 1, '保留占位后不能再外发一次');
+});
+
+it('群签到/待办：占位落盘失败时绝不外发', async () => {
+  const calls = { count: 0 };
+  const ctx = {
+    kind: 'group', chatId: '437', chatKey: 'group:437',
+    onebot: { call: async () => { calls.count += 1; return {}; } }
+  };
+  const realWrite = fs.writeFileSync;
+  fs.writeFileSync = function patched(target, ...rest) {
+    if (String(target).includes('daily-marks.json')) throw new Error('ENOSPC');
+    return realWrite.call(fs, target, ...rest);
+  };
+  try {
+    const sign = await tool('group_sign').execute(ctx, {});
+    assert.equal(sign.isError, true);
+    assert.equal(calls.count, 0, '占位写不进去不能签到');
+    assert.equal(dailySignedDay('group:437'), '');
+    const todo = await tool('set_group_todo').execute(ctx, { messageId: '#88' });
+    assert.equal(todo.isError, true);
+    assert.equal(calls.count, 0, '占位写不进去不能设群待办');
+    assert.equal(dailyTodo('group:437'), null);
+  } finally {
+    fs.writeFileSync = realWrite;
+  }
+});
+
+it('群签到/待办：去重文件损坏时停止外发并报错', async () => {
+  resetDailyMarks();
+  fs.writeFileSync(path.join(dir, 'daily-marks.json'), '{"day":');
+  const calls = { count: 0 };
+  const ctx = {
+    kind: 'group', chatId: '438', chatKey: 'group:438',
+    onebot: { call: async () => { calls.count += 1; return {}; } }
+  };
+  try {
+    const sign = await tool('group_sign').execute(ctx, {});
+    assert.equal(sign.isError, true);
+    assert.match(String(sign.content), /每日去重状态损坏/);
+    assert.equal(calls.count, 0, '状态损坏不能签到');
+    const todo = await tool('set_group_todo').execute(ctx, { messageId: '#99' });
+    assert.equal(todo.isError, true);
+    assert.match(String(todo.content), /每日去重状态损坏/);
+    assert.equal(calls.count, 0, '状态损坏不能设群待办');
+  } finally {
+    resetDailyMarks();
+  }
 });
 
 it('send_qq_voice：先取角色列表，再带 character 发送（发送走队列）；控制台固定音色后直接用', async () => {

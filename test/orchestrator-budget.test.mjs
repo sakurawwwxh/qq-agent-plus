@@ -74,7 +74,7 @@ test('A1（行为）：「今天别再花钱」期间，恢复后排期与兜底
   // 2026-10-09 给这个循环补 hasLeasedRun 闸门（附带说明注释）后旧窗口 1100 切不到预算那行了 ——
   // 那种情况下继续缩注释去迁就窗口，就是把「断言看得见这段代码」偷换成「代码别写注释」。
   const body = src.slice(src.indexOf('this.retryTimer = setInterval('), src.indexOf('this.retryTimer = setInterval(') + 1700);
-  assert.match(body, /if \(this\.#budgetWouldDrop\(key\)\) continue;/,
+  assert.match(body, /if \(this\.#budgetWouldDrop\(key(?:, tickBudget)?\)\) continue;/,
     '兜底回收循环要逐会话挡（block 与 degrade 的空转都算）；degrade 下提到 @ 的群仍要排');
 
   // 反向对照：预算没超时必须照排一次 —— 否则把 drainBacklogAfterResume 整体改成 no-op，
@@ -83,4 +83,15 @@ test('A1（行为）：「今天别再花钱」期间，恢复后排期与兜底
   okOrch.orch.drainBacklogAfterResume();
   assert.equal(okOrch.scheduled.length, 1,
     '预算未超时要照常排唤醒（否则这条用例只剩"函数什么都不做"也能过）');
+});
+
+test('5 秒回收循环每 tick 只读一次预算；#wake 预判复用已读批次', () => {
+  const src = fs.readFileSync('src/core/orchestrator.js', 'utf8');
+  const at = src.indexOf('this.retryTimer = setInterval(');
+  const loop = src.slice(at, at + 1700);
+  assert.match(loop, /const tickBudget = budgetStatus\(/, '预算状态要在循环外算一次');
+  assert.match(loop, /#budgetWouldDrop\(key, tickBudget\)/, '逐会话判定要复用同一份预算');
+  const between = loop.slice(loop.indexOf('const tickBudget'), loop.indexOf('#budgetWouldDrop(key'));
+  assert.equal((between.match(/todayUsage/g) || []).length, 1, '循环体内不能再逐会话读 todayUsage');
+  assert.match(src, /entries: pendingEntries/, '#wake 预判要复用刚读出的未读批次');
 });
