@@ -590,6 +590,9 @@ test('连续补跑：上一轮已经收到的 B 不能被旧分段账本再补�
     await f.manager.runOnce({ forceUnknown: true });
     assert.deepEqual(batches[1].messages, ['C'], '第二轮只补 C，不能重发已经收到的 B');
     assert.equal(ledger.get('digest', key).state, 'sent');
+    const rows = store.db.prepare('SELECT state,payload FROM outbox WHERE run_id=? ORDER BY rowid').all(begun.id);
+    const bRow = rows.find((row) => JSON.parse(row.payload).text === 'B');
+    assert.equal(bRow?.state, 'reconciled_sent', '已送达的 B 外发行不能被核对成 failed');
   } finally { store.close(); }
 });
 

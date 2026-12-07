@@ -385,11 +385,20 @@ export class GroupDigestManager {
     if (!items.length) return { ok: false, error: '没有待补发的日报分段' };
     if (this.stopped) return { ok: false, error: '群日报已停止' };
     if (!this.effects?.resolve) return { ok: false, error: '账本不可用，无法核对上次未知发送' };
+    // 账本已经确认 sent 的分段，对应的 unknown 外发行是“回执没记上”，核对结果也应是
+    // sent；按 failed 清掉会让控制台审计与实际送达相反。
+    const sentKeys = new Set(Object.entries(existing?.detail?.segmentResults || {})
+      .filter(([key, segment]) => key.startsWith('segment:') && segment?.state === 'sent')
+      .map(([key]) => key));
     let cleared = true;
     for (const op of this.store.listUnknownOperations?.(chatKey, 500) || []) {
       if (String(op.runId || '') !== String(existing.id)) continue;
+      const payload = op.payload && typeof op.payload === 'object' ? op.payload : {};
+      const segmentId = String(payload.segmentId || '');
+      const part = Number.isInteger(payload.part) ? payload.part : 0;
+      const result = segmentId && sentKeys.has(`segment:${segmentId}|${part}`) ? 'sent' : 'failed';
       if (typeof this.store.reconcileUnknownOperation !== 'function'
-        || !this.store.reconcileUnknownOperation(op.id, 'failed')) {
+        || !this.store.reconcileUnknownOperation(op.id, result)) {
         cleared = false;
         break;
       }
