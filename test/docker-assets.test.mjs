@@ -11,9 +11,23 @@ const read = (file) => fs.readFileSync(path.join(root, file), 'utf8').replace(/\
 const dockerfile = read('Dockerfile');
 const dockerignore = read('.dockerignore');
 const compose = read('docker-compose.yml');
+const livingCompose = read('deploy/docker-compose.living-memory-builtin.yml');
 const entrypoint = read('docker/entrypoint.sh');
 const workflow = read('.github/workflows/docker.yml');
 const docs = read('docs/DOCKER.md');
+
+test('长期记忆 compose 模板：只读根下也必须有可写的共享锁目录', () => {
+  assert.match(livingCompose, /read_only: true/);
+  assert.match(livingCompose, /QQ_AGENT_LOCK_DIR: \/locks/);
+  assert.match(livingCompose, /:\/locks/);
+});
+
+test('只读 Docker 部署：文档 docker run 与镜像都为 /locks 提供可写卷', () => {
+  assert.match(dockerfile, /VOLUME \["\/locks"\]/, '镜像要有 /locks 匿名卷，旧 compose 才能直接升级');
+  assert.match(docs, /-v qq-agent-locks:\/locks/, 'docker run 示例要挂锁卷');
+  assert.match(docs, /QQ_AGENT_LOCK_DIR=\/locks/, 'docker run 示例要显式指定锁目录');
+  assert.match(entrypoint, /锁目录不可写/, '入口要明确报锁目录不可写，不能静默吞掉');
+});
 
 test('Dockerfile：固定 Node 22、只装生产依赖、带健康检查与入口', () => {
   assert.match(dockerfile, /^ARG NODE_IMAGE=/m);
@@ -30,7 +44,7 @@ test('Dockerfile：固定 Node 22、只装生产依赖、带健康检查与入�
 });
 
 test('.dockerignore：不把 node_modules、数据、测试与构建上下文垃圾打进镜像', () => {
-  for (const entry of ['node_modules', 'data', 'test', '.git']) {
+  for (const entry of ['node_modules', 'data', 'locks', 'test', '.git']) {
     assert.ok(
       dockerignore.split('\n').map((line) => line.trim()).includes(entry),
       `.dockerignore 缺少 ${entry}`
@@ -68,6 +82,8 @@ test('compose：控制台只绑 127.0.0.1、根文件系统只读、不挂 docke
   assert.match(compose, /read_only: true/);
   assert.match(compose, /no-new-privileges:true/);
   assert.match(compose, /\.\/data:\/data/);
+  assert.match(compose, /\.\/locks:\/locks/);
+  assert.match(compose, /QQ_AGENT_LOCK_DIR: \/locks/);
   assert.match(compose, /QQ_AGENT_ONEBOT_WS_URL: \$\{[^}]+:-ws:\/\/snowluma:3001\}/);
   assert.match(compose, /QQ_AGENT_ONEBOT_HTTP_URL: \$\{[^}]+:-http:\/\/snowluma:3000\}/);
   assert.match(compose, /SNOWLUMA_INTERNAL_URL: \$\{[^}]+:-http:\/\/snowluma:5099\}/);

@@ -175,6 +175,21 @@ test('resolve 的人工审计在后续 failed→planned 重试后仍然保留', 
   } finally { store.close(); }
 });
 
+test('人工确认后允许把 failed 纠正为 sent；patchDetail 不改 state', () => {
+  const store = freshStore();
+  try {
+    const ledger = new EffectLedger(store.db);
+    const begun = ledger.begin({ kind: 'digest', idemKey: 'd:recover' });
+    ledger.settle(begun.id, 'failed', { failedSegments: ['B'] });
+    assert.equal(ledger.patchDetail(begun.id, { failedSegments: [] }), true);
+    assert.equal(ledger.getById(begun.id).state, 'failed');
+    assert.equal(ledger.resolve(begun.id, 'sent', { reason: 'manual-recover' }), true);
+    const row = ledger.getById(begun.id);
+    assert.equal(row.state, 'sent');
+    assert.equal(row.detail.resolvedBy, 'manual');
+  } finally { store.close(); }
+});
+
 test('resolve 的 resolvedBy 可由策略方标记，不被默认 manual 覆盖', () => {
   const store = freshStore();
   try {

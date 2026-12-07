@@ -469,13 +469,14 @@ it('同 run 的并发批次：第一批变 unknown 后，已入队的第二批�
     getGroupInfo: async () => ({ group_name: 'test' }),
     sendText: async () => {
       sends += 1;
-      await new Promise((resolve, reject) => { release = { resolve, reject }; });
+      if (sends === 1) await new Promise((resolve, reject) => { release = { resolve, reject }; });
+      return { message_id: 9000 + sends };
     }
   };
   const sender = new SendQueue({ store, onebot });
   t.after(() => { store.close(); rmDirBestEffort(sub); });
   const p1 = sender.sendTextBatch('group:1', ['one'], { runId: 'run-concurrent' }).catch((e) => e);
-  const p2 = sender.sendTextBatch('group:1', ['two'], { runId: 'run-concurrent' }).catch((e) => e);
+  const p2 = sender.sendTextBatch('group:1', ['two', 'three'], { runId: 'run-concurrent' }).catch((e) => e);
   for (let i = 0; i < 100 && !release; i += 1) await new Promise((r) => setTimeout(r, 5));
   assert.equal(sends, 1, '第一批应先进入发送');
   release.reject(Object.assign(new Error('socket timeout'), { outcome: 'unknown' }));
@@ -483,5 +484,5 @@ it('同 run 的并发批次：第一批变 unknown 后，已入队的第二批�
   assert.ok(r1 instanceof Error, '第一批超时要报错');
   assert.ok(r2 instanceof Error, '第二批不能悄悄发成功');
   assert.match(String(r2.message), /uncertain/i);
-  assert.equal(sends, 1, 'unknown 之后同 run 的第二批必须被拦下');
+  assert.equal(sends, 1, 'unknown 之后同 run 的第二批多条都必须被拦下');
 });

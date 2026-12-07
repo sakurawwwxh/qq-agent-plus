@@ -30,6 +30,7 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       QQ_AGENT_DATA_DIR: /data
+      QQ_AGENT_LOCK_DIR: /locks
       QQ_AGENT_RUNTIME: docker
       QQ_AGENT_RUNTIME_MODE: ${QQ_AGENT_RUNTIME_MODE:-active}
       QQ_AGENT_SERVER_HOST: ${QQ_AGENT_SERVER_HOST:-0.0.0.0}
@@ -54,3 +55,5 @@ services:
       LIVING_MEMORY_VECTOR_SCAN_LIMIT: ${LIVING_MEMORY_VECTOR_SCAN_LIMIT:-20000}
     volumes:
       - ${QQ_AGENT_DATA_HOST_PATH:?set the Agent data directory}:/data
+      # 恢复/启动/维护共用的锁目录；只读根下必须单独挂一个可写目录。
+      - ${QQ_AGENT_LOCK_HOST_PATH:-./locks}:/locks

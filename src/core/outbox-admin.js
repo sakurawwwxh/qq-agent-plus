@@ -9,12 +9,25 @@ function normalizeReason(result, fallback) {
   return result === 'sent' ? '管理员确认已发送' : '管理员确认未发送';
 }
 
+function payloadKey(raw, rowid) {
+  try {
+    const p = JSON.parse(raw || '{}');
+    const segmentId = String(p.segmentId || '').trim();
+    if (segmentId) return `segment:${segmentId}|${Number.isInteger(p.part) ? p.part : 0}`;
+    // 没有业务分段 ID 的普通发送：每次入队是独立分段，不能按文本合并，
+    // 否则两条相同文本的一条失败会被另一条成功覆盖。
+    return `row:${rowid}`;
+  } catch { return `row:${rowid}`; }
+}
+
 function reconcileOne(db, operationId, result, reason) {
   // 只允许核对真正的 unknown：sending 仍在本进程发送队列里，提前改终态会让
   // finishSend 找不到行、hasUncertainEffects 失去证据，最终可能重复发送。
-  const row = db.prepare(`SELECT id, run_id AS runId, chat_key AS chatKey, message_id AS messageId
+  const row = db.prepare(`SELECT rowid, id, run_id AS runId, chat_key AS chatKey, message_id AS messageId, payload
     FROM outbox WHERE id=? AND state='unknown'`).get(String(operationId || ''));
   if (!row) return null;
+  let payload = {};
+  try { payload = JSON.parse(row.payload || '{}'); } catch { payload = {}; }
   db.prepare('UPDATE outbox SET state=?, error=? WHERE id=?').run(
     result === 'sent' ? 'reconciled_sent' : 'reconciled_failed',
     normalizeReason(result, reason),
@@ -22,14 +35,23 @@ function reconcileOne(db, operationId, result, reason) {
   );
   const remaining = Number(db.prepare(`SELECT COUNT(*) AS count FROM outbox
     WHERE run_id=? AND state IN ('sending','unknown')`).get(row.runId).count) || 0;
-  // 同一 run 可能拆成多段：只按“最后一次核对的结果”结算，会让日报结果取决于点击顺序。
-  // 先汇总整个 run 的分段结果，再决定终态；失败分段保留下来供补发。
-  const runRows = db.prepare('SELECT state,payload FROM outbox WHERE run_id=?').all(row.runId);
-  const failedRows = runRows.filter((item) => item.state === 'failed' || item.state === 'reconciled_failed');
+  // 同一 run 可能拆成多段，且一段可能重试多次（旧 failed 行 + 新 reconciled_sent 行）。
+  // 按分段 payload 取最后一次尝试，避免历史失败行把已经补发成功的段判成未发。
+  const runRows = db.prepare('SELECT rowid,state,payload FROM outbox WHERE run_id=? ORDER BY rowid').all(row.runId);
+  const latest = new Map();
+  for (const item of runRows) latest.set(payloadKey(item.payload, item.rowid), item);
+  const failedRows = [...latest.values()].filter((item) => item.state === 'failed' || item.state === 'reconciled_failed');
   const allSent = failedRows.length === 0;
   const failedSegments = failedRows.map((item) => {
     try { return String(JSON.parse(item.payload || '{}')?.text || ''); } catch { return ''; }
   }).filter(Boolean);
+  const segments = [...latest.entries()].map(([key, item]) => {
+    let body = {};
+    try { body = JSON.parse(item.payload || '{}'); } catch { body = {}; }
+    const state = item.state === 'sent' || item.state === 'reconciled_sent' ? 'sent'
+      : item.state === 'failed' || item.state === 'reconciled_failed' ? 'failed' : 'pending';
+    return { key, state, text: String(body.text || '') };
+  });
   if (remaining === 0) {
     // 按 run 释放 held：held 行的 lease_id 记的就是产生它的那个 run（见 failLease）。
     // 此前按 error 文本匹配，而租约过期产生的 held 文本是 'Lease expired or process
@@ -39,12 +61,11 @@ function reconcileOne(db, operationId, result, reason) {
       WHERE chat_key=? AND state='held' AND lease_id=?`).run(row.chatKey, row.runId);
     db.prepare(`UPDATE runs SET state='acked', error=? WHERE id=? AND state='held'`)
       .run('管理员已核对全部未知写入', row.runId);
-    // 已核对的终态行不能长期累积；但失败分段要保留，补发时才能知道具体是哪一段。
+    // 已核对的终态行不能长期累积；但整份还没恢复成功时要保留所有分段结果，
+    // 否则后续核对/补发失去 A 已发、B 未发的依据。
     if (allSent) {
       db.prepare(`DELETE FROM outbox
         WHERE run_id=? AND state IN ('reconciled_sent','reconciled_failed')`).run(row.runId);
-    } else {
-      db.prepare(`DELETE FROM outbox WHERE run_id=? AND state='reconciled_sent'`).run(row.runId);
     }
   }
   return {
@@ -52,6 +73,11 @@ function reconcileOne(db, operationId, result, reason) {
     runId: row.runId,
     chatKey: row.chatKey,
     messageId: row.messageId,
+    payloadText: String(payload?.text || ''),
+    segmentId: String(payload?.segmentId || ''),
+    part: Number.isInteger(payload?.part) ? payload.part : 0,
+    segmentKey: payloadKey(row.payload, row.rowid),
+    segments,
     result,
     remaining,
     allSent,
@@ -59,8 +85,48 @@ function reconcileOne(db, operationId, result, reason) {
   };
 }
 
-export function listUnknownOperations(db, chatKey, limit = 100, {
-  includeSending = false, olderThanMs = 0
+/**
+ * 某个 run 的分段最新状态（按 payload 分段键取最后一次尝试）。
+ * 日报补跑要用它识别“outbox 已确认 sent、但账本 detail 还停在 failed”的段：
+ * 只查 unknown 列表会把这类已送达段当成待补发，重启/结算失败后会重复发送。
+ */
+export function outboxRunStates(db, runId) {
+  const latest = new Map();
+  if (!db || !runId) return latest;
+  const rows = db.prepare('SELECT rowid,state,payload FROM outbox WHERE run_id=? ORDER BY rowid')
+    .all(String(runId));
+  for (const row of rows) {
+    let body = {};
+    try { body = JSON.parse(row.payload || '{}'); } catch { body = {}; }
+    const state = row.state === 'sent' || row.state === 'reconciled_sent' ? 'sent'
+      : row.state === 'failed' || row.state === 'reconciled_failed' ? 'failed' : 'pending';
+    latest.set(payloadKey(row.payload, row.rowid), { state, text: String(body.text || '') });
+  }
+  return latest;
+}
+
+/**
+ * 旧格式 outbox 行没有 segmentId：补发前把生成的 legacy 标识写回原失败行，
+ * 这样后续核对能把它和这次补发尝试一对一关联，而不是按正文误伤同文分段。
+ */
+export function attachLegacyOutboxSegment(db, runId, text, segmentId, part = 0) {
+  if (!runId || !segmentId) return null;
+  const rows = db.prepare(`SELECT rowid,id,payload FROM outbox
+    WHERE run_id=? AND state IN ('failed','reconciled_failed') ORDER BY rowid`).all(String(runId));
+  for (const row of rows) {
+    let payload = null;
+    try { payload = JSON.parse(row.payload || '{}'); } catch { continue; }
+    if (String(payload?.text || '') !== String(text || '') || payload?.segmentId) continue;
+    payload.segmentId = String(segmentId);
+    payload.part = Number.isInteger(part) ? part : 0;
+    const changed = db.prepare('UPDATE outbox SET payload=? WHERE id=?')
+      .run(JSON.stringify(payload), row.id).changes > 0;
+    return changed ? { rowid: Number(row.rowid), id: row.id } : null;
+  }
+  return false;
+}
+
+export function listUnknownOperations(db, chatKey, limit = 100, {  includeSending = false, olderThanMs = 0
 } = {}) {
   // 默认只列真正的 unknown：sending 仍在发送队列里，核对接口会拒绝它，
   // 列给控制台只会得到一排必然 404 的按钮。内部需要"在途证据"时显式 includeSending。

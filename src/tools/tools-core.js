@@ -176,7 +176,8 @@ import { assertPublicUrlLiteral, validateImageUrl } from '../llm/safe-fetch.js';
 import { webSearch } from '../llm/web-search.js';
 import { fetchWebPage } from '../llm/web-page.js';
 import { expandForwardNodes, resolveOneBotImageUrl } from '../onebot/onebot.js';
-import { readForwardMessages, readForwardNodesById, refreshMessageMedia } from '../onebot/forward-reader.js';
+import { readForwardMessages, readForwardNodesById } from '../onebot/forward-reader.js';
+import { currentMessageImageUrls } from './image-candidates.js';
 import { convertGifToStillStrip, convertVideoToFrameStrip, convertStillImageToJpeg, fetchOversizedImageAsJpeg } from './image-downsample.js';
 import { transcribeMessageAudio } from './audio-transcribe.js';
 import { normalizePokeName, resolvePokeTarget } from './poke-target.js';
@@ -531,28 +532,6 @@ function resolveMessageTarget(ctx, { replyToMessageId, atUserId } = {}) {
     }
   }
   return { replyToMessageId: reply, atUserId: at, note: notes.join('；') };
-}
-
-/**
- * 这条消息里"能看的画面"：图片（含 GIF 帧条）与视频（抽帧条）。
- * 返回描述符数组（{kind, url}），由调用方按 kind 选下载方式。最多 4 个。
- */
-async function currentMessageImageUrls(ctx, entry) {
-  const blacklist = getConfig().store?.blacklistKeywords;
-  const media = await refreshMessageMedia({
-    onebot: ctx.onebot, store: ctx.store, chatKey: ctx.chatKey, entry,
-    isBlocked: (text) => matchesBlacklistKeyword(text, blacklist),
-    strictUnverified: Array.isArray(blacklist) && blacklist.length > 0   // 黑名单下截断存档不能当完整依据
-  });
-  const viewable = [];
-  for (const item of media) {
-    if (item?.kind !== 'image' && item?.kind !== 'video') continue;
-    let url = String(item.url || item.file || '').trim();   // 自发图只存 stickerId（Issue #99）
-    if (!url && item.stickerId && typeof ctx.stickers?.findForSend === 'function') try { url = String((await ctx.stickers.findForSend(item.stickerId))?.url || '').trim(); } catch { /* 无图 */ }
-    url = await resolveOneBotImageUrl(ctx.onebot, item.kind, url, ctx.signal);
-    if (url && viewable.push({ kind: item.kind, url }) >= 4) break;
-  }
-  return viewable;
 }
 
 function imageParts(text, dataUrls) {
@@ -2867,14 +2846,25 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           for (const item of viewables) {
             ctx.signal?.throwIfAborted();
             if (item.kind === 'video' && !videoFrames) { skippedVideo += 1; continue; }
-            try {
-              if (item.kind === 'video') {
-                dataUrls.push(await downloadVideoAsFrameStrip(item.url, ctx.signal));
-                videoCount += 1;
-              } else {
-                dataUrls.push(await downloadImageAsDataUrl(item.url, ctx.signal));
-              }
-            } catch (e) { failed.push(String(e?.message ?? e)); }
+            const candidates = Array.isArray(item.urls) ? item.urls : [item.url];
+            let lastError = null;
+            let loaded = false;
+            for (const candidate of candidates) {
+              try {
+                ctx.signal?.throwIfAborted();
+                const url = await resolveOneBotImageUrl(ctx.onebot, item.kind, candidate, ctx.signal);
+                if (!url) continue;
+                if (item.kind === 'video') {
+                  dataUrls.push(await downloadVideoAsFrameStrip(url, ctx.signal));
+                  videoCount += 1;
+                } else {
+                  dataUrls.push(await downloadImageAsDataUrl(url, ctx.signal));
+                }
+                loaded = true;
+                break;
+              } catch (e) { lastError = e; }
+            }
+            if (!loaded && lastError) failed.push(String(lastError?.message ?? lastError));
           }
           if (!dataUrls.length) {
             // 全部被"关掉视频画面"挡下：这不是错误，说清为什么看不到（别再让它换 id 重试）；

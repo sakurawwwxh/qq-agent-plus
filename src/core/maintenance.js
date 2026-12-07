@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { acquireDataDirTransitionLock, dataDirLockDir, dataDirLockKey } from './instance-lock.js';
 
 const DEFAULT_STALE_MS = 6 * 60 * 60 * 1000;
 const TAKEOVER_STALE_MS = 60_000;
@@ -78,16 +79,18 @@ function describe(owner) {
  * 获取维护锁。拿不到时抛 E_MAINTENANCE_BUSY；持有者已退出/超时则自动接管。
  * @returns {{file: string, owner: object, release: () => void}}
  */
-export function acquireMaintenanceLock(dataDir, { kind = 'maintenance', staleMs = DEFAULT_STALE_MS } = {}) {
+export function acquireMaintenanceLock(dataDir, {
+  kind = 'maintenance', staleMs = DEFAULT_STALE_MS, withTransition = false
+} = {}) {
   // 不创建 dataDir：恢复的目标目录可能本来不存在，提前建出来会被 hadPrevious 误判成
   // “有旧数据”，多留一份空的 .pre-restore。只保证父目录在。
   let realDir = path.resolve(dataDir);
   fs.mkdirSync(path.dirname(realDir), { recursive: true });
-  // 锁放在数据目录的**同级**而不是目录内：恢复会把整个数据目录 rename 成 .pre-restore，
-  // 锁跟着搬走就会在恢复中途“消失”，另一个备份可能趁机进来。软链先解析到真实目录，
-  // 保证备份与恢复拿的是同一把锁。
-  try { realDir = fs.realpathSync(realDir); } catch { /* 目录不存在时按原路径 */ }
-  const file = path.join(path.dirname(realDir), `.${path.basename(realDir)}.maintenance.lock`);
+  // 锁放在共享 locks/ 目录：既不随数据目录 rename 走，也让宿主机 ops 与容器内
+  // 应用使用同一把锁（compose 把 ./locks 挂到 /locks）。
+  const lockDir = dataDirLockDir(realDir);
+  fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  const file = path.join(lockDir, `${dataDirLockKey(realDir)}.maintenance.lock`);
   for (let attempt = 0; attempt < 4; attempt += 1) {
     try {
       const fd = fs.openSync(file, 'wx', 0o600);
@@ -101,12 +104,21 @@ export function acquireMaintenanceLock(dataDir, { kind = 'maintenance', staleMs 
       }
       try { fs.closeSync(fd); } catch { /* 已关闭 */ }
       let released = false;
-      return {
+      const lock = {
         file,
         owner,
+        transition: null,
+        // 备份要在启动服务前单独放开交接锁，否则应用启动会等锁等到超时；
+        // release() 再调用一次也会幂等收掉，提前返回的路径不会漏。
+        releaseTransition() {
+          const current = lock.transition;
+          lock.transition = null;
+          try { current?.release(); } catch { /* 忽略 */ }
+        },
         release() {
           if (released) return;
           released = true;
+          lock.releaseTransition();
           try {
             const current = readOwner(file);
             // 只删自己的锁：读不出来/已被接管时不删，交给下次 stale 接管。
@@ -115,6 +127,15 @@ export function acquireMaintenanceLock(dataDir, { kind = 'maintenance', staleMs 
           } catch { /* 删不掉交给下次 stale 接管 */ }
         }
       };
+      if (withTransition) {
+        try {
+          lock.transition = acquireDataDirTransitionLock(realDir);
+        } catch (error) {
+          lock.release();
+          throw error;
+        }
+      }
+      return lock;
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
       const owner = readOwner(file);

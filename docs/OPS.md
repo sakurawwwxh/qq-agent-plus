@@ -143,8 +143,13 @@ systemctl --user show -p MainPID --value qq-agent-linux.service   # 部署前后
   设备文件，本次备份直接失败并提示移除，避免留下"备份成功但 restore/drill 必拒绝"的包。
 - `restore` 停服后会再读一次 `<数据目录>/.server.lock`：仍被活实例占用（自定义服务名、
   容器、WSL 等）就拒绝覆盖并尝试把服务拉回。确认旧进程已退出后再恢复。
-- `restore` 与实例启动共用数据目录外的 `<数据目录>.restore.lock.sqlite`（SQLite 排他事务）：
+- `restore` 与实例启动共用数据目录外的 SQLite 交接锁（默认在 `<数据目录父目录>/locks/`，
+  可用 `QQ_AGENT_LOCK_DIR` 覆盖；Docker compose 挂载 `./locks:/locks`）：
   检查实例锁、替换目录和启动交接都在同一把锁内完成；进程崩溃时由内核释放。
+  锁文件名取自 `locks/.instance-id`（或显式 `QQ_AGENT_INSTANCE_ID`），数据目录被恢复替换后
+  名字不变；标识文件损坏或锁目录不可写时拒绝启动，不会现场换一个随机 ID。
+- 备份在全过程同时持有维护锁和交接锁，启动服务前先释放交接锁；维护锁也放在同一 `locks/`
+  目录，宿主机 ops 与容器内应用因此争用同一把锁。
 - 恢复会清掉归档里的旧 `.server.lock` / `.server.lock.guard.sqlite*`（跨主机恢复不会被上一个 pid/hostname 挡住）。
 
 ## 单实例锁

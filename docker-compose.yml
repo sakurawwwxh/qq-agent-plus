@@ -81,12 +81,16 @@ services:
       - "127.0.0.1:${QQ_AGENT_PORT:-3210}:3210"
     volumes:
       - ./data:/data
+      # 数据/安装锁的共享命名空间：宿主机 ops 默认用 <compose>/locks，
+      # 容器内用 /locks；同一物理目录，restore 与启动才能争用同一把锁。
+      - ./locks:/locks
       # 只读挂载 SnowLuma 的 OneBot 配置：启动时自动同步 accessToken，
       # 避免两边令牌不一致导致 401（SnowLuma 不读 ONEBOT_TOKEN 环境变量）。
       - ./snowluma-data/config:/snowluma-config:ro
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       QQ_AGENT_DATA_DIR: /data
+      QQ_AGENT_LOCK_DIR: /locks
       QQ_AGENT_RUNTIME: docker
       # 仅影响全新配置的首次运行模式；已有配置里用户选的模式不会被覆盖。
       QQ_AGENT_RUNTIME_MODE: ${QQ_AGENT_RUNTIME_MODE:-active}

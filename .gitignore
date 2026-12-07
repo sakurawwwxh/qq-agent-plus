@@ -3,6 +3,9 @@
 # 分享给别人前用 `node scripts/sanitize-release.mjs` 生成干净副本。
 data/
 
+# 实例/恢复/备份共享锁目录（宿主机 ops 与容器共用，不能入库）
+locks/
+
 *.log
 
 # OneBot 协议端是独立服务，不纳入本仓库。

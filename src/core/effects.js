@@ -138,18 +138,27 @@ export class EffectLedger {
   }
 
   /**
-   * 人工核对后改判：只允许 unknown → sent/failed（写 resolvedAt/resolvedBy 便于追责）。
-   * 用于"确实没发出去，想当天重试"或"确认已经发出"的场景；不提供把 sent 改回 planned。
+   * 人工核对后改判：只允许 unknown/failed → sent/failed（写 resolvedAt/resolvedBy 便于追责）。
+   * failed 也允许改判，是因为管理员可能在补发/人工确认后纠正“确定失败”的判断；
+   * 不允许把 sent 改回其它状态。unknown 仍是主要路径。
    */
   resolve(id, state, detail = {}) {
     const next = String(state || '');
     if (next !== 'sent' && next !== 'failed') throw new Error(`resolve 只接受 sent|failed: ${next}`);
     const row = this.#byId(id);
-    if (!row || row.state !== 'unknown') return false;
+    if (!row || (row.state !== 'unknown' && row.state !== 'failed')) return false;
     const merged = { ...parseJson(row.detail), ...(detail || {}), resolvedAt: this.now(), resolvedBy: detail.resolvedBy || 'manual' };
     const result = this.db.prepare(`UPDATE effects SET state=?, detail=?, settled_at=?
-      WHERE id=? AND state='unknown'`).run(next, safeJson(merged), this.now(), String(id));
+      WHERE id=? AND state IN ('unknown','failed')`).run(next, safeJson(merged), this.now(), String(id));
     return Number(result.changes) > 0;
+  }
+
+  /** 只更新 detail（人工逐段核对时用来增减 failedSegments，不改变 state）。 */
+  patchDetail(id, patch = {}) {
+    const row = this.#byId(id);
+    if (!row) return false;
+    const merged = { ...parseJson(row.detail), ...(patch && typeof patch === 'object' ? patch : {}) };
+    return Number(this.db.prepare('UPDATE effects SET detail=? WHERE id=?').run(safeJson(merged), String(id)).changes) > 0;
   }
 
   get(kind, idemKey) {

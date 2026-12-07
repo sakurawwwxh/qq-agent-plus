@@ -14,7 +14,7 @@ process.env.QQ_AGENT_DATA_DIR = root;
 process.env.QQ_AGENT_SKIP_INDEX_WARM = '1';
 process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 忽略 */ } });
 
-const { acquireInstanceLock, acquireDataDirTransitionLock } = await import('../src/core/instance-lock.js');
+const { acquireInstanceLock, acquireDataDirTransitionLock, dataDirLockKey } = await import('../src/core/instance-lock.js');
 const lockModuleUrl = pathToFileURL(path.resolve('src/core/instance-lock.js')).href;
 
 /** 从**另一个进程**尝试拿锁；返回 { code, out }。 */
@@ -86,6 +86,113 @@ test('恢复交接锁：restore 持锁时启动方等待，释放后启动成功
     hold.release();
     child.kill();
   }
+});
+
+test('软链和真实路径共用同一把恢复交接锁', { skip: process.platform !== 'linux' }, async () => {
+  const real = path.join(root, 'transition-real');
+  const link = path.join(root, 'transition-link');
+  fs.mkdirSync(real, { recursive: true });
+  fs.symlinkSync(real, link, 'dir');
+  assert.equal(dataDirLockKey(real), dataDirLockKey(link), '不同路径拼写必须用同一实例 ID');
+  const hold = acquireDataDirTransitionLock(real);
+  const script = `import { acquireInstanceLock } from ${JSON.stringify(lockModuleUrl)};
+    const h = acquireInstanceLock(${JSON.stringify(link)}); console.log('ACQUIRED'); h.release();`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout.on('data', (chunk) => { out += chunk; });
+  child.stderr.on('data', (chunk) => { out += chunk; });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  try {
+    assert.equal(child.exitCode, null, `软链路径不能绕过真实路径的交接锁：${out}`);
+    hold.release();
+    await new Promise((resolve) => child.once('close', resolve));
+    assert.match(out, /ACQUIRED/);
+  } finally {
+    hold.release();
+    child.kill();
+  }
+});
+
+test('父目录不可写时用共享 QQ_AGENT_LOCK_DIR，不回退进程临时目录', { skip: process.platform !== 'linux' }, (t) => {
+  const parent = path.join(root, 'readonly-parent');
+  const data = path.join(parent, 'data');
+  const shared = path.join(root, 'shared-locks');
+  fs.mkdirSync(data, { recursive: true });
+  fs.mkdirSync(shared, { recursive: true });
+  fs.chmodSync(parent, 0o555);
+  const before = process.env.QQ_AGENT_LOCK_DIR;
+  process.env.QQ_AGENT_LOCK_DIR = shared;
+  t.after(() => {
+    if (before === undefined) delete process.env.QQ_AGENT_LOCK_DIR;
+    else process.env.QQ_AGENT_LOCK_DIR = before;
+    try { fs.chmodSync(parent, 0o755); } catch { /* 忽略 */ }
+  });
+  const handle = acquireInstanceLock(data);
+  assert.equal(handle.release(), true);
+});
+
+test('不同 TMPDIR 只要共享 QQ_AGENT_LOCK_DIR 仍互斥', async (t) => {
+  const dir = path.join(root, 'tmpdir-shared');
+  const shared = path.join(root, 'tmpdir-shared-locks');
+  const otherTmp = path.join(root, 'other-tmp');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(shared, { recursive: true });
+  fs.mkdirSync(otherTmp, { recursive: true });
+  const before = process.env.QQ_AGENT_LOCK_DIR;
+  process.env.QQ_AGENT_LOCK_DIR = shared;
+  t.after(() => {
+    if (before === undefined) delete process.env.QQ_AGENT_LOCK_DIR;
+    else process.env.QQ_AGENT_LOCK_DIR = before;
+  });
+  const hold = acquireDataDirTransitionLock(dir);
+  const script = `import { acquireInstanceLock } from ${JSON.stringify(lockModuleUrl)};
+    const h = acquireInstanceLock(${JSON.stringify(dir)}); console.log('ACQUIRED'); h.release();`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, TMPDIR: otherTmp, TMP: otherTmp, TEMP: otherTmp }
+  });
+  let out = '';
+  child.stdout.on('data', (chunk) => { out += chunk; });
+  child.stderr.on('data', (chunk) => { out += chunk; });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  try {
+    assert.equal(child.exitCode, null, `不同 TMPDIR 不能绕过共享锁：${out}`);
+    hold.release();
+    await new Promise((resolve) => child.once('close', resolve));
+    assert.match(out, /ACQUIRED/);
+  } finally {
+    hold.release();
+    child.kill();
+  }
+});
+
+test('共享 .instance-id 无效时拒绝获取锁，不能现场换随机 ID', (t) => {
+  const dir = path.join(root, 'bad-instance-id');
+  const lockDir = path.join(root, 'bad-instance-locks');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(lockDir, { recursive: true });
+  const before = process.env.QQ_AGENT_LOCK_DIR;
+  process.env.QQ_AGENT_LOCK_DIR = lockDir;
+  t.after(() => {
+    if (before === undefined) delete process.env.QQ_AGENT_LOCK_DIR;
+    else process.env.QQ_AGENT_LOCK_DIR = before;
+  });
+  fs.writeFileSync(path.join(lockDir, '.instance-id'), 'bad id with spaces');
+  assert.throws(() => acquireDataDirTransitionLock(dir), (error) => error.code === 'E_INSTANCE_LOCKED');
+  assert.equal(fs.readFileSync(path.join(lockDir, '.instance-id'), 'utf8'), 'bad id with spaces',
+    '不能覆盖损坏的标识后继续');
+});
+
+test('数据目录被 restore 替换后，实例 ID 仍从共享锁目录读取', () => {
+  const dir = path.join(root, 'replaced-data');
+  fs.mkdirSync(dir, { recursive: true });
+  const before = dataDirLockKey(dir);
+  const moved = `${dir}.pre-restore`;
+  fs.renameSync(dir, moved);
+  fs.mkdirSync(dir, { recursive: true });
+  // 模拟恢复了另一份带不同 .instance-id 的数据目录
+  fs.writeFileSync(path.join(dir, '.instance-id'), 'different-id-123456');
+  assert.equal(dataDirLockKey(dir), before, '锁标识不能跟着数据目录被替换');
 });
 
 test('同一个句柄重复 release 不会减掉其他持有者的引用', () => {

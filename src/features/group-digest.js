@@ -11,6 +11,7 @@ import { chatCompletion, addUsage, emptyUsage } from '../llm/llm.js';
 import { nextAtFromHHMM } from '../core/reminders.js';
 import { displayNameOf } from '../core/display-name.js';
 import { newTraceId, withTrace } from '../core/logger.js';
+import { attachLegacyOutboxSegment, outboxRunStates } from '../core/outbox-admin.js';
 
 const MIN_MESSAGES = 5;          // 少于这个数不生成（"昨天没人说话"没必要日报）
 const WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -27,6 +28,134 @@ function sentReceipts(list) {
       messageId: item?.messageId ?? null
     }))
     .filter((item) => item.text);
+}
+
+/** 从 segment:<id>|<part> 还原失败元数据；row:/legacy: 旧键没有 ID。 */
+function segmentMetaFromKey(key) {
+  const raw = String(key || '');
+  if (!raw.startsWith('segment:')) return { id: '', part: 0 };
+  const rest = raw.slice('segment:'.length);
+  const split = rest.lastIndexOf('|');
+  if (split < 0) return { id: rest, part: 0 };
+  return { id: rest.slice(0, split), part: Number(rest.slice(split + 1)) || 0 };
+}
+
+/** 从 detail 里还原待补发分段：文本保留给旧 UI，id/part 用于跨补发匹配。 */
+function failedSegmentItems(detail) {
+  const texts = (Array.isArray(detail?.failedSegments) ? detail.failedSegments : [])
+    .map((text) => String(text ?? '')).filter(Boolean);
+  const meta = Array.isArray(detail?.failedSegmentMeta) ? detail.failedSegmentMeta : [];
+  return texts.map((text, index) => ({
+    text,
+    id: String(meta[index]?.id || ''),
+    part: Number.isInteger(meta[index]?.part) ? meta[index].part : 0
+  }));
+}
+
+/** 强制补跑前汇总：账本分段结果 + 失败文本 + outbox 里还没核对的同 run 行。 */
+function digestPendingItems(store, chatKey, runId, detail) {
+  const outboxStates = outboxRunStates(store?.db, runId);
+  // outbox 的 sent 行是比账本 detail 更硬的送达证据：分批补发中途重启/结算写失败时，
+  // detail 可能仍把 B 记为 failed，但 B 的 outbox 行已经 sent，不能再补一次。
+  const delivered = new Set([...outboxStates.entries()]
+    .filter(([key, item]) => key.startsWith('segment:') && item?.state === 'sent')
+    .map(([key]) => key));
+  const sentInLedger = new Set(Object.entries(detail?.segmentResults || {})
+    .filter(([key, item]) => key.startsWith('segment:') && item?.state === 'sent')
+    .map(([key]) => key));
+  const outbox = (store?.listUnknownOperations?.(chatKey, 500) || [])
+    .filter((op) => String(op.runId || '') === String(runId || ''))
+    .map((op) => {
+      const payload = op.payload && typeof op.payload === 'object' ? op.payload : {};
+      return {
+        text: String(payload.text || ''),
+        id: String(payload.segmentId || ''),
+        part: Number.isInteger(payload.part) ? payload.part : 0,
+        opKey: `op:${op.id}`
+      };
+    })
+    .filter((item) => item.text && !(item.id
+      && (delivered.has(`segment:${item.id}|${item.part}`)
+        || sentInLedger.has(`segment:${item.id}|${item.part}`))));
+  // 同一失败可能同时出现在 segmentResults 和 failedSegments 两处：先按账本自己的
+  // 分段键/ID 合并，避免把一条旧记录算成两条补发。
+  const ledger = [];
+  const ledgerKeys = new Set();
+  const pendingNoId = [];
+  for (const item of pendingSegmentItems(detail)) {
+    const segmentKey = item.id ? `segment:${item.id}|${item.part}` : '';
+    if (segmentKey && delivered.has(segmentKey)) continue;
+    const key = item.id
+      ? segmentKey
+      : `row:${item.segmentKey || `${item.part}|${item.text}`}`;
+    if (ledgerKeys.has(key)) continue;
+    ledgerKeys.add(key);
+    ledger.push(item);
+    if (!item.id) pendingNoId.push(item);
+  }
+  const pairedNoId = new Set();
+  for (const failed of failedSegmentItems(detail)) {
+    if (failed.id) {
+      const key = `segment:${failed.id}|${failed.part}`;
+      if (delivered.has(key)) continue;
+      if (ledgerKeys.has(key)) continue;
+      ledgerKeys.add(key);
+      ledger.push(failed);
+      continue;
+    }
+    const same = pendingNoId.find((item) => !pairedNoId.has(item) && item.text === failed.text);
+    if (same) { pairedNoId.add(same); continue; }
+    ledger.push(failed);
+  }
+  const items = [];
+  const usedOutbox = new Set();
+  // 账本和外发记录可能各存一份旧格式副本：无 ID 时按正文一对一匹配，
+  // 匹配上就共用外发记录；剩下的外发记录仍然各算一条独立分段。
+  for (const entry of ledger) {
+    if (entry.id) {
+      const match = outbox.find((item) => !usedOutbox.has(item.opKey)
+        && item.id === entry.id && item.part === entry.part && item.text === entry.text);
+      if (match) {
+        usedOutbox.add(match.opKey);
+        items.push(match);
+      } else {
+        items.push(entry);
+      }
+      continue;
+    }
+    const match = outbox.find((item) => !usedOutbox.has(item.opKey)
+      && !item.id && item.text === entry.text);
+    if (match) {
+      usedOutbox.add(match.opKey);
+      items.push(match);
+    } else {
+      items.push(entry);
+    }
+  }
+  for (const item of outbox) {
+    if (!usedOutbox.has(item.opKey)) items.push(item);
+  }
+  return items.filter((item) => item.text);
+}
+
+/** 从账本 segmentResults 里取尚未确认的段；强制补跑不能重新生成已发出的那部分。 */
+function pendingSegmentItems(detail) {
+  const results = detail?.segmentResults;
+  if (!results || typeof results !== 'object') return [];
+  return Object.entries(results)
+    .filter(([, segment]) => segment?.state !== 'sent')
+    .map(([key, segment]) => {
+      const raw = String(key || '');
+      const rest = raw.startsWith('segment:') ? raw.slice('segment:'.length) : raw;
+      const split = rest.lastIndexOf('|');
+      return {
+        text: String(segment?.text || ''),
+        id: raw.startsWith('segment:') ? (split >= 0 ? rest.slice(0, split) : rest) : '',
+        part: split >= 0 ? Number(rest.slice(split + 1)) || 0 : 0,
+        segmentKey: raw
+      };
+    })
+    .filter((segment) => segment.text);
 }
 
 export class GroupDigestManager {
@@ -249,10 +378,11 @@ export class GroupDigestManager {
     }
   }
 
-  async #retryUnknownDigestSegments(chatKey, day, existing) {
-    const failedSegments = (Array.isArray(existing?.detail?.failedSegments) ? existing.detail.failedSegments : [])
-      .map((text) => String(text ?? '')).filter(Boolean);
-    if (!failedSegments.length) return { ok: false, error: '没有待补发的日报分段' };
+  async #retryUnknownDigestSegments(chatKey, day, existing, itemsOverride = null) {
+    const items = Array.isArray(itemsOverride) && itemsOverride.length
+      ? itemsOverride
+      : failedSegmentItems(existing?.detail);
+    if (!items.length) return { ok: false, error: '没有待补发的日报分段' };
     if (this.stopped) return { ok: false, error: '群日报已停止' };
     if (!this.effects?.resolve) return { ok: false, error: '账本不可用，无法核对上次未知发送' };
     let cleared = true;
@@ -266,13 +396,20 @@ export class GroupDigestManager {
     }
     if (!cleared) return { ok: false, error: '清理上次未知发送失败，请稍后再试' };
     if (!this.effects.resolve(existing.id, 'failed', {
-      reason: 'manual-force-partial', failedSegments
+      reason: 'manual-force-partial',
+      failedSegments: items.map((item) => item.text),
+      failedSegmentMeta: items.map(({ id, part }) => ({ id, part }))
     })) return { ok: false, error: '上次未知日报状态已经变化，请重新核对' };
-    return this.#retryDigestSegments(chatKey, day, failedSegments);
+    return this.#retryDigestSegments(chatKey, day, items);
   }
 
   async #retryDigestSegments(chatKey, day, segments) {
-    const failedSegments = (Array.isArray(segments) ? segments : []).map((text) => String(text ?? '')).filter(Boolean);
+    const items = (Array.isArray(segments) ? segments : [])
+      .map((item) => (typeof item === 'string'
+        ? { text: String(item ?? ''), id: '', part: 0 }
+        : { text: String(item?.text ?? ''), id: String(item?.id ?? ''), part: Number.isInteger(item?.part) ? item.part : 0 }))
+      .filter((item) => item.text);
+    const failedSegments = items.map((item) => item.text);
     if (!failedSegments.length) return { ok: false, error: '没有待补发的日报分段' };
     if (this.stopped) return { ok: false, error: '群日报已停止' };
     const idemKey = `digest:${chatKey}:${day}`;
@@ -286,26 +423,150 @@ export class GroupDigestManager {
     }
     if (began?.action === 'in-flight') return { ok: false, error: '上一轮日报还在发送中' };
     const effectId = began?.id || null;
+    // 升级前的旧记录只有 failedSegments 文本、没有分段 ID：先补一个可沿用的
+    // legacy id，补发成功后才能和原来的失败记录对上，而不是每轮都留一条待补发。
+    if (items.some((item) => !item.id)) {
+      const legacyItems = items.filter((item) => !item.id);
+      // 旧账本可能已经用了 legacy-<day>-0/-1：新补的 ID 必须跳过已占用的，
+      // 否则同一批两条分段拿到同一个 (id,part)，账本后写覆盖前写，重复/漏发。
+      const usedIds = new Set(items.filter((item) => item.id).map((item) => item.id));
+      let seq = 0;
+      items.forEach((item, index) => {
+        if (item.id) return;
+        let id = '';
+        do { id = `legacy-${day}-${seq}`; seq += 1; } while (usedIds.has(id));
+        usedIds.add(id);
+        item.id = id;
+        item.part = index;
+      });
+      try {
+        this.effects?.patchDetail?.(effectId, {
+          failedSegmentMeta: items.map(({ id, part }) => ({ id, part }))
+        });
+      } catch { /* 忽略 */ }
+      const attachedKeys = new Map();
+      for (const item of legacyItems) {
+        try {
+          const attached = attachLegacyOutboxSegment(this.store.db, effectId, item.text, item.id, item.part);
+          if (attached?.rowid) attachedKeys.set(item, `row:${attached.rowid}`);
+        } catch { /* 忽略 */ }
+      }
+      // 账本里旧的 row:/legacy: 分段键也要迁到新 ID，否则补发成功后会同时存在
+      // “旧键 failed + 新键 sent”，整份永远结不清。优先迁 attach 选中的同一原始行。
+      try {
+        const current = this.effects?.getById?.(effectId);
+        const results = { ...(current?.detail?.segmentResults || {}) };
+        let migrated = false;
+        const migratedKeys = new Set();
+        for (const item of legacyItems) {
+          const preferred = attachedKeys.get(item);
+          const oldKeys = Object.keys(results).filter((key) => !key.startsWith('segment:')
+            && !migratedKeys.has(key) && String(results[key]?.text || '') === item.text);
+          // 绑定到原始失败行时只认那一行自己的旧键；不能退化成“同文任取一条”，
+          // 否则会把补发 ID 挂到正文相同的已发送段上。没有原始行可绑定的旧账本
+          // 才退回按正文匹配，且只认尚未发送的键。
+          let oldKey = '';
+          if (preferred) {
+            oldKey = results[preferred] ? preferred : '';
+          }
+          if (!oldKey) {
+            oldKey = oldKeys.find((key) => results[key]?.state !== 'sent') || '';
+          }
+          if (!oldKey) continue;
+          migratedKeys.add(oldKey);
+          const segment = results[oldKey];
+          delete results[oldKey];
+          results[`segment:${item.id}|${item.part}`] = {
+            state: segment?.state === 'sent' ? 'sent' : 'failed',
+            text: item.text
+          };
+          migrated = true;
+        }
+        if (migrated) this.effects?.patchDetail?.(effectId, { segmentResults: results });
+      } catch { /* 忽略 */ }
+    }
+    const canReuseIds = items.length > 0 && items.every((item) => item.id);
+    const options = {
+      runId: effectId,
+      ...(canReuseIds
+        ? { segmentIds: items.map((item) => item.id), segmentParts: items.map((item) => item.part) }
+        : {})
+    };
+    // 以迁移后的账本为底；outbox 里已经 sent 的分段是更硬的送达证据，先合并进来。
+    // 这样上一轮“B 已送达但进程重启/结算失败”留下的旧 failed 键会被纠正为 sent，
+    // 不会再被本轮错误地结回 failed 或重新发送。
+    const retryBaseResults = { ...(this.effects?.getById?.(effectId)?.detail?.segmentResults || {}) };
+    for (const [key, state] of outboxRunStates(this.store.db, effectId)) {
+      if (!key.startsWith('segment:') || state?.state !== 'sent') continue;
+      retryBaseResults[key] = {
+        state: 'sent',
+        text: String(state.text || retryBaseResults[key]?.text || '')
+      };
+    }
     try {
-      const result = await this.sender.sendTextBatch(chatKey, failedSegments, { runId: effectId });
-      const stillFailed = (Array.isArray(result?.failed) ? result.failed : [])
-        .map((item) => String(item?.text ?? '')).filter(Boolean);
+      const result = await this.sender.sendTextBatch(chatKey, failedSegments, options);
+      const stillFailedItems = Array.isArray(result?.failed) ? result.failed : [];
+      // 失败项缺 segmentId 时用发送顺序/正文回落到本轮 item，保证账本按分段身份记账。
+      const failedRecords = stillFailedItems.map((item) => {
+        const at = Number.isInteger(item?.index) ? items[item.index] : null;
+        const fallback = at || items.find((candidate) => candidate.text === String(item?.text ?? '')) || null;
+        return {
+          text: String(item?.text ?? fallback?.text ?? ''),
+          id: String(item?.segmentId || fallback?.id || ''),
+          part: Number.isInteger(item?.part) ? item.part
+            : (Number.isInteger(fallback?.part) ? fallback.part : 0)
+        };
+      }).filter((item) => item.text);
+      const stillFailed = failedRecords.map((item) => item.text);
+      const stillFailedMeta = failedRecords.map(({ id, part }) => ({ id, part }));
+      const failedKeys = new Set(failedRecords
+        .filter((item) => item.id)
+        .map((item) => `segment:${item.id}|${item.part}`));
+      const segmentResults = { ...retryBaseResults };
+      for (const item of items) {
+        if (!item.id) continue;
+        const key = `segment:${item.id}|${item.part}`;
+        segmentResults[key] = { state: failedKeys.has(key) ? 'failed' : 'sent', text: item.text };
+      }
       const sentCount = priorSentCount + (Array.isArray(result?.sent) ? result.sent.length : 0);
       const sentSegments = [...priorSent, ...sentReceipts(result?.sent)];
-      if (stillFailed.length) {
+      // 本轮没覆盖到的旧失败键（例如刚迁移失败、或只存在于 segmentResults 的 X）
+      // 不能被“本轮 stillFailed 为空”顺手结 sent，否则 X 永久漏发。
+      const sentTexts = new Set(Object.values(segmentResults)
+        .filter((segment) => segment?.state === 'sent')
+        .map((segment) => String(segment?.text || '')).filter(Boolean));
+      const unresolved = Object.entries(segmentResults)
+        .filter(([key, segment]) => segment?.state !== 'sent'
+          && String(segment?.text || '').trim()
+          && (key.startsWith('segment:') || !sentTexts.has(String(segment.text))))
+        .map(([key, segment]) => ({ text: String(segment.text), ...segmentMetaFromKey(key) }));
+      const failedTexts = [...stillFailed];
+      const failedMeta = [...stillFailedMeta];
+      for (const entry of unresolved) {
+        if (entry.id) {
+          const key = `segment:${entry.id}|${entry.part}`;
+          if (failedKeys.has(key)) continue;
+          failedKeys.add(key);
+        } else if (failedTexts.includes(entry.text)) continue;
+        failedTexts.push(entry.text);
+        failedMeta.push({ id: entry.id, part: entry.part });
+      }
+      if (failedTexts.length) {
         const uncertain = effectId ? this.store.hasUncertainEffects(effectId) : true;
         this.#settle(effectId, uncertain ? 'unknown' : 'failed', {
-          stage: 'send-partial-retry', partial: true, sentCount, sentSegments, failedSegments: stillFailed
+          stage: 'send-partial-retry', partial: true, sentCount, sentSegments,
+          segmentResults, failedSegments: failedTexts, failedSegmentMeta: failedMeta
         });
         return {
-          ok: false, partial: true, uncertain, retryable: !uncertain, sentCount, failedSegments: stillFailed,
+          ok: false, partial: true, uncertain, retryable: !uncertain, sentCount, failedSegments: failedTexts,
           error: uncertain
-            ? `补发日报仍有 ${stillFailed.length} 段结果未知，已停止自动重试，请人工核对`
-            : `补发日报仍有 ${stillFailed.length} 段未发出，稍后只补这些分段`
+            ? `补发日报仍有 ${failedTexts.length} 段结果未知，已停止自动重试，请人工核对`
+            : `补发日报仍有 ${failedTexts.length} 段未发出，稍后只补这些分段`
         };
       }
       this.#settle(effectId, 'sent', {
-        partialRetry: true, segments: failedSegments.length, sentCount, sentSegments, failedSegments: []
+        partialRetry: true, segments: failedSegments.length, sentCount, sentSegments, segmentResults,
+        failedSegments: [], failedSegmentMeta: []
       });
       return { ok: true, partialRetry: true, segments: failedSegments.length };
     } catch (error) {
@@ -313,7 +574,8 @@ export class GroupDigestManager {
       const uncertain = effectId ? this.store.hasUncertainEffects(effectId) : true;
       this.#settle(effectId, uncertain ? 'unknown' : 'failed', {
         stage: 'send-partial-retry', error: msg, sentCount: priorSentCount,
-        sentSegments: priorSent, failedSegments
+        sentSegments: priorSent, failedSegments,
+        failedSegmentMeta: items.map(({ id, part }) => ({ id, part }))
       });
       return {
         ok: false, uncertain, retryable: !uncertain, failedSegments,
@@ -335,17 +597,21 @@ export class GroupDigestManager {
     if (existing?.state === 'sent' || existing?.state === 'skipped') {
       return { ok: true, skipped: 'effect-done' };
     }
+    // planned 已经有一个发送/补发在途：必须在读消息、调模型之前挡住。否则每次手点
+    // 「立即试跑一次」都会先花一次模型调用，最后才返回 in-flight。
+    if (existing?.state === 'planned') {
+      return { ok: false, error: '上一轮日报还在发送中' };
+    }
     if (existing?.state === 'unknown') {
-      const partialSegments = Array.isArray(existing.detail?.failedSegments)
-        ? existing.detail.failedSegments : [];
-      if (partialSegments.length) {
+      const pending = digestPendingItems(this.store, chatKey, existing.id, existing.detail);
+      if (pending.length) {
         if (!forceUnknown) {
           return {
             ok: false, uncertain: true,
             error: '上一次日报只送达一部分，剩余分段结果未知，已停止自动重试（可在控制台点「立即试跑一次」确认补发）'
           };
         }
-        return this.#retryUnknownDigestSegments(chatKey, day, existing);
+        return this.#retryUnknownDigestSegments(chatKey, day, existing, pending);
       }
       if (!forceUnknown) {
         return {
@@ -354,9 +620,17 @@ export class GroupDigestManager {
         };
       }
     }
-    if (existing?.state === 'failed' && Array.isArray(existing.detail?.failedSegments)
-      && existing.detail.failedSegments.length) {
-      return this.#retryDigestSegments(chatKey, day, existing.detail.failedSegments);
+    if (forceUnknown && existing && (existing.state === 'unknown' || existing.state === 'failed')) {
+      const pending = digestPendingItems(this.store, chatKey, existing.id, existing.detail);
+      if (pending.length) {
+        return this.#retryUnknownDigestSegments(chatKey, day, existing, pending);
+      }
+    }
+    if (existing?.state === 'failed') {
+      // 与强制补跑同一口径：failedSegments、segmentResults 里的失败段和 outbox
+      // 待核对行都要补，不能只看 failedSegments 而把只存在于分段结果里的 X 漏掉。
+      const pending = digestPendingItems(this.store, chatKey, existing.id, existing.detail);
+      if (pending.length) return this.#retryDigestSegments(chatKey, day, pending);
     }
     let effectId = null;
     let settled = false;
@@ -503,7 +777,7 @@ export class GroupDigestManager {
             data: { nickname, content: [{ type: 'text', data: { text } }] }
           }], { runId: effectId });
         } else {
-          sendResult = await this.sender.sendTextBatch(chatKey, [text], { runId: effectId });
+          sendResult = await this.sender.sendTextBatch(chatKey, [text], { runId: effectId, segmentIds: ['digest'] });
         }
       } catch (error) {
         const msg = String(error?.message ?? error).slice(0, 200);
@@ -522,12 +796,16 @@ export class GroupDigestManager {
       // 否则群里缺一段、后台却显示完成，而且下一次补跑会把已发段再发一遍。
       const failedItems = Array.isArray(sendResult?.failed) ? sendResult.failed : [];
       const failedSegments = failedItems.map((item) => String(item?.text ?? '')).filter(Boolean);
+      const failedSegmentMeta = failedItems.map((item) => ({
+        id: String(item?.segmentId || ''),
+        part: Number.isInteger(item?.part) ? item.part : 0
+      }));
       if (failedItems.length) {
         const sentCount = Array.isArray(sendResult?.sent) ? sendResult.sent.length : 0;
         const sentSegments = sentReceipts(sendResult?.sent);
         const uncertain = effectId ? this.store.hasUncertainEffects(effectId) : true;
         settle(uncertain ? 'unknown' : 'failed', {
-          stage: 'send-partial', partial: true, sentCount, sentSegments, failedSegments,
+          stage: 'send-partial', partial: true, sentCount, sentSegments, failedSegments, failedSegmentMeta,
           asCard, chars: text.length, messages: rows.length
         });
         return {

@@ -13,6 +13,14 @@ export function registerOutboxRoutes(router, deps = {}) {
   }
 
   const keyOf = (params) => `${params[1]}:${params[2]}`;
+  const segmentMetaFromKey = (key) => {
+    const raw = String(key || '');
+    if (!raw.startsWith('segment:')) return { id: '', part: 0 };
+    const rest = raw.slice('segment:'.length);
+    const split = rest.lastIndexOf('|');
+    if (split < 0) return { id: rest, part: 0 };
+    return { id: rest.slice(0, split), part: Number(rest.slice(split + 1)) || 0 };
+  };
   const olderThanMs = (days) => {
     const n = Number(days);
     return Number.isFinite(n) && n > 0 ? Math.min(3650, n) * 86_400_000 : 0;
@@ -27,7 +35,66 @@ export function registerOutboxRoutes(router, deps = {}) {
   // 只在该 run 的所有未知行都核对完、且确认"已发送"时同步账本：
   // 标 sent 是保守方向（宁可不去重发，也不重复发）；标 failed 交给日报的显式重试路径。
   const settleEffect = (operation, result) => {
-    if (!operation.runId || operation.remaining !== 0) return;
+    if (!operation.runId) return;
+    // 每个分段的结果持久化到账本：outbox 行可能被清理/轮转，但不能因此丢失
+    // “哪一段已确认、哪一段还没发”的依据。key 优先用业务分段 ID + part；
+    // 没有 ID 的普通发送用行 id，至少不会把两条相同正文合并。
+    let segmentResults = {};
+    let legacyFailed = [];
+    let legacyMeta = [];
+    try {
+      const current = effects.getById?.(String(operation.runId));
+      if (current?.detail?.segmentResults && typeof current.detail.segmentResults === 'object') {
+        segmentResults = { ...current.detail.segmentResults };
+      }
+      if (Array.isArray(current?.detail?.failedSegments)) legacyFailed = current.detail.failedSegments.slice();
+      if (Array.isArray(current?.detail?.failedSegmentMeta)) legacyMeta = current.detail.failedSegmentMeta.slice();
+    } catch { /* 账本读取失败按本次结果处理 */ }
+    for (const segment of (Array.isArray(operation.segments) ? operation.segments : [])) {
+      if (!segment?.key) continue;
+      segmentResults[segment.key] = { state: segment.state, text: String(segment.text || '') };
+    }
+    if (operation.segmentKey) {
+      segmentResults[operation.segmentKey] = { state: result, text: String(operation.payloadText || '') };
+    }
+    const knownTexts = new Set(Object.values(segmentResults)
+      .map((item) => String(item?.text || ''))
+      .filter(Boolean));
+    // 旧账本里只有文本；新账本带 ID/part。有 ID 的失败段必须按同一分段判断
+    // 是否已被本次核对覆盖，不能因为正文相同就把另一段（例如入队前失败的 B）删掉。
+    legacyFailed.forEach((rawText, index) => {
+      const text = String(rawText || '');
+      if (!text) return;
+      const meta = legacyMeta[index] || {};
+      const id = String(meta.id || '').trim();
+      const part = Number.isInteger(meta.part) ? meta.part : 0;
+      if (id) {
+        const key = `segment:${id}|${part}`;
+        // 已确认发送的同一段保持 sent；其余残留的 pending/failed 都以这份失败清单为准。
+        if (segmentResults[key]?.state !== 'sent') segmentResults[key] = { state: 'failed', text };
+        return;
+      }
+      if (knownTexts.has(text)) return;
+      // 无 ID 的旧记录只能按正文兜底；用下标区分两条同文旧失败，避免互相覆盖。
+      segmentResults[`legacy:${index}:${text}`] = { state: 'failed', text };
+    });
+    const segmentStates = Object.entries(segmentResults);
+    const failedEntries = segmentStates
+      .filter(([, item]) => item?.state === 'failed')
+      .map(([key, item]) => ({
+        text: String(item?.text || ''),
+        ...segmentMetaFromKey(key)
+      }))
+      .filter((item) => item.text);
+    const outstanding = failedEntries.map((item) => item.text);
+    const failedSegmentMeta = failedEntries.map(({ id, part }) => ({ id, part }));
+    const allSent = segmentStates.length > 0 && segmentStates.every(([, item]) => item?.state === 'sent');
+    const runResult = allSent
+      ? 'sent'
+      : (outstanding.length > 0 ? 'failed' : (operation.allSent === false ? 'failed' : result));
+    const patch = { segmentResults, failedSegments: outstanding, failedSegmentMeta };
+    try { effects.patchDetail?.(String(operation.runId), patch); } catch { /* 忽略 */ }
+    if (operation.remaining !== 0) return;
     // 管理员跨群发送的动作状态也要跟着核对结果走，否则动作永远停在 unknown，
     // 撤回会跳过已经人工确认发送的目标。
     try {
@@ -38,13 +105,10 @@ export function registerOutboxRoutes(router, deps = {}) {
         chatKey: operation.chatKey
       });
     } catch { /* 联动失败不影响 outbox 核对 */ }
-    // 整个 run 的分段结果已汇总：只要有一段未发送，就不能因为“最后核对的是已发送段”
-    // 把整份日报记成 sent；失败分段保留下来，供补发路径使用。
-    const runResult = operation.allSent === false ? 'failed' : (operation.allSent === true ? 'sent' : result);
     try {
       if (runResult === 'sent') {
-        // 账本可能停在 planned（发送后、结算前崩溃且 15 分钟内重启）或 unknown；
-        // settle 处理 planned，resolve 处理 unknown，两者互补才能覆盖全部非终态。
+        // 账本可能停在 planned（发送后、结算前崩溃且 15 分钟内重启）、unknown 或
+        // 人工纠正前的 failed；settle 处理 planned，resolve 处理后两者。
         const settled = effects.settle(String(operation.runId), 'sent', {
           reason: 'outbox-reconcile', operationId: operation.operationId, resolvedBy: 'manual'
         });
@@ -57,7 +121,8 @@ export function registerOutboxRoutes(router, deps = {}) {
         const detail = {
           reason: 'outbox-reconcile',
           operationId: operation.operationId,
-          failedSegments: Array.isArray(operation.failedSegments) ? operation.failedSegments : [],
+          failedSegments: outstanding,
+          failedSegmentMeta,
           resolvedBy: 'manual'
         };
         const settled = effects.settle(String(operation.runId), 'failed', detail);

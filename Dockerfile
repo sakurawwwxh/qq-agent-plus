@@ -29,8 +29,14 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
 
 COPY . .
 RUN chmod 0755 docker/entrypoint.sh \
- && mkdir -p /data \
- && chown -R node:node /data /app
+ && mkdir -p /data /locks \
+ && chown -R node:node /data /locks /app
+
+# 恢复/启动交接锁目录。声明成 VOLUME 后，即使 docker run 使用 --read-only 且旧
+# compose 还没补 ./locks 挂载，Docker 也会给 /locks 一个可写匿名卷，避免升级后
+# 应用因写不了 .instance-id 直接起不来。新 compose 会 bind mount 覆盖它，让宿主机
+# ops 与容器共用同一把锁。
+VOLUME ["/locks"]
 
 LABEL org.opencontainers.image.title="QQ Agent Plus" \
       org.opencontainers.image.description="Linux QQ group agent (OneBot v11) with a web console" \

@@ -225,13 +225,13 @@ test('日报分段部分成功：账本记部分失败，重跑只补失败段�
     let calls = 0;
     const batches = [];
     const sender = {
-      sendTextBatch: async (_chatKey, messages) => {
+      sendTextBatch: async (_chatKey, messages, options = {}) => {
         calls += 1;
-        batches.push([...messages]);
+        batches.push({ messages: [...messages], options });
         if (calls === 1) {
           return {
             sent: [{ text: messages[0], messageId: 'm1' }],
-            failed: [{ index: 1, text: '后半段没发出去', error: 'boom' }]
+            failed: [{ index: 1, text: '后半段没发出去', error: 'boom', segmentId: 'digest', part: 1 }]
           };
         }
         return { sent: [{ text: messages[0], messageId: 'm2' }], failed: [] };
@@ -244,11 +244,13 @@ test('日报分段部分成功：账本记部分失败，重跑只补失败段�
     assert.equal(ledger.stats().byState.failed, 1, '部分失败不能记 sent');
     const key = `digest:group:1:${todayKey()}`;
     assert.deepEqual(ledger.get('digest', key).detail.failedSegments, ['后半段没发出去']);
-    assert.equal(ledger.get('digest', key).detail.sentSegments[0].messageId, 'm1');
+    assert.deepEqual(ledger.get('digest', key).detail.failedSegmentMeta, [{ id: 'digest', part: 1 }]);
 
     const second = await f.manager.runOnce();
     assert.equal(calls, 2, '重跑要补发');
-    assert.deepEqual(batches[1], ['后半段没发出去'], '只补失败段，不能把整份日报再发一遍');
+    assert.deepEqual(batches[1].messages, ['后半段没发出去'], '只补失败段，不能把整份日报再发一遍');
+    assert.deepEqual(batches[1].options.segmentIds, ['digest'], '补发要沿用失败段的分段 ID');
+    assert.deepEqual(batches[1].options.segmentParts, [1], '补发要沿用失败段的 part');
     assert.equal(f.stats.modelCalls, 1, '重跑失败段不需要重新调模型');
     assert.equal(ledger.stats().byState.sent, 1);
     assert.equal(second.results[0].partialRetry, true);
@@ -397,6 +399,7 @@ test('in-flight 不记今日完成：同一天补跑仍会再试（不会永久�
     const first = await f.manager.runOnce();
     assert.ok(String(first.results[0]?.error).includes('还在发送中'));
     assert.equal(f.stats.sent, 0, '在途时不能发');
+    assert.equal(f.stats.modelCalls, 0, '在途时不能先读消息/调模型再报 in-flight');
 
     // 在途结束后用 skipDone 补跑：如果上一轮被记成"今日已完成"，这里会被 already-sent-today 跳过。
     ledger.settle(begun.id, 'failed', { error: '模拟在途结束' });
@@ -424,6 +427,339 @@ test('确定没发出去（failed）：同一天允许再试一次', async () =>
     await f.manager.runOnce();
     assert.equal(calls, 2, '能证明没送达的失败允许重试');
     assert.equal(ledger.stats().byState.sent, 1);
+  } finally { store.close(); }
+});
+
+test('核对一半后强制补跑：只补未确认分段，不重新生成整份', async () => {
+  const store = new ChatStore(0, { dataDir: fs.mkdtempSync(path.join(root, 'ledger-force-half-')) });
+  try {
+    for (let i = 0; i < 20; i += 1) {
+      store.appendIncoming('group:1', {
+        mid: `h${i}`, ts: Date.now() - 60_000, senderId: '42', senderName: '群友', text: `第 ${i} 条`
+      }, { recordOnly: true });
+    }
+    const ledger = new EffectLedger(store.db);
+    const key = `digest:group:1:${todayKey()}`;
+    const begun = ledger.begin({ kind: 'digest', chatKey: 'group:1', idemKey: key });
+    ledger.settle(begun.id, 'unknown', {
+      failedSegments: ['B'],
+      failedSegmentMeta: [{ id: 'digest', part: 1 }],
+      segmentResults: {
+        'segment:digest|0': { state: 'sent', text: 'A' },
+        'segment:digest|1': { state: 'pending', text: 'B' }
+      }
+    });
+    const op = store.beginSend('group:1', begun.id, { type: 'text', text: 'B', segmentId: 'digest', part: 1 });
+    store.finishSend(op, { error: 'socket timeout', outcome: 'unknown' });
+    const sent = [];
+    const sender = {
+      sendTextBatch: async (_chatKey, messages, options = {}) => {
+        sent.push({ messages, options });
+        return { sent: [{ text: messages[0], messageId: 'm-b' }], failed: [] };
+      }
+    };
+    const f = fixture({ effects: ledger, sender, store });
+    const result = await f.manager.runOnce({ forceUnknown: true });
+    assert.equal(f.stats.modelCalls, 0, '强制补跑已确认一半的日报不能重新调模型');
+    assert.deepEqual(sent[0].messages, ['B'], '只补未确认的 B 段');
+    assert.deepEqual(sent[0].options.segmentIds, ['digest']);
+    assert.equal(result.results[0].ok, true);
+    assert.equal(ledger.get('digest', key).state, 'sent');
+  } finally { store.close(); }
+});
+
+test('强制补跑：B 已确认未发、C 仍待核对时，要同时补 B 和 C', async () => {
+  const store = new ChatStore(0, { dataDir: fs.mkdtempSync(path.join(root, 'ledger-force-bc-')) });
+  try {
+    for (let i = 0; i < 20; i += 1) {
+      store.appendIncoming('group:1', {
+        mid: `bc${i}`, ts: Date.now() - 60_000, senderId: '42', senderName: '群友', text: `第 ${i} 条`
+      }, { recordOnly: true });
+    }
+    const ledger = new EffectLedger(store.db);
+    const key = `digest:group:1:${todayKey()}`;
+    const begun = ledger.begin({ kind: 'digest', chatKey: 'group:1', idemKey: key });
+    ledger.settle(begun.id, 'unknown', {
+      failedSegments: ['B'],
+      failedSegmentMeta: [{ id: 'digest', part: 1 }],
+      segmentResults: {
+        'segment:digest|0': { state: 'sent', text: 'A' },
+        'segment:digest|1': { state: 'failed', text: 'B' }
+      }
+    });
+    const c = store.beginSend('group:1', begun.id, { type: 'text', text: 'C', segmentId: 'digest', part: 2 });
+    store.finishSend(c, { error: 'socket timeout', outcome: 'unknown' });
+    const sent = [];
+    const sender = {
+      sendTextBatch: async (_chatKey, messages, options = {}) => {
+        sent.push({ messages, options });
+        return { sent: messages.map((text, index) => ({ text, messageId: `m-${index}` })), failed: [] };
+      }
+    };
+    const f = fixture({ effects: ledger, sender, store });
+    await f.manager.runOnce({ forceUnknown: true });
+    assert.deepEqual(sent[0].messages, ['B', 'C'], 'B 和 C 都要补');
+    assert.equal(f.stats.modelCalls, 0, '不能重新生成整份');
+    assert.equal(ledger.get('digest', key).state, 'sent');
+  } finally { store.close(); }
+});
+
+test('旧格式：账本和 outbox 各有一条无 ID 的 B，强制补跑只发一次', async () => {
+  const store = new ChatStore(0, { dataDir: fs.mkdtempSync(path.join(root, 'ledger-legacy-dup-')) });
+  try {
+    for (let i = 0; i < 20; i += 1) {
+      store.appendIncoming('group:1', {
+        mid: `ld${i}`, ts: Date.now() - 60_000, senderId: '42', senderName: '群友', text: `第 ${i} 条`
+      }, { recordOnly: true });
+    }
+    const ledger = new EffectLedger(store.db);
+    const key = `digest:group:1:${todayKey()}`;
+    const begun = ledger.begin({ kind: 'digest', chatKey: 'group:1', idemKey: key });
+    ledger.settle(begun.id, 'failed', { failedSegments: ['B'] });
+    const op = store.beginSend('group:1', begun.id, { type: 'text', text: 'B' });
+    store.finishSend(op, { error: 'socket timeout', outcome: 'unknown' });
+    const sent = [];
+    const sender = {
+      sendTextBatch: async (_chatKey, messages, options = {}) => {
+        sent.push({ messages, options });
+        return { sent: messages.map((text, index) => ({ text, messageId: `m-${index}` })), failed: [] };
+      }
+    };
+    const f = fixture({ effects: ledger, sender, store });
+    await f.manager.runOnce({ forceUnknown: true });
+    assert.deepEqual(sent[0].messages, ['B'], '账本与 outbox 的同一条旧分段不能发两次');
+    assert.equal(sent[0].options.segmentIds?.[0]?.startsWith('legacy-'), true);
+  } finally { store.close(); }
+});
+
+test('连续补跑：上一轮已经收到的 B 不能被旧分段账本再补一次', async () => {
+  const store = new ChatStore(0, { dataDir: fs.mkdtempSync(path.join(root, 'ledger-retry-twice-')) });
+  try {
+    const ledger = new EffectLedger(store.db);
+    const key = `digest:group:1:${todayKey()}`;
+    const begun = ledger.begin({ kind: 'digest', chatKey: 'group:1', idemKey: key });
+    ledger.settle(begun.id, 'unknown', {
+      failedSegments: ['B', 'C'],
+      failedSegmentMeta: [{ id: 'digest', part: 1 }, { id: 'digest', part: 2 }],
+      segmentResults: {
+        'segment:digest|0': { state: 'sent', text: 'A' },
+        'segment:digest|1': { state: 'failed', text: 'B' },
+        'segment:digest|2': { state: 'failed', text: 'C' }
+      }
+    });
+    const batches = [];
+    let calls = 0;
+    const sender = {
+      sendTextBatch: async (_chatKey, messages, options = {}) => {
+        calls += 1;
+        batches.push({ messages: [...messages], options });
+        if (calls === 1) {
+          // B 实际送达但 finishSend 抛错，行留在 sending/unknown；C 超时也留 unknown。
+          // 账本本轮只能记 partial，下一轮不能因为 B 行还 unknown 就再发一遍。
+          const sentOp = store.beginSend('group:1', options.runId, {
+            type: 'text', text: 'B', segmentId: 'digest', part: 1
+          });
+          store.finishSend(sentOp, { error: 'finishSend failed after delivery', outcome: 'unknown' });
+          const op = store.beginSend('group:1', options.runId, {
+            type: 'text', text: 'C', segmentId: 'digest', part: 2
+          });
+          store.finishSend(op, { error: 'socket timeout', outcome: 'unknown' });
+          return {
+            sent: [{ text: 'B', messageId: 'm-b', segmentId: 'digest', part: 1 }],
+            failed: [{ index: 1, text: 'C', error: 'socket timeout', segmentId: 'digest', part: 2 }]
+          };
+        }
+        return {
+          sent: messages.map((text, index) => ({
+            text,
+            messageId: `m-${index}`,
+            segmentId: options.segmentIds?.[index],
+            part: options.segmentParts?.[index]
+          })),
+          failed: []
+        };
+      }
+    };
+    const f = fixture({ effects: ledger, sender, store });
+    const first = await f.manager.runOnce({ forceUnknown: true });
+    assert.deepEqual(batches[0].messages, ['B', 'C']);
+    assert.equal(first.results[0].partial, true);
+    const afterFirst = ledger.get('digest', key).detail;
+    assert.equal(afterFirst.segmentResults['segment:digest|1'].state, 'sent', 'B 已收到要立刻记 sent');
+    assert.deepEqual(afterFirst.failedSegments, ['C']);
+    await f.manager.runOnce({ forceUnknown: true });
+    assert.deepEqual(batches[1].messages, ['C'], '第二轮只补 C，不能重发已经收到的 B');
+    assert.equal(ledger.get('digest', key).state, 'sent');
+  } finally { store.close(); }
+});
+
+test('分批补发中途重启：outbox 已 sent 的 B 不能再补一次', async () => {
+  const store = new ChatStore(0, { dataDir: fs.mkdtempSync(path.join(root, 'ledger-restart-sent-')) });
+  try {
+    const ledger = new EffectLedger(store.db);
+    const key = `digest:group:1:${todayKey()}`;
+    const begun = ledger.begin({ kind: 'digest', chatKey: 'group:1', idemKey: key });
+    // 重启前 detail 还停在 failed：B 的 sent 回执只存在于 outbox。
+    ledger.settle(begun.id, 'unknown', {
+      failedSegments: ['B', 'C'],
+      failedSegmentMeta: [{ id: 'digest', part: 1 }, { id: 'digest', part: 2 }],
+      segmentResults: {
+        'segment:digest|0': { state: 'sent', text: 'A' },
+        'segment:digest|1': { state: 'failed', text: 'B' },
+        'segment:digest|2': { state: 'failed', text: 'C' }
+      }
+    });
+    const b = store.beginSend('group:1', begun.id, { type: 'text', text: 'B', segmentId: 'digest', part: 1 });
+    store.finishSend(b, { messageId: 'm-b' });
+    const c = store.beginSend('group:1', begun.id, { type: 'text', text: 'C', segmentId: 'digest', part: 2 });
+    store.finishSend(c, { error: 'process killed', outcome: 'unknown' });
+    const batches = [];
+    const sender = {
+      sendTextBatch: async (_chatKey, messages, options = {}) => {
+        batches.push({ messages: [...messages], options });
+        return {
+          sent: messages.map((text, index) => ({
+            text, messageId: `m-${index}`,
+            segmentId: options.segmentIds?.[index],
+            part: options.segmentParts?.[index]
+          })),
+          failed: []
+        };
+      }
+    };
+    const f = fixture({ effects: ledger, sender, store });
+    await f.manager.runOnce({ forceUnknown: true });
+    assert.deepEqual(batches[0].messages, ['C'], 'outbox 已 sent 的 B 是送达证据，不能重发');
+    const detail = ledger.get('digest', key).detail;
+    assert.equal(detail.segmentResults['segment:digest|1'].state, 'sent');
+    assert.equal(ledger.get('digest', key).state, 'sent');
+  } finally { store.close(); }
+});
+
+test('旧格式：两条正文相同的失败分段，强制补跑各发一次', async () => {
+  const store = new ChatStore(0, { dataDir: fs.mkdtempSync(path.join(root, 'ledger-legacy-two-')) });
+  try {
+    for (let i = 0; i < 20; i += 1) {
+      store.appendIncoming('group:1', {
+        mid: `l2${i}`, ts: Date.now() - 60_000, senderId: '42', senderName: '群友', text: `第 ${i} 条`
+      }, { recordOnly: true });
+    }
+    const ledger = new EffectLedger(store.db);
+    const key = `digest:group:1:${todayKey()}`;
+    const begun = ledger.begin({ kind: 'digest', chatKey: 'group:1', idemKey: key });
+    ledger.settle(begun.id, 'failed', { failedSegments: ['B', 'B'] });
+    const first = store.beginSend('group:1', begun.id, { type: 'text', text: 'B' });
+    store.finishSend(first, { error: 'socket timeout', outcome: 'unknown' });
+    const second = store.beginSend('group:1', begun.id, { type: 'text', text: 'B' });
+    store.finishSend(second, { error: 'socket timeout', outcome: 'unknown' });
+    const sent = [];
+    const sender = {
+      sendTextBatch: async (_chatKey, messages, options = {}) => {
+        sent.push({ messages, options });
+        return { sent: messages.map((text, index) => ({ text, messageId: `m-${index}` })), failed: [] };
+      }
+    };
+    const f = fixture({ effects: ledger, sender, store });
+    await f.manager.runOnce({ forceUnknown: true });
+    assert.deepEqual(sent[0].messages, ['B', 'B'], '两条旧外发记录各算一段，不能合并成一条');
+    assert.equal(new Set(sent[0].options.segmentIds).size, 2, '两条旧记录要拿到不同的补发 ID');
+    assert.equal(ledger.get('digest', key).state, 'sent');
+  } finally { store.close(); }
+});
+
+test('自动补跑：failedSegments 之外的账本失败段也要一起补，不能结 sent 漏掉', async () => {
+  const store = new ChatStore(0, { dataDir: fs.mkdtempSync(path.join(root, 'ledger-extra-failed-')) });
+  try {
+    const ledger = new EffectLedger(store.db);
+    const key = `digest:group:1:${todayKey()}`;
+    const begun = ledger.begin({ kind: 'digest', chatKey: 'group:1', idemKey: key });
+    ledger.settle(begun.id, 'failed', {
+      failedSegments: ['B'],
+      segmentResults: {
+        'segment:digest|0': { state: 'sent', text: 'A' },
+        'row:R': { state: 'failed', text: 'X' }
+      }
+    });
+    const sent = [];
+    const sender = {
+      sendTextBatch: async (_chatKey, messages, options = {}) => {
+        sent.push({ messages, options });
+        return { sent: messages.map((text, index) => ({ text, messageId: `m-${index}` })), failed: [] };
+      }
+    };
+    const f = fixture({ effects: ledger, sender, store });
+    await f.manager.runOnce();
+    assert.deepEqual(sent[0].messages, ['X', 'B'], '账本里只存在于 segmentResults 的 X 也要补');
+    assert.equal(ledger.get('digest', key).state, 'sent');
+  } finally { store.close(); }
+});
+
+test('旧格式：新生成的 legacy ID 要避开账本里已占用的同名 ID', async () => {
+  const store = new ChatStore(0, { dataDir: fs.mkdtempSync(path.join(root, 'ledger-legacy-collision-')) });
+  try {
+    const ledger = new EffectLedger(store.db);
+    const key = `digest:group:1:${todayKey()}`;
+    const begun = ledger.begin({ kind: 'digest', chatKey: 'group:1', idemKey: key });
+    ledger.settle(begun.id, 'failed', {
+      failedSegments: ['X', 'Y'],
+      // Y 已经用掉 legacy-<day>-0；X 无 ID，不能也生成同一个。
+      failedSegmentMeta: [{}, { id: `legacy-${todayKey()}-0`, part: 0 }]
+    });
+    const sent = [];
+    const sender = {
+      sendTextBatch: async (_chatKey, messages, options = {}) => {
+        sent.push({ messages, options });
+        return { sent: messages.map((text, index) => ({ text, messageId: `m-${index}` })), failed: [] };
+      }
+    };
+    const f = fixture({ effects: ledger, sender, store });
+    await f.manager.runOnce({ forceUnknown: true });
+    assert.deepEqual(sent[0].messages, ['X', 'Y']);
+    assert.equal(new Set(sent[0].options.segmentIds).size, 2, '同一批的分段 ID 不能重复');
+    assert.ok(sent[0].options.segmentIds.includes(`legacy-${todayKey()}-0`));
+    assert.equal(ledger.get('digest', key).state, 'sent');
+  } finally { store.close(); }
+});
+
+test('旧格式：补发 ID 只迁移绑定的原始失败行，不碰同文的已发送段', async () => {
+  const store = new ChatStore(0, { dataDir: fs.mkdtempSync(path.join(root, 'ledger-legacy-bind-')) });
+  try {
+    for (let i = 0; i < 20; i += 1) {
+      store.appendIncoming('group:1', {
+        mid: `lb${i}`, ts: Date.now() - 60_000, senderId: '42', senderName: '群友', text: `第 ${i} 条`
+      }, { recordOnly: true });
+    }
+    const ledger = new EffectLedger(store.db);
+    const key = `digest:group:1:${todayKey()}`;
+    const begun = ledger.begin({ kind: 'digest', chatKey: 'group:1', idemKey: key });
+    // 老账本只有文本失败；同文的另一条早已发送，且 segmentResults 只留下了它的旧键。
+    ledger.settle(begun.id, 'failed', {
+      failedSegments: ['B'],
+      segmentResults: { 'row:1': { state: 'sent', text: 'B' } }
+    });
+    const sentOp = store.beginSend('group:1', begun.id, { type: 'text', text: 'B' });
+    store.finishSend(sentOp, { messageId: 'm-old' });
+    const failedOp = store.beginSend('group:1', begun.id, { type: 'text', text: 'B' });
+    store.finishSend(failedOp, { error: 'socket timeout', outcome: 'failed' });
+    const sent = [];
+    const sender = {
+      sendTextBatch: async (_chatKey, messages, options = {}) => {
+        sent.push({ messages, options });
+        return { sent: messages.map((text, index) => ({ text, messageId: `m-${index}` })), failed: [] };
+      }
+    };
+    const f = fixture({ effects: ledger, sender, store });
+    await f.manager.runOnce({ forceUnknown: true });
+    const retryId = sent[0].options.segmentIds[0];
+    assert.ok(retryId.startsWith('legacy-'));
+    const rows = store.db.prepare('SELECT rowid,state,payload FROM outbox ORDER BY rowid').all();
+    const failedRow = rows.find((row) => row.state === 'failed');
+    assert.equal(JSON.parse(failedRow.payload).segmentId, retryId, '补发 ID 要写回原始失败行');
+    const results = ledger.get('digest', key).detail.segmentResults;
+    assert.equal(results['row:1']?.state, 'sent', '同文已发送段的旧键不能被迁走');
+    assert.equal(results[`segment:${retryId}|0`]?.state, 'sent', '补发成功后按新分段 ID 记账');
+    assert.equal(Object.keys(results).filter((key) => key.startsWith('row:')).length, 1,
+      '原始失败行不在账本里时，不能把补发 ID 挂到同文旧段上');
   } finally { store.close(); }
 });
 

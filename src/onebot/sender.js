@@ -541,15 +541,23 @@ export class SendQueue {
       })
       : list;
     const hardSplitAt = Number(getConfig().send?.hardSplitAt) || 0;
+    const segmentIds = Array.isArray(options.segmentIds) ? options.segmentIds : [];
+    const segmentParts = Array.isArray(options.segmentParts) ? options.segmentParts : [];
     const parts = [];
-    for (const m of shaped) {
-      const plain = mdToPlain(String(m ?? ''), { preserveCode: options.preserveCode === true });
+    const partMeta = [];
+    for (let mi = 0; mi < shaped.length; mi++) {
+      const plain = mdToPlain(String(shaped[mi] ?? ''), { preserveCode: options.preserveCode === true });
       if (!plain) continue;
       // 最后防线：任何上游畸形路径漏下来的 "[object Object]" 到这儿直接拦掉，
       // 用户永远不该在 QQ 里看到这串字符。全被拦 → 下方抛"消息内容为空"回给模型。
       if (/^\[object Object\]$/.test(plain)) continue;
-      if (hardSplitAt > 0 && plain.length > hardSplitAt) parts.push(...splitForQQ(plain, hardSplitAt));
-      else parts.push(plain);
+      const split = hardSplitAt > 0 && plain.length > hardSplitAt ? splitForQQ(plain, hardSplitAt) : [plain];
+      const baseId = String(segmentIds[mi] ?? '').trim();
+      const basePart = Number.isInteger(segmentParts[mi]) ? segmentParts[mi] : 0;
+      for (let pi = 0; pi < split.length; pi++) {
+        parts.push(split[pi]);
+        partMeta.push(baseId ? { segmentId: baseId, part: basePart + pi } : null);
+      }
     }
     if (!parts.length) throw new Error('消息内容为空');
     // 同一 run 已有结果未知的发送：这批新的多分条整体不再开新消息（与其它发送入口同口径）。
@@ -563,6 +571,9 @@ export class SendQueue {
 
     const chain = this.#chain(chatKey);
     const promises = [];
+    // 批次准入只判一次：首条被 previous-unknown 拦住时，同批后面几条也不能继续外发。
+    // 已获准批次内的后续分条仍按原语义继续（第 2 条起是同一轮已经规划好的内容）。
+    const gate = { checked: false, admitted: false };
     for (let i = 0; i < parts.length; i++) {
       const text = parts[i];
       const isLast = i === parts.length - 1;
@@ -572,18 +583,18 @@ export class SendQueue {
       const mentionParts = mentionMembers.length && text.includes('@')
         ? buildMentionParts(text, mentionMembers) : null;
       promises.push(chain(async () => {
-        // 送达保护要在**批次真正开始**时再判一次：两个批次可能在入队前都通过了上面的预检，
-        // 第一批超时写成 unknown 后，第二批不能继续发（同 runId 的后续消息等人工核对）。
-        // 只查每批第一条；同一批内第 2 条起是已经规划好的续发，仍按原语义继续。
-        if (i === 0 && options.runId && this.store.hasUncertainEffects(options.runId)) {
-          throw new Error('Previous send delivery is uncertain');
+        if (!gate.checked) {
+          gate.checked = true;
+          gate.admitted = !(options.runId && this.store.hasUncertainEffects(options.runId));
         }
+        if (!gate.admitted) throw new Error('Previous send delivery is uncertain');
         assertCanSend(chatKey, options.signal, { gameScoped: options.gameScoped === true });
         this.#checkRate(chatKey);
         // 先亮"正在输入"再等间隔：对方看到的状态是"它正在打字"，而不是干等（私聊限定）。
         await this.#signalTyping(kind, id, options);
         if (gap > 0) await sleepAbortable(gap, options.signal);
-        const data = await this.#deliver(chatKey, options, { type: 'text', text }, () => (
+        const meta = partMeta[i] || null;
+        const data = await this.#deliver(chatKey, options, { type: 'text', text, ...(meta || {}) }, () => (
           mentionParts
             ? this.onebot.sendRichText(kind, id, mentionParts, {
               replyToMessageId: i === 0 ? options.replyToMessageId : null,
@@ -609,7 +620,7 @@ export class SendQueue {
           eventKind: options.eventKind || 'message'
           });
         this.onSent?.({ chatKey, text, messageId: data?.message_id ?? null });
-        });        return { text, messageId: data?.message_id ?? null, at: formatClockTime(ts), atMs: ts };
+        });        return { text, messageId: data?.message_id ?? null, at: formatClockTime(ts), atMs: ts, ...(meta || {}) };
       }));
     }
 
@@ -621,7 +632,7 @@ export class SendQueue {
       if (r.status === 'fulfilled') sent.push(r.value);
       // 带上 index 和原文：调用方需要知道"哪一条"失败了（才能重发或告知模型）。
       // 原先 failed 里只有 error，没有任何定位信息。
-      else failed.push({ index: i, text: parts[i], error: String(r.reason?.message ?? r.reason), code: String(r.reason?.code || '') });
+      else failed.push({ index: i, text: parts[i], ...(partMeta[i] || {}), error: String(r.reason?.message ?? r.reason), code: String(r.reason?.code || '') });
     }
     // 部分成功也要让调用方知道：原先只在"全败"时抛错，部分成功会静默丢消息
     if (failed.length > 0) {

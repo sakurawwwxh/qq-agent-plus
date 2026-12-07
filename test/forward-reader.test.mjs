@@ -876,6 +876,50 @@ test('新查到的同名文件没有地址时，保留缓存里可用的图片�
   assert.equal(images.length, 1, '新记录只有 file 时不能盖掉缓存里的可用地址');
 });
 
+test('新地址解码失败时回退到缓存地址', async () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1ZkAAAAASUVORK5CYII=';
+  const entry = {
+    mid: '-808', text: '[合并转发聊天记录]', eventKind: 'message',
+    media: [{ kind: 'image', file: 'pic.jpg', url: `base64://${png}` }]
+  };
+  const ctx = {
+    chatKey: 'group:1',
+    store: { findByMid: () => entry, updateByMid: () => true },
+    onebot: {
+      getMsg: async () => ({ message: [{ type: 'image', data: { file: 'pic.jpg', url: 'base64://' } }] }),
+      call: async (action) => {
+        if (action === 'get_image') return { url: `base64://${png}` };
+        throw new Error('forward unavailable');
+      }
+    }
+  };
+  const tool = buildToolDefs().find((t) => t.name === 'get_message_images');
+  const result = await tool.execute(ctx, { messageId: '-808' });
+  assert.equal(result.content.filter((part) => part.type === 'image_url').length, 1);
+});
+
+test('缓存地址也坏掉时按 file 向协议端换地址', async () => {
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z1ZkAAAAASUVORK5CYII=';
+  const entry = {
+    mid: '-809', text: '[合并转发聊天记录]', eventKind: 'message',
+    media: [{ kind: 'image', file: 'bad-cache.jpg', url: 'base64://' }]
+  };
+  const ctx = {
+    chatKey: 'group:1',
+    store: { findByMid: () => entry, updateByMid: () => true },
+    onebot: {
+      getMsg: async () => ({ message: [{ type: 'image', data: { file: 'bad-cache.jpg' } }] }),
+      call: async (action, args) => {
+        if (action === 'get_image' && args.file === 'bad-cache.jpg') return { url: `base64://${png}` };
+        throw new Error('forward unavailable');
+      }
+    }
+  };
+  const tool = buildToolDefs().find((t) => t.name === 'get_message_images');
+  const result = await tool.execute(ctx, { messageId: '-809' });
+  assert.equal(result.content.filter((part) => part.type === 'image_url').length, 1);
+});
+
 test('节点只有嵌套转发时也要展开，并把内层图片带回外层', async () => {
   const { expandForwardNodes } = await import('../src/onebot/onebot.js');
   const outer = [{ sender: { nickname: '外层' }, message: [{ type: 'forward', data: { id: 'inner-only' } }] }];

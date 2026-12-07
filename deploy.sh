@@ -360,6 +360,8 @@ RSYNC_PRESERVE=(
   --exclude=/.env
   --exclude='/.env.*'
   --exclude='*.log'
+  # 数据/安装共享锁：不能被 rsync --delete 删掉（restore/启动正在用）
+  --exclude=/locks/
   # 更新器跑测试时会在 checkout 根建这两个目录（runner 会在 rsync 前删掉，这里再兜一层：
   # rsync 是 `-a --delete` 从 checkout 根同步的，根目录多什么就会被部署什么）
   --exclude='/.auto-update-test-*/'
@@ -399,6 +401,12 @@ if [[ "$DATA_CANON" == "$INSTALL_CANON/"* ]]; then
   DATA_REL="${DATA_CANON#"$INSTALL_CANON"/}"
   DATA_REL_ESC="$(rsync_escape "$DATA_REL")"
   RSYNC_PRESERVE+=(--exclude="/$DATA_REL_ESC/")
+  # restore 在数据目录同级留下 pre-restore / restore-partial / restore-failed 快照；
+  # 它们不在源码树里，rsync --delete 会把唯一一份恢复前副本删掉。按数据目录名
+  # 精确排除同名后缀，部署和自动更新都会走这组规则。
+  for RESTORE_SUFFIX in pre-restore- restore-partial- restore-failed-; do
+    RSYNC_PRESERVE+=(--exclude="/$DATA_REL_ESC.${RESTORE_SUFFIX}*")
+  done
 else
   RSYNC_PRESERVE+=(--exclude=/data/)
 fi

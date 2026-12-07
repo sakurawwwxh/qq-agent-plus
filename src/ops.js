@@ -1231,7 +1231,8 @@ async function cmdBackup(args) {
   }
   let backupLock;
   try {
-    backupLock = acquireMaintenanceLock(cfg.dataDir, { kind: 'backup' });
+    // 备份和 restore/启动共用交接锁：停服后的实例锁复查和 tar 期间不允许服务启动。
+    backupLock = acquireMaintenanceLock(cfg.dataDir, { kind: 'backup', withTransition: true });
   } catch (error) {
     ngLine(`无法开始备份：${error?.message || error}`);
     return 1;
@@ -1354,6 +1355,7 @@ async function cmdBackup(args) {
     if (credsTemp) {
       try { fs.rmSync(credsTemp, { recursive: true, force: true }); } catch { /* 忽略 */ }
     }
+    backupLock.releaseTransition();
     // 只恢复原本在跑的服务；备份前就停着的保持停止，不能被一次备份顺手拉起。
     if (serviceManaged && serviceWasActive) {
       const start = systemctlUser(['start', cfg.service], { timeout: 60000 });

@@ -95,6 +95,7 @@ docker compose up -d agent
 
 ```bash
 docker volume create qq-agent-data
+docker volume create qq-agent-locks
 docker run -d --name qq-agent \
   --restart unless-stopped \
   --init \
@@ -104,12 +105,19 @@ docker run -d --name qq-agent \
   --stop-timeout 30 \
   -p 127.0.0.1:3210:3210 \
   -v qq-agent-data:/data \
+  -v qq-agent-locks:/locks \
+  -e QQ_AGENT_LOCK_DIR=/locks \
   -e QQ_AGENT_RUNTIME=docker \
   -e QQ_AGENT_SNOWLUMA_CONFIG_WAIT_MS=0 \
   -e QQ_AGENT_ONEBOT_WS_URL=ws://<协议端主机>:3001 \
   -e QQ_AGENT_ONEBOT_HTTP_URL=http://<协议端主机>:3000 \
   ghcr.io/sakurawwwxh/qq-agent-plus:<版本>
 ```
+
+`/data` 是业务数据卷，`/locks` 是恢复/启动交接锁卷；只读根文件系统下两者都必须挂可写卷。
+镜像也声明了 `VOLUME ["/locks"]`，旧 compose 暂时没补挂载时会得到匿名卷，应用仍能启动；
+但宿主机 `node src/ops.js restore` 必须使用同一个锁目录，否则恢复与容器启动无法互斥，所以
+正式部署仍应显式挂载并把 `QQ_AGENT_LOCK_DIR` 指到 `/locks`。
 
 固定具体版本或 digest，不要用 `latest`；这样升级和回滚都可预期。
 
@@ -202,11 +210,14 @@ QQ_AGENT_IMAGE=ghcr.io/sakurawwwxh/qq-agent-plus:<上一个版本> docker compos
 
 1. **先更新 compose 文件**：本次新增了 SnowLuma 配置挂载和 OneBot 令牌同步，只 `pull` 镜像不够。
    在仓库目录 `git pull`，或重新下载 `docker-compose.yml`。
-2. 把 compose 里的 `QQ_AGENT_IMAGE` 改到目标版本（或显式传变量），再
+2. **补共享锁挂载**：agent 服务需要有 `- ./locks:/locks` 和 `QQ_AGENT_LOCK_DIR: /locks`。
+   旧 compose 不补也能启动（镜像给 `/locks` 一个匿名卷），但宿主机 `ops restore` 无法和
+   容器启动共用同一把恢复锁。
+3. 把 compose 里的 `QQ_AGENT_IMAGE` 改到目标版本（或显式传变量），再
    `docker compose pull && docker compose up -d`；数据卷不动，不需要迁移数据。
-3. 如果升级前控制台显示“观察模式”，到 控制 → 运行模式 切到**活跃**（旧配置不会被自动改成 active）。
-4. 如果 noVNC 密码变了，看 `docker compose logs snowluma`（`VNC_PASSWD` 留空时是随机生成的）。
-5. 固定了旧镜像 digest 的，把 `QQ_AGENT_IMAGE` 改回 `...:1.0.1` 或新 digest 后再 pull。
+4. 如果升级前控制台显示“观察模式”，到 控制 → 运行模式 切到**活跃**（旧配置不会被自动改成 active）。
+5. 如果 noVNC 密码变了，看 `docker compose logs snowluma`（`VNC_PASSWD` 留空时是随机生成的）。
+6. 固定了旧镜像 digest 的，把 `QQ_AGENT_IMAGE` 改回 `...:1.0.1` 或新 digest 后再 pull。
 
 **裸机 systemd 部署不受影响**：这次只改了 Docker 路径，服务器上的 `qq-agent-linux.service`
 继续按原来的方式升级即可；只有想迁到 Docker 时才需要处理数据目录与旧协议端容器。

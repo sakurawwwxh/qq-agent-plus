@@ -5,9 +5,10 @@ import path from 'node:path';
 import test from 'node:test';
 
 const { acquireMaintenanceLock, createSignalGuard } = await import('../src/core/maintenance.js');
+const { acquireDataDirTransitionLock, dataDirLockDir, dataDirLockKey } = await import('../src/core/instance-lock.js');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-maint-'));
-const lockPathFor = (dataDir) => path.join(path.dirname(dataDir), `.${path.basename(dataDir)}.maintenance.lock`);
+const lockPathFor = (dataDir) => path.join(dataDirLockDir(dataDir), `${dataDirLockKey(dataDir)}.maintenance.lock`);
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 test('维护锁：同一数据目录只允许一个持有者，release 后可再次获取', () => {
@@ -96,6 +97,23 @@ test('维护锁：新鲜的 takeover 锁会挡住并发的陈旧锁接管', () =
   } finally {
     fs.rmSync(takeoverFile, { force: true });
     fs.rmSync(lockFile, { force: true });
+  }
+});
+
+test('维护锁可选同时持有恢复交接锁，启动服务前可单独释放', () => {
+  const lock = acquireMaintenanceLock(dir, { kind: 'backup', withTransition: true });
+  try {
+    assert.ok(lock.transition, 'withTransition 要真的拿到交接锁');
+    assert.throws(() => acquireDataDirTransitionLock(dir, { timeoutMs: 100 }),
+      (error) => error.code === 'E_INSTANCE_LOCKED');
+    lock.releaseTransition();
+    // 交接锁放开后应用可以启动；维护锁仍挡着第二个备份/恢复。
+    const transition = acquireDataDirTransitionLock(dir);
+    transition.release();
+    assert.throws(() => acquireMaintenanceLock(dir, { kind: 'restore' }),
+      (error) => error.code === 'E_MAINTENANCE_BUSY');
+  } finally {
+    lock.release();
   }
 });
 

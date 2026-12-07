@@ -87,6 +87,15 @@ function mediaKey(item) {
 export function mergeViewableMedia(...lists) {
   const out = [];
   const index = new Map();
+  const urlsOf = (item) => [item?.url, ...(Array.isArray(item?.fallbackUrls) ? item.fallbackUrls : [])]
+    .map((url) => String(url || '').trim()).filter(Boolean);
+  const mergeOne = (prev, next) => {
+    const urls = [];
+    for (const url of [...urlsOf(prev), ...urlsOf(next)]) if (!urls.includes(url)) urls.push(url);
+    const base = String(prev.url || '').trim() ? prev : (String(next.url || '').trim() ? next : prev);
+    const fallbackUrls = urls.filter((url) => url !== String(base.url || '').trim());
+    return fallbackUrls.length ? { ...base, fallbackUrls } : base;
+  };
   for (const list of lists) {
     for (const item of (Array.isArray(list) ? list : [])) {
       if (!item || (item.kind !== 'image' && item.kind !== 'video')) continue;
@@ -96,9 +105,9 @@ export function mergeViewableMedia(...lists) {
         out.push(item);
         continue;
       }
-      // 新查到的记录可能只有 file、没有可用地址：不能把缓存里同一张图的 url 盖掉。
+      // 同一张图可能同时有新地址和缓存地址：保留候选列表，下载失败时再换下一个。
       const at = index.get(key);
-      if (!String(out[at].url || '').trim() && String(item.url || '').trim()) out[at] = item;
+      out[at] = mergeOne(out[at], item);
     }
   }
   return out;

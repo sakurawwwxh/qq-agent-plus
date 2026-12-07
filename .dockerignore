@@ -5,6 +5,7 @@
 .gitattributes
 node_modules
 data
+locks
 test
 audit
 .mimosa

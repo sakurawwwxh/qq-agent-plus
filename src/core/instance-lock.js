@@ -347,12 +347,83 @@ function acquireGuard(file) {
 }
 
 /**
+ * 数据/安装目录的共享锁目录：默认是数据目录同级的 locks/。
+ * Docker 通过 QQ_AGENT_LOCK_DIR=/locks + `./locks:/locks` 把它映射到同一宿主目录，
+ * 宿主机 ops 默认也算出同一个 `<data 父目录>/locks`，两边不会各拿一把锁。
+ */
+export function dataDirLockDir(dataDir) {
+  const configured = String(process.env.QQ_AGENT_LOCK_DIR || '').trim();
+  if (configured) return path.resolve(configured);
+  return path.join(path.dirname(canonicalDataDir(dataDir)), 'locks');
+}
+
+/** 同一父目录下多个数据目录时，用稳定实例 ID 区分锁文件；不能只看目录名。 */
+export function dataDirLockKey(dataDir) {
+  const explicit = String(process.env.QQ_AGENT_INSTANCE_ID || '').trim();
+  if (explicit) return explicit.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80) || 'instance';
+  const lockDir = dataDirLockDir(dataDir);
+  const idFile = path.join(lockDir, '.instance-id');
+  const valid = (value) => /^[A-Za-z0-9._-]{6,80}$/.test(String(value || '').trim());
+  const read = () => {
+    try {
+      const value = fs.readFileSync(idFile, 'utf8').trim();
+      return valid(value) ? value : '';
+    } catch { return ''; }
+  };
+  // 首次并发启动时另一个进程可能刚 create、还没写完：短暂重读，不能把瞬时半写
+  // 当成永久损坏，也不能在无效内容上现场换随机 ID。
+  const readSettled = () => {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const value = read();
+      if (value) return value;
+      sleep(10);
+    }
+    return '';
+  };
+  const fail = (detail) => {
+    const error = new Error(`实例锁标识不可用（${detail}）：${idFile}。请确认锁目录可写，或设置 QQ_AGENT_INSTANCE_ID。`);
+    error.code = 'E_INSTANCE_LOCKED';
+    throw error;
+  };
+  let exists = false;
+  try { exists = fs.existsSync(idFile); } catch { exists = false; }
+  if (exists) {
+    const value = readSettled();
+    // 文件存在但内容无效：绝不能现场换一个随机 ID 继续跑，否则两次获取会各拿一把锁。
+    if (!value) fail('文件存在但内容无效');
+    return value;
+  }
+  // 兼容上一个版本把 ID 写在数据目录里的部署：搬进恢复不会替换的 locks/。
+  let legacy = '';
+  try {
+    const value = fs.readFileSync(path.join(canonicalDataDir(dataDir), '.instance-id'), 'utf8').trim();
+    if (valid(value)) legacy = value;
+  } catch { /* 新部署 */ }
+  const generated = legacy || crypto.randomBytes(16).toString('hex');
+  try {
+    fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(idFile, generated, { mode: 0o600, flag: 'wx' });
+  } catch (error) {
+    if (error?.code === 'EEXIST') {
+      const raced = readSettled();
+      if (raced) return raced;
+      fail('并发创建后内容无效');
+    }
+    fail(`无法写入（${error?.message ?? error}）`);
+  }
+  const saved = readSettled();
+  if (!saved) fail('写入后无法读回有效标识');
+  return saved;
+}
+
+/**
  * 数据目录恢复/启动交接锁：放在数据目录**外面**（数据目录会被 restore 整体改名），
  * restore 从检查实例锁到目录替换完成都持有它，应用启动先拿它再拿实例锁。
  */
 export function acquireDataDirTransitionLock(dataDir, { timeoutMs = 10 * 60 * 1000 } = {}) {
-  const resolved = path.resolve(dataDir);
-  const lockPath = `${resolved}.restore.lock.sqlite`;
+  // 只用所有参与者都看得见的共享目录；不再回退到进程自己的 os.tmpdir()，
+  // 否则不同 TMPDIR/容器命名空间会各拿一把锁，restore 与启动失去互斥。
+  const lockPath = path.join(dataDirLockDir(dataDir), `${dataDirLockKey(dataDir)}.restore.lock.sqlite`);
   return acquireSqliteMutex(lockPath, { timeoutMs, label: '数据目录恢复/启动锁' });
 }
 

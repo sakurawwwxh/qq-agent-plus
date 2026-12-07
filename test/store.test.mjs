@@ -233,6 +233,43 @@ describe('ChatStore', () => {
     assert.deepEqual(bLast.failedSegments, ['two']);
   });
 
+  it('补发成功后，历史 failed 行不再把同一分段判成未发', (t) => {
+    const { store } = fixture(t);
+    store.appendIncoming('group:23', { mid: 23, ts: Date.now(), senderId: '42', text: 'digest' });
+    const lease = store.claimUnread('group:23');
+    const one = store.beginSend('group:23', lease.id, { type: 'text', text: 'A', segmentId: 'digest', part: 0 });
+    const two = store.beginSend('group:23', lease.id, { type: 'text', text: 'B', segmentId: 'digest', part: 1 });
+    store.finishSend(one, { error: 'response lost' });
+    store.finishSend(two, { error: 'response lost' });
+    store.failLease(lease.id, 'Delivery uncertain; batch held for operator review');
+    store.reconcileUnknownOperation(one, 'sent');
+    const failed = store.reconcileUnknownOperation(two, 'failed');
+    assert.equal(failed.allSent, false);
+
+    // 补发 B：新尝试超时后人工确认已收到；旧 failed 行仍在，但按分段取最后一次结果。
+    const retry = store.beginSend('group:23', lease.id, { type: 'text', text: 'B', segmentId: 'digest', part: 1 });
+    store.finishSend(retry, { error: 'response lost' });
+    const recovered = store.reconcileUnknownOperation(retry, 'sent');
+    assert.equal(recovered.remaining, 0);
+    assert.equal(recovered.allSent, true, '同一分段补发成功应覆盖历史失败尝试');
+    assert.deepEqual(recovered.failedSegments, []);
+  });
+
+  it('相同正文的两条外发不会被当成同一分段合并', (t) => {
+    const { store } = fixture(t);
+    store.appendIncoming('group:24', { mid: 24, ts: Date.now(), senderId: '42', text: 'same' });
+    const lease = store.claimUnread('group:24');
+    const first = store.beginSend('group:24', lease.id, { type: 'text', text: 'same' });
+    const second = store.beginSend('group:24', lease.id, { type: 'text', text: 'same' });
+    store.finishSend(first, { error: 'response lost' });
+    store.finishSend(second, { error: 'response lost' });
+    store.failLease(lease.id, 'Delivery uncertain; batch held for operator review');
+    assert.equal(store.reconcileUnknownOperation(first, 'failed').allSent, false);
+    const last = store.reconcileUnknownOperation(second, 'sent');
+    assert.equal(last.allSent, false, '另一条同文失败不能被 sent 覆盖');
+    assert.deepEqual(last.failedSegments, ['same']);
+  });
+
   it('reconcile 不允许把仍在发送的 sending 行提前改成终态', (t) => {
     const { store } = fixture(t);
     append(store, 1);

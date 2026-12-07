@@ -11,9 +11,20 @@
 set -eu
 
 DATA_DIR="${QQ_AGENT_DATA_DIR:-/data}"
+LOCK_DIR="${QQ_AGENT_LOCK_DIR:-$(dirname "$DATA_DIR")/locks}"
 
 if [ "$(id -u)" = "0" ]; then
   mkdir -p "$DATA_DIR"
+  # 锁目录也要可写：bind mount 进来的 ./locks 通常属于 root，而应用会降权到 node。
+  mkdir -p "$LOCK_DIR" 2>/dev/null || true
+  chown -R node:node "$LOCK_DIR" 2>/dev/null || true
+  chmod 700 "$LOCK_DIR" 2>/dev/null || true
+  # 只读根 + 没挂 /locks 时，mkdir/chown 都会被吞掉；必须在这里明确失败，
+  # 否则应用稍后才报一句“实例锁标识不可用”，用户看不出是漏了卷。
+  if command -v gosu >/dev/null 2>&1 && ! gosu node test -w "$LOCK_DIR"; then
+    echo "[docker] 锁目录不可写：$LOCK_DIR。请挂载可写卷（compose 已配 ./locks:/locks，docker run 需 -v qq-agent-locks:/locks）。" >&2
+    exit 1
+  fi
   # NFS root-squash / 只读卷等场景 chown 会失败：不在这里中断，交给 bootstrap 的写测试
   # 给出带宿主机修法的错误。
   chown -R node:node "$DATA_DIR" 2>/dev/null || true

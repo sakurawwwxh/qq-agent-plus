@@ -171,6 +171,23 @@ test('备份校验：零字节消息库失败，结构完整的空库通过', { 
   const validDrill = runOps(['backup', '--drill', '--from', valid, '--no-encrypt', '--data', data]);
   assert.equal(validDrill.status, 0, validDrill.stdout + validDrill.stderr);
   assert.match(`${validDrill.stdout}${validDrill.stderr}`, /演练通过/);
+
+  // messages.sqlite 是目录、旁边另有正常 SQLite：不能被当成有效归档。
+  const otherDb = path.join(root, 'other.sqlite');
+  const other = openDatabase(otherDb);
+  try { other.exec('CREATE TABLE note (x TEXT)'); } finally { other.close(); }
+  const directoryDb = path.join(root, 'directory-messages.tar.gz');
+  fs.writeFileSync(directoryDb, buildTar([
+    { name: 'config.json', data: '{"server":{"token":"x"}}' },
+    { name: 'messages.sqlite', type: '5' },
+    { name: 'other.sqlite', data: fs.readFileSync(otherDb) }
+  ]));
+  const directoryDrill = runOps(['backup', '--drill', '--from', directoryDb, '--no-encrypt', '--data', data]);
+  assert.notEqual(directoryDrill.status, 0, directoryDrill.stdout + directoryDrill.stderr);
+  assert.match(`${directoryDrill.stdout}${directoryDrill.stderr}`, /不是普通文件/);
+  const directoryRestore = runOps(['restore', '--from', directoryDb, '--no-encrypt', '--data', target, '--confirm']);
+  assert.notEqual(directoryRestore.status, 0, 'messages.sqlite 是目录的归档必须拒绝恢复');
+  assert.equal(fs.readFileSync(path.join(target, 'config.json'), 'utf8'), sentinel);
 });
 
 test('--include-stack-creds 从部署路径取 snowluma/.env（不是源码父目录）', { skip: skipTar }, (t) => {
