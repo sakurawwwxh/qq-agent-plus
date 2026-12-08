@@ -191,6 +191,39 @@ test('多段核对：同文不同编号的失败段不能被本次核对按正�
   assert.deepEqual(effectCalls.patch[0][1].failedSegmentMeta, [{ id: 'digest', part: 1 }]);
 });
 
+test('旧账本同文无 ID：一条确认回执只能抵消一条记录，不能整批结 sent', async () => {
+  const { invoke, effectCalls } = harness({ result: 'sent', confirm: true }, {
+    singleResult: {
+      operationId: 'op-legacy-same', runId: 'run1', chatKey: 'group:1', result: 'sent',
+      remaining: 0, allSent: false, failedSegments: ['SAME'], payloadText: 'SAME',
+      segmentKey: 'row:new-1',
+      segments: [{ key: 'row:new-1', state: 'sent', text: 'SAME' }]
+    },
+    effectCurrent: { state: 'unknown', detail: { failedSegments: ['SAME', 'SAME'] } }
+  });
+  await invoke('POST', '/api/chats/group_1/unknown-operations/op-legacy-same/reconcile');
+  assert.equal(effectCalls.settle[0]?.[1], 'failed', '第二段同文旧记录没有送达凭据，整批不能结 sent');
+  assert.deepEqual(effectCalls.patch[0][1].failedSegments, ['SAME']);
+  assert.deepEqual(effectCalls.patch[0][1].failedSegmentMeta, [{ id: '', part: 0 }]);
+});
+
+test('旧账本同文无 ID：两次确认各抵消一条，最后能正常结 sent', async () => {
+  const { invoke, effectCalls } = harness({ result: 'sent', confirm: true }, {
+    singleResult: {
+      operationId: 'op-legacy-same-2', runId: 'run1', chatKey: 'group:1', result: 'sent',
+      remaining: 0, allSent: false, failedSegments: ['SAME'], payloadText: 'SAME',
+      segmentKey: 'row:new-1',
+      segments: [{ key: 'row:new-1', state: 'sent', text: 'SAME' }]
+    },
+    effectCurrent: { state: 'unknown', detail: { failedSegments: ['SAME', 'SAME'] } }
+  });
+  await invoke('POST', '/api/chats/group_1/unknown-operations/op-legacy-same-2/reconcile');
+  assert.equal(effectCalls.settle[0]?.[1], 'failed');
+  await invoke('POST', '/api/chats/group_1/unknown-operations/op-legacy-same-2/reconcile');
+  assert.equal(effectCalls.settle.at(-1)?.[1], 'sent', '第二条也确认后不能留下合成失败键');
+  assert.deepEqual(effectCalls.patch.at(-1)[1].failedSegments, []);
+});
+
 test('多段核对：两段都确认收到后账本结为 sent，且失败分段清空', async () => {
   const { invoke, effectCalls } = harness({ result: 'sent', confirm: true }, {
     singleResult: {

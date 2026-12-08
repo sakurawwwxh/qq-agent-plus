@@ -113,7 +113,15 @@ export function probeIsolation({ pluginDir, spawn = spawnSync, nodePath = proces
     return verdict;
   }
   const runNode = spawn;
-  const attempt = (args) => runNode(nodePath, [...args, '-e', ''], { encoding: 'utf8', timeout: 20000 });
+  // 探测的是"插件进程在宿主剥掉启动注入变量后还能不能跑"；不能把 NODE_OPTIONS
+  // 带进权限模型探测，否则测试/运行时的一个 --import 预加载落在白名单外，
+  // 会把整批插件误判成不支持隔离。
+  const probeEnv = { ...process.env };
+  delete probeEnv.NODE_OPTIONS;
+  delete probeEnv.NODE_PATH;
+  const attempt = (args) => runNode(nodePath, [...args, '-e', ''], {
+    encoding: 'utf8', timeout: 20000, env: probeEnv
+  });
   const first = attempt(pluginNodeArgs({ pluginDir }));
   if (first?.status === 0) { probeCache.set(cacheKey, { ok: true }); return probeCache.get(cacheKey); }
   // 某些老版本的 --disable-warning 写法不同 → 去掉它再试一次，别因为一条警告就判定隔离不可用

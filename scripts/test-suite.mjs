@@ -10,10 +10,11 @@
 // 为什么必须在子进程里设：os.tmpdir() 在进程启动时读环境变量（Node 文档口径），
 // 在本进程里改已经晚了；只有 spawn 出去的子进程才会读到新的值。
 //
-// 安全边界：基础目录仍取当前 os.tmpdir()（即尊重用户已设的 TMPDIR/TMP/TEMP），只删
-// 我们自己 mkdtemp 出来的那一层；绝不删启动时就已存在的临时目录内容。作为兜底，运行期间
-// 新出现在基准目录下、名字以 qq- 开头的目录也会被清掉（见 cleanup 里的说明）。
-// 清理在正常退出、测试失败、以及收到 SIGINT/SIGTERM 时都会执行。
+// 安全边界：基础目录仍取当前 os.tmpdir()（即尊重用户已设的 TMPDIR/TMP/TEMP），只创建并
+// 删除本次运行专属的 qq-test-root-*。绝不扫描基础目录下其它 qq-* 目录：并发跑的另一轮
+// 测试、外部任务刚创建的目录都可能是活的，按名字前缀猜归属迟早会误删。个别用例若给
+// 子进程传了自定义 env，必须显式带上 TMPDIR/TMP/TEMP（或指到 fixture 目录），不能靠
+// 事后扫目录兜底。清理在正常退出、测试失败、以及收到 SIGINT/SIGTERM 时都会执行。
 //
 // 用法：
 //   node scripts/test-suite.mjs             # = npm test（单元 + 提示词/渲染/滚动/用量回归）
@@ -24,9 +25,11 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// 并行测试文件共用 TMPDIR 时，默认锁目录会撞在一起；preload 按测试文件分目录。
+const LOCK_ISOLATION = `--import=${pathToFileURL(path.join(repoRoot, 'test/helpers/isolate-lock-dir.mjs')).href}`;
 
 // 单元用例即目录清单：等价于 `node --test test/*.test.mjs`，但不依赖 shell 展开 glob
 // （npm 在 Windows 下走 cmd.exe，glob 不展开，交给 shell 会在跨平台时掉用例）。
@@ -49,6 +52,8 @@ const SUITES = {
     [process.execPath, ['test/usage-e2e.mjs']],
   ],
   local: [[process.execPath, ['test/local/run.mjs']]],
+  // 清理语义回归探针：只等外部放行后退出，不跑用例；由 test-suite-cleanup.test.mjs 驱动。
+  'cleanup-probe': [[process.execPath, ['test/fixtures/cleanup-probe.mjs']]],
   // 覆盖率：与 unit 同一批文件，只是多一个 Node 内置覆盖率开关；
   // 走这里可以复用 TMPDIR 重定向与统一清理。
   // 2026-11-05 基线：line 68.15% / branch 70.06% / funcs 73.58%，门槛各留约 1 个点余量。
@@ -72,20 +77,8 @@ if (!commands) {
   process.exit(2);
 }
 
-// 重定向基准：先取当前 tmpdir（尊重用户已设的 TMPDIR/TMP/TEMP），并记下里面已有的
-// qq-* 目录；启动时就存在的（用户或上一次留下的）一律不动，清理只针对新建的。
-const baseTmp = os.tmpdir();
-const preexisting = new Set(fs.readdirSync(baseTmp).filter((n) => n.startsWith('qq-')));
-// ⚠️ 运行中的服务也会在系统 tmp 下建工作目录（image-downsample 的 qq-ffmpeg-/qq-ffprobe-、
-// 运维脚本的 qq-agent-face-names-/qq-agent-model-key-）。它们和"漏网测试子进程的产物"
-// 从名字上无法区分，只能按已知前缀排除：在部署机上跑 npm test 时误删正在跑的 ffmpeg
-// 工作目录，会让那次图片/GIF 处理直接失败（2026-10-09 审查）。新增运行时 tmp 前缀时同步这里。
-const RUNTIME_TMP_PREFIXES = [
-  'qq-ffmpeg-', 'qq-ffprobe-', 'qq-agent-face-names-', 'qq-agent-model-key-',
-  'qq-diagnose-', 'qq-diagnose-fallback-', 'qq-stack-creds-',
-  'qq-backup-drill-', 'qq-restore-', 'qq-agent-local-'
-];
-const tmpRoot = fs.mkdtempSync(path.join(baseTmp, 'qq-test-root-'));
+// 本次运行唯一的临时根目录：子进程的 TMPDIR/TMP/TEMP 全部指向它，退出时只删它。
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-test-root-'));
 let cleaned = false;
 function rmBestEffort(target) {
   // maxRetries/retryDelay：子进程（尤其是 node --test 拉起的用例孙进程）在被杀后
@@ -101,36 +94,18 @@ function cleanup() {
     // 清理失败不应覆盖测试结果，但要能看见。
     console.error(`[test-suite] 临时目录清理失败：${tmpRoot} —— ${err.message}`);
   }
-  // 兜底：个别用例直接 spawn 子进程时没有把 process.env 一起传过去
-  // （例如 test/deployment-*.test.mjs 里的 `env: { HOME, PATH }`），子进程看到的
-  // TMPDIR 是空的，它的 os.tmpdir() 就落回系统默认目录，绕过上面的重定向、把 qq-*
-  // 散在那里。这里只清「本次运行期间新出现的 qq-* 目录」，启动时已存在的绝不动。
-  // 只认目录：避免误删用户重定向到 /tmp 的 qq-*.txt 之类的普通文件。
-  try {
-    for (const entry of fs.readdirSync(baseTmp, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !entry.name.startsWith('qq-')) continue;
-      if (RUNTIME_TMP_PREFIXES.some((p) => entry.name.startsWith(p))) continue;   // 可能是运行中服务的目录，别动
-      if (preexisting.has(entry.name) || entry.name === path.basename(tmpRoot)) continue;
-      // ⚠️ 别的 test-suite 实例的根目录（qq-test-root-*）：它在启动**之后**出现，所以不在
-      // preexisting 里 —— 原来的写法会把**并发跑的另一个实例**的根删掉，那个实例里的用例随后
-      // 报 `mkdtemp ENOENT`（2026-10-17 实测：两个 run 并行，NNP 那轮恰好挂在构建戳用例上）。
-      // 根目录由它自己的 cleanup() 负责；只清超过 6 小时的（确认是死掉的残留）。
-      if (entry.name.startsWith('qq-test-root-')) {
-        let ageMs = 0;
-        try { ageMs = Date.now() - fs.statSync(path.join(baseTmp, entry.name)).mtimeMs; } catch { ageMs = 0; }
-        if (ageMs < 6 * 60 * 60 * 1000) continue;
-      }
-      rmBestEffort(path.join(baseTmp, entry.name));
-    }
-  } catch (err) {
-    console.error(`[test-suite] 兜底清理失败：${err.message}`);
-  }
 }
 
 // 子进程只继承我们重定向后的临时目录，其余环境原样透传。
 // 单元测试会频繁 createApp().start()；默认配置里的技能索引是真实 GitHub 地址，
 // 启动预热会让每个测试都发一次外网请求（离线 CI 还会拖到超时）。测试集里统一关掉。
-const childEnv = { ...process.env, TMPDIR: tmpRoot, TMP: tmpRoot, TEMP: tmpRoot, QQ_AGENT_SKIP_INDEX_WARM: '1', QQ_AGENT_SKIP_NETWORK_PROBES: '1' };
+const childEnv = {
+  ...process.env,
+  TMPDIR: tmpRoot, TMP: tmpRoot, TEMP: tmpRoot,
+  NODE_OPTIONS: [String(process.env.NODE_OPTIONS || '').trim(), LOCK_ISOLATION].filter(Boolean).join(' '),
+  QQ_AGENT_SKIP_INDEX_WARM: '1',
+  QQ_AGENT_SKIP_NETWORK_PROBES: '1'
+};
 let current = null;
 let aborted = null;
 

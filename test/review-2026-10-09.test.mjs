@@ -163,13 +163,15 @@ test('deploy-all 轮换失败不再假回滚：保持三方凭据一致，trap �
     '不许再"回拷 .env 后 die"');
 });
 
-test('test-suite 兜底清理不碰运行中服务的 tmp 目录前缀', () => {
-  // 2026-10-09 审查：在部署机上跑 npm test 时，兜底清理会删掉服务正在用的 ffmpeg 工作目录。
+test('test-suite 清理范围只限本次 tmpRoot，不扫描其它 qq-* 目录', () => {
+  // 2026-10-09 审查：兜底清理曾删掉服务正在用的 ffmpeg 工作目录；2026-12-08 复测
+  // 又确认它会删掉并发进程刚建的 qq-* 目录。现在只删自己 mkdtemp 出来的根。
   const suite = read('scripts/test-suite.mjs');
-  assert.ok(/RUNTIME_TMP_PREFIXES/.test(suite));
-  assert.ok(/'qq-ffmpeg-'/.test(suite) && /'qq-ffprobe-'/.test(suite));
-  assert.ok(/RUNTIME_TMP_PREFIXES\.some\(\(p\) => entry\.name\.startsWith\(p\)\)\) continue;/.test(suite),
-    '清理循环里要真的跳过这些前缀');
+  assert.ok(/mkdtempSync\(path\.join\(os\.tmpdir\(\), 'qq-test-root-'\)\)/.test(suite),
+    '临时根目录仍要由本次运行单独创建');
+  assert.ok(/rmBestEffort\(tmpRoot\)/.test(suite), '清理只针对本次 tmpRoot');
+  assert.equal(/RUNTIME_TMP_PREFIXES/.test(suite), false, '不能再维护/依赖按前缀猜测的兜底名单');
+  assert.equal(/readdirSync\(baseTmp/.test(suite), false, '不能扫描基础临时目录删除其它 qq-* 目录');
 });
 
 test('禁言文案的日期与时刻同口径（都走上海时区，TZ=UTC 部署不再差一天）', () => {

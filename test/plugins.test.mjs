@@ -700,6 +700,22 @@ test('P2-3 回归：requireIsolation 是**真**开关（探测失败时默认拒
   assert.equal((await loose.callTool('echo', { text: '降级' })).echo.text, '降级');   // 夹具的 echo 原样回显入参
 });
 
+test('隔离探测不继承 NODE_OPTIONS/NODE_PATH：预加载不能把权限模型探测带偏', (t) => {
+  if (!permissionFlagSupported()) { t.skip('没有 Node --permission 支持'); return; }
+  resetIsolationProbe();
+  let received = null;
+  const fakeSpawn = (_node, _args, options) => {
+    received = options?.env || null;
+    return { status: 0, stderr: '', error: null };
+  };
+  const out = probeIsolation({ pluginDir: 'env-probe-dir', spawn: fakeSpawn, force: true });
+  assert.equal(out.ok, true);
+  assert.ok(received, '探测 spawn 必须拿到一份显式环境变量');
+  assert.equal(received.NODE_OPTIONS, undefined, 'NODE_OPTIONS 不能带进权限模型探测');
+  assert.equal(received.NODE_PATH, undefined, 'NODE_PATH 不能带进权限模型探测');
+  resetIsolationProbe();
+});
+
 test('P2-4 回归：隔离探测按**插件目录**分别做（缓存不许把一个目录的结论套给另一个）', async (t) => {
   const { probeIsolation, resetIsolationProbe, permissionFlagSupported } = await import('../src/plugins/isolation.js');
   if (!permissionFlagSupported()) { t.skip('没有 Node --permission 支持'); return; }

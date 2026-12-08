@@ -96,6 +96,7 @@ else process.exit(90);
     return spawnSync('/bin/bash', [path.join(source, 'deploy-all.sh'), '--root-dir', root, ...args], {
       cwd: source,
       env: {
+        ...process.env,
         HOME: home, PATH: `${bin}:/usr/bin:/bin`,
         // 这组用例用 POSIX 桩替代真实 systemd/包管理器；发行版体检由
         // test/platform-check.test.mjs 单独覆盖，这里不重复跑真实探测。

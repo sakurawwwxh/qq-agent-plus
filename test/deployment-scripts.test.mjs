@@ -474,7 +474,7 @@ test('installed manage launcher uses the exact deployed Node runtime', { skip: s
 
   const manage = spawnSync('/bin/bash', [path.join(root, 'manage.sh'), 'health'], {
     cwd: root,
-    env: { HOME: home, PATH: '/usr/bin:/bin' },
+    env: { ...process.env, HOME: home, PATH: '/usr/bin:/bin' },
     encoding: 'utf8'
   });
   assert.equal(manage.status, 0, manage.stderr);

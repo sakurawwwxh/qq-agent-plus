@@ -8,9 +8,11 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// 同一 TMPDIR 下并行跑多个测试文件时，默认锁目录会撞车；preload 按文件分目录。
+const LOCK_ISOLATION = `--import=${pathToFileURL(path.join(root, 'test/helpers/isolate-lock-dir.mjs')).href}`;
 const unitFiles = fs.readdirSync(path.join(root, 'test'))
   .filter((name) => name.endsWith('.test.mjs'))
   .sort()
@@ -33,6 +35,7 @@ try {
     env: {
       ...process.env,
       TMPDIR: tmpRoot, TMP: tmpRoot, TEMP: tmpRoot,
+      NODE_OPTIONS: [String(process.env.NODE_OPTIONS || '').trim(), LOCK_ISOLATION].filter(Boolean).join(' '),
       QQ_AGENT_SKIP_INDEX_WARM: '1',
       QQ_AGENT_SKIP_NETWORK_PROBES: '1'
     }

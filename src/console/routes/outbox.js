@@ -57,11 +57,18 @@ export function registerOutboxRoutes(router, deps = {}) {
     if (operation.segmentKey) {
       segmentResults[operation.segmentKey] = { state: result, text: String(operation.payloadText || '') };
     }
-    const knownTexts = new Set(Object.values(segmentResults)
-      .map((item) => String(item?.text || ''))
-      .filter(Boolean));
+    // 旧账本没有 ID，只能按正文匹配；但一条凭据最多抵消一条同文旧记录。
+    // 用计数而不是 Set：两条 SAME 只有一条发件箱确认时，另一条必须继续待核对。
+    const knownCredits = new Map();
+    for (const item of Object.values(segmentResults)) {
+      const text = String(item?.text || '');
+      if (text) knownCredits.set(text, (knownCredits.get(text) || 0) + 1);
+    }
     // 旧账本里只有文本；新账本带 ID/part。有 ID 的失败段必须按同一分段判断
     // 是否已被本次核对覆盖，不能因为正文相同就把另一段（例如入队前失败的 B）删掉。
+    // 无 ID 的剩余失败只写进 failedSegments，不塞合成键到 segmentResults：合成键
+    // 一旦落盘，下次核对会被当成另一条永久失败，用户确认完也结不清。
+    const extraFailed = [];
     legacyFailed.forEach((rawText, index) => {
       const text = String(rawText || '');
       if (!text) return;
@@ -74,21 +81,28 @@ export function registerOutboxRoutes(router, deps = {}) {
         if (segmentResults[key]?.state !== 'sent') segmentResults[key] = { state: 'failed', text };
         return;
       }
-      if (knownTexts.has(text)) return;
-      // 无 ID 的旧记录只能按正文兜底；用下标区分两条同文旧失败，避免互相覆盖。
-      segmentResults[`legacy:${index}:${text}`] = { state: 'failed', text };
+      const credits = knownCredits.get(text) || 0;
+      if (credits > 0) {
+        knownCredits.set(text, credits - 1);
+        return;
+      }
+      extraFailed.push({ text, id: '', part: 0 });
     });
     const segmentStates = Object.entries(segmentResults);
-    const failedEntries = segmentStates
-      .filter(([, item]) => item?.state === 'failed')
-      .map(([key, item]) => ({
-        text: String(item?.text || ''),
-        ...segmentMetaFromKey(key)
-      }))
-      .filter((item) => item.text);
+    const failedEntries = [
+      ...segmentStates
+        .filter(([, item]) => item?.state === 'failed')
+        .map(([key, item]) => ({
+          text: String(item?.text || ''),
+          ...segmentMetaFromKey(key)
+        }))
+        .filter((item) => item.text),
+      ...extraFailed
+    ];
     const outstanding = failedEntries.map((item) => item.text);
     const failedSegmentMeta = failedEntries.map(({ id, part }) => ({ id, part }));
-    const allSent = segmentStates.length > 0 && segmentStates.every(([, item]) => item?.state === 'sent');
+    const allSent = segmentStates.length > 0 && extraFailed.length === 0
+      && segmentStates.every(([, item]) => item?.state === 'sent');
     const runResult = allSent
       ? 'sent'
       : (outstanding.length > 0 ? 'failed' : (operation.allSent === false ? 'failed' : result));
