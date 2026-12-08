@@ -8,6 +8,11 @@ import { fileURLToPath } from 'node:url';
 import { skipUnlessLinux } from './helpers/platform.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// 只透传临时目录，不能把 CI 的 XDG_RUNTIME_DIR 等运行时变量带进安装器测试：
+// 有的用例专门验证"变量缺失时 fail-closed"。
+const TMP_ENV = Object.fromEntries(['TMPDIR', 'TMP', 'TEMP']
+  .filter((key) => process.env[key] !== undefined)
+  .map((key) => [key, process.env[key]]));
 const shellOptions = {
   skip: process.getuid?.() === 0
     ? 'Installer must run as a non-root service user'
@@ -96,7 +101,7 @@ else process.exit(90);
     return spawnSync('/bin/bash', [path.join(source, 'deploy-all.sh'), '--root-dir', root, ...args], {
       cwd: source,
       env: {
-        ...process.env,
+        ...TMP_ENV,
         HOME: home, PATH: `${bin}:/usr/bin:/bin`,
         // 这组用例用 POSIX 桩替代真实 systemd/包管理器；发行版体检由
         // test/platform-check.test.mjs 单独覆盖，这里不重复跑真实探测。

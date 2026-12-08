@@ -8,6 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { skipOnWindows } from './helpers/platform.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// 只透传临时目录，避免把 CI 运行时变量带进被刻意裁剪环境的 launcher 用例。
+const TMP_ENV = Object.fromEntries(['TMPDIR', 'TMP', 'TEMP']
+  .filter((key) => process.env[key] !== undefined)
+  .map((key) => [key, process.env[key]]));
 
 function tempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -474,7 +478,7 @@ test('installed manage launcher uses the exact deployed Node runtime', { skip: s
 
   const manage = spawnSync('/bin/bash', [path.join(root, 'manage.sh'), 'health'], {
     cwd: root,
-    env: { ...process.env, HOME: home, PATH: '/usr/bin:/bin' },
+    env: { ...TMP_ENV, HOME: home, PATH: '/usr/bin:/bin' },
     encoding: 'utf8'
   });
   assert.equal(manage.status, 0, manage.stderr);
