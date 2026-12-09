@@ -29,6 +29,14 @@ test('只读 Docker 部署：文档 docker run 与镜像都为 /locks 提供可�
   assert.match(entrypoint, /锁目录不可写/, '入口要明确报锁目录不可写，不能静默吞掉');
 });
 
+test('Docker smoke 的随机令牌走环境变量，不能作为 node argv 被当成选项', () => {
+  const smoke = read('scripts/docker-smoke.sh');
+  assert.match(smoke, /docker exec -e QQ_SMOKE_TOKEN="\$TOKEN"/);
+  assert.match(smoke, /x-console-token':process\.env\.QQ_SMOKE_TOKEN/);
+  assert.equal(/x-console-token':process\.argv\[1\]/.test(smoke), false,
+    '令牌可能以 - 开头，不能作为 node -e 的额外参数传递');
+});
+
 test('Dockerfile：固定 Node 22、只装生产依赖、带健康检查与入口', () => {
   assert.match(dockerfile, /^ARG NODE_IMAGE=/m);
   assert.match(dockerfile, /^FROM \$\{NODE_IMAGE\}/m);

@@ -56,24 +56,25 @@ docker exec "$NAME" node -e "fetch('http://127.0.0.1:3210/assets/liquid-wallpape
   || fail "默认壁纸 /assets/liquid-wallpaper.png 返回非 200"
 
 # 4) 容器标记 + 绑定地址
-docker exec "$NAME" node -e "
-fetch('http://127.0.0.1:3210/api/config',{headers:{'x-console-token':process.argv[1]}})
+# token 走环境变量：令牌是随机 base64url，可能以 '-' 开头，作为 node 的 argv 会被当成选项。
+docker exec -e QQ_SMOKE_TOKEN="$TOKEN" "$NAME" node -e "
+fetch('http://127.0.0.1:3210/api/config',{headers:{'x-console-token':process.env.QQ_SMOKE_TOKEN}})
   .then(r=>r.json())
   .then(j=>{
     if (j.runtime?.container !== true) throw new Error('runtime.container 不是 true');
     if (j.server?.host !== '0.0.0.0') throw new Error('server.host 不是 0.0.0.0');
   })
   .catch(e=>{ console.error(e?.message || e); process.exit(1); })
-" "$TOKEN" || fail "容器运行时标记/绑定地址不正确"
+" || fail "容器运行时标记/绑定地址不正确"
 
 # 5) 容器内手动更新必须被拒绝（409），而不是留下一个永远不执行的 pending
-docker exec "$NAME" node -e "
+docker exec -e QQ_SMOKE_TOKEN="$TOKEN" "$NAME" node -e "
 fetch('http://127.0.0.1:3210/api/auto-update/run',{
   method:'POST',
-  headers:{'content-type':'application/json','x-console-token':process.argv[1]},
+  headers:{'content-type':'application/json','x-console-token':process.env.QQ_SMOKE_TOKEN},
   body:JSON.stringify({confirm:true})
 }).then(r=>process.exit(r.status===409?0:1)).catch(()=>process.exit(1))
-" "$TOKEN" || fail "容器内 /api/auto-update/run 没有返回 409"
+" || fail "容器内 /api/auto-update/run 没有返回 409"
 
 # 6) 数据目录归 node（uid 1000）、目录 0700，配置 0600
 docker exec "$NAME" sh -c 'test "$(stat -c %u /data)" = "1000"' || fail "/data 属主不是 1000"
