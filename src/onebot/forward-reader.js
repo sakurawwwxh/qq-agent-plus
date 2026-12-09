@@ -7,7 +7,12 @@
 //
 // 但老适配器/老版本只认 message_id，所以资源 id 这条路失败（报错或空结果）时一律
 // 回落 message_id —— 回落也失败才把错误抛出去，不至于把能读的场景读坏。
-import { expandForwardNodes, extractMediaFromSegments, forwardIdFromData, normalizeMessageSegments } from './onebot.js';
+import {
+  expandForwardNodes, extractMediaFromSegments, forwardResIdFromSegment,
+  normalizeMessageSegments
+} from './onebot.js';
+
+export { forwardResIdFromSegment };
 
 function nodes(result) {
   return Array.isArray(result?.messages) ? result.messages
@@ -41,26 +46,6 @@ export async function readForwardMessages(onebot, messageId, segments) {
     } catch { /* 回落 message_id */ }
   }
   return nodes(await onebot.call('get_forward_msg', { message_id: Number(messageId) }));
-}
-
-/**
- * 从消息段里取「合并转发 / 聊天记录卡片」的资源 id。
- * - forward 段：data.id / res_id / forward_id / data_id（见 onebot.forwardIdFromData）
- * - json / xml 卡片：聊天记录卡片（app=com.tencent.multimsg）把资源 id 放在 meta.detail_1.resid，
- *   有的适配器塞在 data.data 的字符串 JSON/XML 里 —— 取到就能用 get_forward_msg({ id }) 读出来。
- *   取不到返回 null（卡片只留摘要，这是协议端给不给的问题，不是深度问题）。
- */
-export function forwardResIdFromSegment(seg) {
-  if (!seg) return null;
-  if (seg.type === 'forward') return forwardIdFromData(seg.data);
-  if (seg.type !== 'json' && seg.type !== 'xml') return null;
-  const d = seg.data ?? {};
-  const raw = typeof d.data === 'string' ? d.data
-    : (d.data && typeof d.data === 'object' ? JSON.stringify(d.data) : '');
-  const source = String(raw || '').trim();
-  if (!source) return null;
-  const match = /["']?resid["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{8,})/i.exec(source);
-  return match ? match[1] : null;
 }
 
 /** 按资源 id（不是消息 id）直接取节点：嵌套转发的内层与卡片记录都走它。 */

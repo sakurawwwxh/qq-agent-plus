@@ -1426,7 +1426,7 @@ function buildApp({
         })();
         const result = await budget.run(work, { timeout: true });
         if (result?.ex?.text) {
-          text = result.ex.text; fullText = result.ex.fullText || result.ex.text;
+          text = result.ex.cacheText || result.ex.text; fullText = result.ex.fullText || result.ex.text;
           if (result.ex.media?.length) nextMedia = [...media, ...result.ex.media];
           // 诊断（每张卡片一行，低噪音）：卡片能不能读，靠这行下结论
           if (isCard) log(`[ingest] 聊天记录卡片：resid ${forwardResId ? '有' : '无'}，取回 ${result.nodes?.length ?? 0} 条`);

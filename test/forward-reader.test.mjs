@@ -152,6 +152,187 @@ test('聊天记录卡片：能从卡片里取到资源 id（取不到就是 null
   assert.equal(forwardResIdFromSegment({ type: 'text', data: { text: 'x' } }), null);
 });
 
+test('read_forward：内层聊天记录用 forward/JSON/XML 三种表示都要读到正文', async () => {
+  const formats = {
+    forward: { type: 'forward', data: { id: 'innerRid12345' } },
+    json: {
+      type: 'json',
+      data: { data: JSON.stringify({ app: 'com.tencent.multimsg', meta: { detail_1: { resid: 'innerRid12345' } } }) }
+    },
+    xml: {
+      type: 'xml',
+      data: { data: '<msg app="com.tencent.multimsg"><detail_1 resid="innerRid12345" /></msg>' }
+    }
+  };
+  for (const [name, innerSegment] of Object.entries(formats)) {
+    const entry = { mid: '-778', text: '[合并转发聊天记录]', media: [] };
+    const calls = [];
+    const ctx = {
+      chatKey: 'group:1',
+      store: {
+        findByMid: () => entry,
+        updateByMid: (_chat, _mid, patch) => { entry.text = patch.text; }
+      },
+      onebot: { call: async (action, args) => {
+        calls.push([action, args]);
+        if (action === 'get_msg') {
+          return { message: [{ type: 'forward', data: { id: 'outerRid12345' } }] };
+        }
+        if (args.id === 'outerRid12345') {
+          return { messages: [{ sender: { nickname: '外层' }, message: [innerSegment] }] };
+        }
+        if (args.id === 'innerRid12345') {
+          return { messages: [{ sender: { nickname: '内层' }, message: [{ type: 'text', data: { text: '只有内层才有的正文' } }] }] };
+        }
+        throw new Error(`unexpected lookup ${JSON.stringify(args)}`);
+      } }
+    };
+    const tool = buildToolDefs().find((t) => t.name === 'read_forward');
+    const result = await tool.execute(ctx, { messageId: '-778' });
+    assert.equal(result.isError, undefined, `${name}: ${JSON.stringify(result)}`);
+    const payload = JSON.parse(result.content);
+    assert.match(payload.text, /只有内层才有的正文/, `${name} 内层正文不能被漏掉`);
+    assert.match(payload.text, /展开缓存 v2：完整/, `${name} 完整展开要写版本标记`);
+    assert.equal(calls.filter(([action, args]) => action === 'get_forward_msg' && args.id === 'innerRid12345').length, 1,
+      `${name} 必须真的按内层 resid 取一次`);
+  }
+});
+
+test('read_forward：旧版完整存档会重新读取，修好展开器后能补回内层', async () => {
+  const entry = { mid: '-779', text: '[合并转发 共1条]\n外层: 旧存档正文', media: [] };
+  const inner = {
+    type: 'json',
+    data: { data: JSON.stringify({ app: 'com.tencent.multimsg', meta: { detail_1: { resid: 'innerRid12345' } } }) }
+  };
+  const ctx = {
+    chatKey: 'group:1',
+    store: {
+      findByMid: () => entry,
+      updateByMid: (_chat, _mid, patch) => { entry.text = patch.text; }
+    },
+    onebot: { call: async (action, args) => {
+      if (action === 'get_msg') return { message: [{ type: 'forward', data: { id: 'outerRid12345' } }] };
+      if (args.id === 'outerRid12345') {
+        return { messages: [{ sender: { nickname: '外层' }, message: [inner] }] };
+      }
+      if (args.id === 'innerRid12345') {
+        return { messages: [{ sender: { nickname: '内层' }, message: [{ type: 'text', data: { text: '旧存档缺失的内层正文' } }] }] };
+      }
+      throw new Error('unexpected lookup');
+    } }
+  };
+  const tool = buildToolDefs().find((t) => t.name === 'read_forward');
+  const result = await tool.execute(ctx, { messageId: '-779' });
+  assert.equal(result.isError, undefined, JSON.stringify(result));
+  const payload = JSON.parse(result.content);
+  assert.match(payload.text, /旧存档缺失的内层正文/, '旧存档不能因正文前缀直接短路');
+  assert.match(entry.text, /展开缓存 v2：完整/, '刷新成功后存档要升级版本');
+});
+
+test('read_forward：内层资源过期时标部分展开，并保留已读到的外层', async () => {
+  const entry = { mid: '-780', text: '[合并转发聊天记录]', media: [] };
+  const ctx = {
+    chatKey: 'group:1',
+    store: {
+      findByMid: () => entry,
+      updateByMid: (_chat, _mid, patch) => { entry.text = patch.text; }
+    },
+    onebot: { call: async (action, args) => {
+      if (action === 'get_msg') return { message: [{ type: 'forward', data: { id: 'outerRid12345' } }] };
+      if (args.id === 'outerRid12345') {
+        return { messages: [{
+          sender: { nickname: '外层' },
+          message: [
+            { type: 'text', data: { text: '外层可见正文' } },
+            { type: 'json', data: { data: JSON.stringify({ app: 'com.tencent.multimsg', meta: { detail_1: { resid: 'innerRid12345' } } }) } }
+          ]
+        }] };
+      }
+      if (args.id === 'innerRid12345') return { messages: [] };
+      throw new Error('unexpected lookup');
+    } }
+  };
+  const tool = buildToolDefs().find((t) => t.name === 'read_forward');
+  const result = await tool.execute(ctx, { messageId: '-780' });
+  assert.equal(result.isError, undefined, JSON.stringify(result));
+  const payload = JSON.parse(result.content);
+  assert.equal(payload.partial, true);
+  assert.match(payload.text, /外层可见正文/);
+  assert.match(payload.text, /取回失败，未展开/);
+  assert.match(payload.text, /展开缓存 v2：部分/);
+  assert.match(payload.note, /部分展开/);
+});
+
+test('read_forward：旧存档刷新失败时保留原文并明确可能缺内层', async () => {
+  const entry = { mid: '-781', text: '[合并转发 共1条]\n外层: 旧存档正文', media: [] };
+  const ctx = {
+    chatKey: 'group:1',
+    store: { findByMid: () => entry, updateByMid: () => true },
+    onebot: { call: async () => { throw new Error('resource expired'); } }
+  };
+  const tool = buildToolDefs().find((t) => t.name === 'read_forward');
+  const result = await tool.execute(ctx, { messageId: '-781' });
+  assert.equal(result.isError, undefined, JSON.stringify(result));
+  const payload = JSON.parse(result.content);
+  assert.match(payload.text, /旧存档正文/);
+  assert.match(payload.note, /重新展开失败/);
+  assert.match(payload.note, /缺少内层/);
+});
+
+test('已识别聊天记录卡片但缺 resid：标部分展开，不能当完整', async () => {
+  const { expandForwardNodes } = await import('../src/onebot/onebot.js');
+  const ex = await expandForwardNodes([{
+    sender: { nickname: '外层' },
+    message: [{ type: 'json', data: { data: JSON.stringify({ app: 'com.tencent.multimsg' }) } }]
+  }], { fetchNested: async () => [] });
+  assert.equal(ex.complete, false);
+  assert.match(ex.text, /没有资源 id/);
+  assert.match(ex.cacheText, /展开缓存 v2：部分/);
+});
+
+test('截断后的扫描也认 JSON 聊天记录卡片，内层正文不能漏', async () => {
+  const { expandForwardNodes } = await import('../src/onebot/onebot.js');
+  const nodes = [
+    { sender: { nickname: 'A' }, message: [{ type: 'text', data: { text: '第一条' } }] },
+    { sender: { nickname: 'B' }, message: [{ type: 'text', data: { text: '第二条' } }] },
+    {
+      sender: { nickname: 'C' },
+      message: [{
+        type: 'json',
+        data: { data: JSON.stringify({ app: 'com.tencent.multimsg', meta: { detail_1: { resid: 'innerRid12345' } } }) }
+      }]
+    }
+  ];
+  const calls = [];
+  const ex = await expandForwardNodes(nodes, {
+    maxNodes: 1,
+    fetchNested: async (rid) => {
+      calls.push(rid);
+      return [{ sender: { nickname: '内层' }, message: [{ type: 'text', data: { text: '截断后仍需扫描的正文' } }] }];
+    }
+  });
+  assert.deepEqual(calls, ['innerRid12345']);
+  assert.equal(ex.complete, false);
+  assert.match(ex.fullText, /截断后仍需扫描的正文/);
+});
+
+test('read_forward：已撤回消息不能被重新展开复活', async () => {
+  const entry = { mid: '-782', text: '[消息已撤回]', eventKind: 'recalled', media: [] };
+  let updated = false;
+  let called = false;
+  const ctx = {
+    chatKey: 'group:1',
+    store: { findByMid: () => entry, updateByMid: () => { updated = true; return true; } },
+    onebot: { call: async () => { called = true; return { messages: [] }; } }
+  };
+  const tool = buildToolDefs().find((t) => t.name === 'read_forward');
+  const result = await tool.execute(ctx, { messageId: '-782' });
+  assert.equal(result.isError, true);
+  assert.match(String(result.content), /撤回/);
+  assert.equal(called, false, '撤回后不能再请求转发资源');
+  assert.equal(updated, false, '撤回占位不能被展开正文覆盖');
+});
+
 test('按资源 id 取节点：非数字 resid 不再回落成 message_id:NaN', async () => {
   const { readForwardNodesById } = await import('../src/onebot/forward-reader.js');
   const calls = [];

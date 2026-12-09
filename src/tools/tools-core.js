@@ -166,7 +166,6 @@ import { buildShareText, shareSourceLabel } from './share-text.js';
 import { filterBlockedHistory } from '../core/blocklist.js';
 import { adminRequest, moderationToolAllowed } from './moderation-auth.js';
 import { modelVisible, visibleEntry, midHint } from './message-visibility.js';
-import { matchesBlacklistKeyword } from '../core/keyword-rules.js';
 import { displayNameOf } from '../core/display-name.js';
 import { setMemberNote } from '../memory/memory-global.js';
 import { repairUnescapedStringQuotes } from '../core/json-repair.js';
@@ -175,8 +174,8 @@ import { searchKnowledge } from '../knowledge/store.js';
 import { assertPublicUrlLiteral, validateImageUrl } from '../llm/safe-fetch.js';
 import { webSearch } from '../llm/web-search.js';
 import { fetchWebPage } from '../llm/web-page.js';
-import { expandForwardNodes, resolveOneBotImageUrl } from '../onebot/onebot.js';
-import { readForwardMessages, readForwardNodesById } from '../onebot/forward-reader.js';
+import { resolveOneBotImageUrl } from '../onebot/onebot.js';
+import { readForwardEntry } from './read-forward-tool.js';
 import { currentMessageImageUrls } from './image-candidates.js';
 import { convertGifToStillStrip, convertVideoToFrameStrip, convertStillImageToJpeg, fetchOversizedImageAsJpeg } from './image-downsample.js';
 import { transcribeMessageAudio } from './audio-transcribe.js';
@@ -2399,29 +2398,9 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           if (!modelVisible(entry) || !filterBlockedHistory([entry], ctx.chatKey).length) {
             return err(`当前会话找不到消息 ${args.messageId}。${midHint(ctx)}`);
           }
-          // 存档里已是展开文本（收消息时已展开/之前展开过）→ 直接给，不再请求 QQ
-          if (String(entry.text || '').startsWith('[合并转发 共')) {
-            if (matchesBlacklistKeyword(entry.text, getConfig().store?.blacklistKeywords)) return err('转发内容命中消息关键词黑名单，已拦截。', { reportIncident: false });
-            // 存档已展开只代表文字齐了；图还在 media 里，不提示的话模型会把 [图片] 当成空内容。
-            const images = (Array.isArray(entry.media) ? entry.media : []).filter((m) => m?.kind === 'image').length;
-            const videos = (Array.isArray(entry.media) ? entry.media : []).filter((m) => m?.kind === 'video').length;
-            const mediaHint = images || videos
-              ? `该转发已展开（读的是存档），里有 ${images} 张图${videos ? `、${videos} 条视频` : ''}；`
-                + `只读文字只会看到占位符，要真正看图必须调用 get_message_images 并传 #${entry.mid}`
-              : '该转发已展开（读的是存档）';
-            return ok({ messageId: entry.mid, text: entry.text, images, videos, note: mediaHint });
-          }
-          const nodes = await readForwardMessages(ctx.onebot, entry.mid);
-          const ex = await expandForwardNodes(nodes, { fetchNested: (rid) => readForwardNodesById(ctx.onebot, rid) });
-          if (!ex || !ex.text) return err('转发内容为空或已被 QQ 服务端丢弃（发送时间太久）');
-          // 自动展开关闭时正文只在这里取回：写入/返回模型前必须补一次黑名单检查，
-          // 否则“合并转发里的广告”会绕过入站过滤（2026-11-02 全项目审查 P2）。
-          if (matchesBlacklistKeyword(ex.fullText || ex.text, getConfig().store?.blacklistKeywords)) {
-            return err('转发内容命中消息关键词黑名单，已拦截，不写入存档。', { reportIncident: false });
-          }
-          // 写回存档：一次展开，永久升级这条记录（模型/存档页/金句墙都受益）
-          ctx.store.updateByMid(ctx.chatKey, entry.mid, { text: ex.text, appendMedia: ex.media || [] });
-          return ok({ messageId: entry.mid, text: ex.text, images: (ex.media || []).filter((m) => m?.kind === 'image').length, note: '转发里的图片（如有）可用 get_message_images + 这条消息的 #id 查看' });
+          const outcome = await readForwardEntry(ctx, entry);
+          if (outcome.error) return err(outcome.error, outcome.options || {});
+          return ok(outcome.payload);
         } catch (error) {
           return err(`展开失败：${error?.message ?? error}`);
         }

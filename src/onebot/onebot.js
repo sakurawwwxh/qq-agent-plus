@@ -882,6 +882,39 @@ export function forwardIdFromData(d) {
 }
 
 /**
+ * 从消息段里取「合并转发 / 聊天记录卡片」的资源 id。
+ * - forward 段：data.id / res_id / forward_id / data_id
+ * - json / xml 卡片：聊天记录卡片（app=com.tencent.multimsg）把资源 id 放在 meta.detail_1.resid，
+ *   有的适配器塞在 data.data 的字符串 JSON/XML 里 —— 取到就能用 get_forward_msg({ id }) 读出来。
+ *   取不到返回 null（卡片只留摘要，这是协议端给不给的问题，不是深度问题）。
+ */
+export function forwardResIdFromSegment(seg) {
+  if (!seg) return null;
+  if (seg.type === 'forward') return forwardIdFromData(seg.data);
+  if (seg.type !== 'json' && seg.type !== 'xml') return null;
+  const d = seg.data ?? {};
+  const raw = typeof d.data === 'string' ? d.data
+    : (d.data && typeof d.data === 'object' ? JSON.stringify(d.data) : '');
+  const source = String(raw || '').trim();
+  if (!source) return null;
+  const match = /["']?resid["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{8,})/i.exec(source);
+  return match ? match[1] : null;
+}
+
+/** 是否是聊天记录卡片（forward 段，或 app=com.tencent.multimsg / 带 resid 的 JSON/XML 卡片）。 */
+export function isChatRecordSegment(seg) {
+  if (!seg) return false;
+  if (seg.type === 'forward') return true;
+  if (seg.type !== 'json' && seg.type !== 'xml') return false;
+  if (forwardResIdFromSegment(seg)) return true;
+  const d = seg.data ?? {};
+  const raw = typeof d.data === 'string' ? d.data
+    : (d.data && typeof d.data === 'object' ? JSON.stringify(d.data) : '');
+  return /com\.tencent\.multimsg/i.test(String(raw || ''))
+    || /["']?resid["']?\s*[:=]/i.test(String(raw || ''));
+}
+
+/**
  * 把 OneBot 消息段数组转成 AI 可读的纯文本。
  * resolveReply: async (mid) => { sender, text } | null —— 解析引用原文。
  * resolveAtName: async (qq) => string | null —— 把 @ 的 QQ 号解析成群名片。
@@ -1121,6 +1154,21 @@ export async function expandForwardNodes(nodes, options = {}) {
   return expandNodesOnce(nodes, { ...options, depth: 0 }, state);
 }
 
+/** 展开结果存档格式版本：旧版/部分展开允许按原消息 id 重新读取。 */
+export const FORWARD_CACHE_VERSION = 2;
+const FORWARD_CACHE_MARK = /\[展开缓存 v(\d+)：(完整|部分)\]\s*$/;
+
+export function parseForwardCache(text) {
+  const match = FORWARD_CACHE_MARK.exec(String(text || ''));
+  if (!match) return { version: 0, complete: false };
+  return { version: Number(match[1]) || 0, complete: match[2] === '完整' };
+}
+
+/** 存档正文 = 可读文本 + 一行机器可解析的版本/完整性标记。 */
+export function forwardCacheText(text, complete) {
+  return `${String(text || '').trimEnd()}\n[展开缓存 v${FORWARD_CACHE_VERSION}：${complete ? '完整' : '部分'}]`;
+}
+
 function decodeCqValue(value) {
   return String(value ?? '')
     .replace(/&#44;/g, ',')
@@ -1177,7 +1225,7 @@ async function expandNodesOnce(nodes, { maxNodes = 30, maxChars = 3000, depth = 
       const n = nodes[j] || {};
       const nm = n.message ?? n.content;
       const segs = typeof nm === 'string' ? parseCqSegments(nm) : (Array.isArray(nm) ? nm : []);
-      const plain = segs.filter((s) => s?.type !== 'forward');
+      const plain = segs.filter((s) => !isChatRecordSegment(s));
       if (plain.length) {
         const text = sanitizeUserText((await segmentsToText(plain, {})).replace(/\s+/g, ' ').trim());
         if (text) {
@@ -1185,8 +1233,9 @@ async function expandNodesOnce(nodes, { maxNodes = 30, maxChars = 3000, depth = 
           fullLines.push(`${name}: ${text}`);
         }
       }
-      // 展示封顶点之后的嵌套转发也要按同一预算尝试读取；只扫普通段会漏掉内层正文。
-      for (const seg of segs.filter((s) => s?.type === 'forward')) {
+      // 展示封顶点之后的嵌套转发/聊天记录卡片也要按同一预算尝试读取；
+      // 只扫普通段会漏掉内层正文。
+      for (const seg of segs.filter((s) => isChatRecordSegment(s))) {
         const block = await nestedForwardBlock(seg, depth, state);
         if (block?.text) fullLines.push(block.fullText || block.text);
       }
@@ -1209,13 +1258,13 @@ async function expandNodesOnce(nodes, { maxNodes = 30, maxChars = 3000, depth = 
     const allSegments = typeof nm === 'string'
       ? parseCqSegments(nm)
       : (Array.isArray(nm) ? nm : []);
-    const plain = allSegments.filter((s) => s?.type !== 'forward');
+    const plain = allSegments.filter((s) => !isChatRecordSegment(s));
     if (plain.length) {
       body = await segmentsToText(plain, {});
       media.push(...extractMediaFromSegments(plain));
     }
-    // 只有嵌套转发、没有普通段的节点也要展开；内层图片/视频一并带回外层。
-    for (const seg of allSegments.filter((s) => s?.type === 'forward')) {
+    // 只有嵌套转发/聊天记录卡片、没有普通段的节点也要展开；内层图片/视频一并带回外层。
+    for (const seg of allSegments.filter((s) => isChatRecordSegment(s))) {
       nestedBlocks.push(await nestedForwardBlock(seg, depth, state));
     }
     // 展示正文截到 200 字；黑名单要扫完整正文（fullLines），否则关键词放在后面就漏了。
@@ -1242,9 +1291,12 @@ async function expandNodesOnce(nodes, { maxNodes = 30, maxChars = 3000, depth = 
 
   const head = `[合并转发 共${nodes.length}条]`;
   const fullText = fullLines.join('\n');
-  if (!lines.length) return { text: head, media, complete, fullText };
+  if (!lines.length) {
+    return { text: head, media, complete, fullText, cacheText: forwardCacheText(head, complete) };
+  }
   const tail = truncated > 0 ? `\n…（还有 ${truncated} 条未展开）` : '';
-  return { text: `${head}\n${lines.join('\n')}${tail}`, media, complete, fullText };
+  const text = `${head}\n${lines.join('\n')}${tail}`;
+  return { text, media, complete, fullText, cacheText: forwardCacheText(text, complete) };
 }
 
 /**
@@ -1252,7 +1304,7 @@ async function expandNodesOnce(nodes, { maxNodes = 30, maxChars = 3000, depth = 
  * 取不到 / 超预算 / 更深一层 —— 都如实写成占位，别让模型以为看全了。
  */
 async function nestedForwardBlock(seg, depth, state) {
-  const rid = forwardIdFromData(seg?.data);
+  const rid = forwardResIdFromSegment(seg);
   if (!rid) return { text: '    [嵌套转发（没有资源 id）]', media: [], complete: false };
   if (!state.fetchNested || depth >= 1) return { text: '    [嵌套转发（未展开）]', media: [], complete: false };
   if (state.nestedFetches >= state.maxNestedFetches) {
