@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
+import { pathToFileURL } from 'node:url';
 import {
   autoUpdateOwner,
   autoUpdatePaths,
@@ -1111,6 +1112,15 @@ async function run() {
     TMPDIR: testTmpDir,
     TMP: testTmpDir,
     TEMP: testTmpDir,
+    // 与 CI 的 test-suite 同口径：并行测试文件共用 TMPDIR 时，默认锁目录会全部撞在
+    // 同一把 .instance-id/交接锁上，更新器的候选测试会卡到 20 分钟超时。预加载按
+    // 测试文件路径给每个 worker 分独立锁目录；老候选树没有这个 helper 时自动跳过。
+    NODE_OPTIONS: [
+      String(process.env.NODE_OPTIONS || '').trim(),
+      fs.existsSync(path.join(workDir, 'test/helpers/isolate-lock-dir.mjs'))
+        ? `--import=${pathToFileURL(path.join(workDir, 'test/helpers/isolate-lock-dir.mjs')).href}`
+        : ''
+    ].filter(Boolean).join(' '),
     // 与 scripts/test-suite.mjs（CI/Release 走它）同口径：关掉启动期真实索引/网络探测，
     // 并限制并发，避免更新器在离线/小机器上因端口和探测超时被误判为候选版本坏了。
     QQ_AGENT_SKIP_INDEX_WARM: '1',

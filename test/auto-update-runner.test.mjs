@@ -1008,6 +1008,15 @@ test('auto-update：拿到接管互斥后再判一次锁的状态，判定逻辑
   assert.ok((source.match(/lockJudgement\(\)/g) || []).length >= 2, 'acquireLock 与互斥内都要调用它');
 });
 
+test('auto-update：候选测试与 CI 一样按测试文件隔离锁目录', () => {
+  const source = fs.readFileSync(path.join(repo, 'scripts/auto-update.mjs'), 'utf8');
+  assert.match(source, /test\/helpers\/isolate-lock-dir\.mjs/,
+    '候选树有锁隔离 helper 时必须预加载');
+  assert.match(source, /NODE_OPTIONS:\s*\[/, '预加载要通过 NODE_OPTIONS 传给每个 test worker');
+  assert.match(source, /fs\.existsSync\(path\.join\(workDir, 'test\/helpers\/isolate-lock-dir\.mjs'\)\)/,
+    '老候选树没有 helper 时要跳过，不能直接报错');
+});
+
 test('并发更新：抢锁失败的一方不碰胜出方的锁与源码包（2026-09-29 审查 P1）', fakeShellOnly, async (t) => {
   // 背景：releaseLock() 里的 unlink/rmSync 原先写在 `if (lockHandle !== null)` 之外，
   // 于是抢锁失败的一方（UPDATE_BUSY 时 lockHandle 仍是 null）也会把**胜出方**的锁文件和
