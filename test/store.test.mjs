@@ -396,6 +396,25 @@ describe('ChatStore', () => {
     store.close();
   });
 
+  it('appendMedia keeps file-only media and audio/video sharing one source URL', (t) => {
+    const { store } = fixture(t);
+    const m = append(store, 1);
+    store.updateByMid('group:1', 1, { appendMedia: [
+      { kind: 'audio', file: 'voice.amr', url: 'https://example.com/source.bin' },
+      { kind: 'video', file: 'clip.mp4', url: 'https://example.com/source.bin' },
+      { kind: 'image', file: 'only-file.jpg', url: '' }
+    ] });
+    store.updateByMid('group:1', 1, { appendMedia: [
+      { kind: 'video', file: 'clip.mp4', url: 'https://example.com/source.bin' },
+      { kind: 'image', file: 'only-file.jpg', url: '' }
+    ] });
+    const media = store.findByLocalId('group:1', m.id).media;
+    assert.equal(media.filter((item) => item.kind === 'video').length, 1, '视频不能被同 url 的音频顶掉');
+    assert.equal(media.filter((item) => item.kind === 'audio').length, 1);
+    assert.equal(media.some((item) => item.kind === 'image' && item.file === 'only-file.jpg' && !item.url), true,
+      '只有 file 的图也要落库，供源消息过期后回看');
+  });
+
   it('updates media without duplication and only marks specified pending IDs read', (t) => {
     const { store } = fixture(t);
     const m = append(store, 1);

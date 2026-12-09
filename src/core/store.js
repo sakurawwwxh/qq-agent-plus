@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { openDatabase } from './sqlite.js';
 import { DATA_DIR } from './config.js';
 import { safeSlice } from './util.js';
+import { mediaIdentity } from './media-identity.js';
 import {
   listUnknownOperations as listUnknownRows,
   reconcileUnknownRows as applyUnknownReconcile,
@@ -304,13 +305,10 @@ export class ChatStore {
         const added = Array.isArray(m.media) ? m.media.filter(Boolean) : [];
         if (added.length) {
           const current = entry(row);
-          const mediaKey = (item) => (item?.stickerId
-            ? `s:${item.stickerId}`
-            : (item?.url || item?.file ? `u:${item.url || item.file}` : ''));
-          const seen = new Set((current.media || []).map(mediaKey));
+          const seen = new Set((current.media || []).map(mediaIdentity));
           const merged = [...(current.media || [])];
           for (const item of added) {
-            const key = mediaKey(item);
+            const key = mediaIdentity(item);
             if (!key || seen.has(key)) continue;
             seen.add(key);
             merged.push(item);
@@ -1512,9 +1510,10 @@ export class ChatStore {
     const m = this.findByMid(chatKey, mid);
     if (!m) return false;
     const media = [...m.media];
-    const seen = new Set(media.map((v) => v.url));
+    const seen = new Set(media.map(mediaIdentity));
     for (const v of appendMedia) {
-      if (v?.url && !seen.has(v.url)) { media.push(v); seen.add(v.url); }
+      const key = mediaIdentity(v);
+      if (key && !seen.has(key)) { media.push(v); seen.add(key); }
     }
     // 查找用的是归一化后的 mid，更新也必须用同一个值，
     // 否则传 "#123" 时会"找到条目、更新 0 行、却返回 true"。
