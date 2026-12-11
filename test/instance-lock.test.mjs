@@ -476,3 +476,37 @@ test('另一个进程短暂持有保护锁时，获取方会等它释放再继�
     child.kill();
   }
 });
+
+test('旧更新器裸跑 node --test 时按测试文件隔离锁目录', (t) => {
+  // v1.0.2 的更新器直接 `node --test` 候选树，没有 test-suite 的 --import 预加载。
+  // 这里复刻那个环境：清掉 QQ_AGENT_LOCK_DIR/NODE_OPTIONS，用两个测试文件并发跑，
+  // 确认 instance-lock 自己按 worker 的测试文件路径分锁目录。
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-lock-shim-'));
+  const out = path.join(work, 'out');
+  fs.mkdirSync(out);
+  t.after(() => fs.rmSync(work, { recursive: true, force: true }));
+  const fixture = `import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+const { dataDirLockDir } = await import(${JSON.stringify(lockModuleUrl)});
+const data = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-lock-shim-data-'));
+fs.writeFileSync(path.join(process.env.LOCK_OUT, path.basename(process.argv[1]) + '.txt'), dataDirLockDir(data));
+`;
+  const files = ['a.test.mjs', 'b.test.mjs'].map((name) => path.join(work, name));
+  for (const file of files) fs.writeFileSync(file, fixture);
+  const env = { ...process.env, TMPDIR: work, TMP: work, TEMP: work, LOCK_OUT: out, NODE_OPTIONS: '' };
+  delete env.QQ_AGENT_LOCK_DIR;
+  delete env.QQ_AGENT_INSTANCE_ID;
+  // 本用例自己就跑在 test worker 里；子进程必须像旧更新器一样是普通进程，
+  // 否则 Node 会把它当成递归 test 文件直接跳过。
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, [
+    '--test-concurrency=2', '--test', '--test-reporter=tap', ...files
+  ], { cwd: work, env, encoding: 'utf8' });
+  assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+  const lockDirs = ['a.test.mjs.txt', 'b.test.mjs.txt'].map((name) =>
+    fs.readFileSync(path.join(out, name), 'utf8').trim());
+  assert.notEqual(lockDirs[0], lockDirs[1], '两个测试文件不能共用同一把锁目录');
+  assert.notEqual(lockDirs[0], path.join(work, 'locks'), '不能落回共享的 <TMPDIR>/locks');
+  for (const dir of lockDirs) assert.match(dir, /qq-test-locks-/);
+});

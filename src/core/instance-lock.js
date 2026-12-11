@@ -24,6 +24,17 @@ import { DatabaseSync } from 'node:sqlite';
 
 const LOCK_NAME = '.server.lock';
 const GUARD_NAME = '.server.lock.guard.sqlite';
+// 自动更新器会直接 `node --test` 跑候选树，不经过 scripts/test-suite.mjs 的
+// `--import` 预加载；并行 test worker 共用一个 TMPDIR，默认锁目录会全部落到
+// <TMPDIR>/locks，候选测试互相等锁直到更新器超时（v1.0.2 在服务器上的真实故障）。
+// Node 的 test worker 会带 NODE_TEST_CONTEXT；没有显式锁目录时按测试文件派生一个，
+// 让旧版更新器也能安全跑新候选测试。生产进程不会带这个变量，显式
+// QQ_AGENT_LOCK_DIR 仍然优先。
+if (process.env.NODE_TEST_CONTEXT && !String(process.env.QQ_AGENT_LOCK_DIR || '').trim()) {
+  const owner = path.resolve(String(process.argv[1] || 'unknown'));
+  const digest = crypto.createHash('sha1').update(owner).digest('hex').slice(0, 12);
+  process.env.QQ_AGENT_LOCK_DIR = path.join(os.tmpdir(), `qq-test-locks-${digest}`);
+}
 // 空/半写锁在这个窗口内视为"另一个进程正在创建"，不抢。
 const FRESH_LOCK_GRACE_MS = 5000;
 const MAX_ATTEMPTS = 55;   // ≈ FRESH_LOCK_GRACE_MS / 100ms + 余量

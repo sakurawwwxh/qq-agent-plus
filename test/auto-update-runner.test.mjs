@@ -1015,6 +1015,10 @@ test('auto-update：候选测试与 CI 一样按测试文件隔离锁目录', ()
   assert.match(source, /NODE_OPTIONS:\s*\[/, '预加载要通过 NODE_OPTIONS 传给每个 test worker');
   assert.match(source, /fs\.existsSync\(path\.join\(workDir, 'test\/helpers\/isolate-lock-dir\.mjs'\)\)/,
     '老候选树没有 helper 时要跳过，不能直接报错');
+  assert.match(source, /delete testEnv\.QQ_AGENT_LOCK_DIR/,
+    '候选测试不能继承服务/容器的锁目录（Docker 的 /locks 会让所有 worker 抢同一把）');
+  assert.match(source, /delete testEnv\.QQ_AGENT_INSTANCE_ID/,
+    '候选测试不能继承线上实例 ID');
 });
 
 test('并发更新：抢锁失败的一方不碰胜出方的锁与源码包（2026-09-29 审查 P1）', fakeShellOnly, async (t) => {

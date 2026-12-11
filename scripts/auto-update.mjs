@@ -1126,6 +1126,10 @@ async function run() {
     QQ_AGENT_SKIP_INDEX_WARM: '1',
     QQ_AGENT_SKIP_NETWORK_PROBES: '1'
   };
+  // 服务/容器可能带着宿主锁目录（Docker 常见 QQ_AGENT_LOCK_DIR=/locks）。候选测试
+  // 如果继承它，所有 test worker 又会抢同一把锁；必须让它们走自己的临时目录。
+  delete testEnv.QQ_AGENT_LOCK_DIR;
+  delete testEnv.QQ_AGENT_INSTANCE_ID;
   // 强制 TAP：默认 reporter 在管道里可能是 spec（✔/✖），failureDetail 解析不到失败项，
   // 只能回退成输出尾部——#50 的日志就是这样把「install-oneclick 假红」显示成狼人杀用例。
   command(process.execPath, ['--test-concurrency=4', '--test', '--test-reporter=tap', ...tests], {
