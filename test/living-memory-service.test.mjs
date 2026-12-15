@@ -327,3 +327,64 @@ test('合并会超长时整单拒绝，源卡片保留而不是先截断再删�
   assert.ok(service.store.getMemory(source.id), '源卡必须保留');
   service.close();
 });
+
+test('合并期间源卡被更新：合并失败并保留新正文，不删源卡', async () => {
+  const service = fakeService();
+  const target = await service.upsertMemory({
+    scopeKey: 'group:500', type: 'fact', summary: '目标卡', content: '目标旧正文'
+  });
+  const source = await service.upsertMemory({
+    scopeKey: 'group:500', type: 'fact', summary: '源卡', content: '源旧正文'
+  });
+  let releaseMerge;
+  let hitResolve;
+  const hit = new Promise((resolve) => { hitResolve = resolve; });
+  let gated = true;
+  const originalEmbed = service.embedder.embed.bind(service.embedder);
+  service.embedder.embed = async (input) => {
+    if (gated) {
+      gated = false;
+      hitResolve();
+      await new Promise((resolve) => { releaseMerge = resolve; });
+    }
+    return originalEmbed(input);
+  };
+  const pending = service.mergeMemories(target.id, [source.id]);
+  await hit;
+  await service.upsertMemory({ ...source, content: '源卡新正文' });
+  releaseMerge();
+  await assert.rejects(pending, /源记忆已被更新/);
+  assert.equal(service.store.getMemory(source.id)?.content, '源卡新正文', '新正文不能被合并删除');
+  service.close();
+});
+
+test('合并期间目标卡被更新：不删源卡，保留并发后的目标正文', async (t) => {
+  const service = fakeService();
+  t.after(() => service.close());
+  const target = await service.upsertMemory({
+    scopeKey: 'group:510', type: 'fact', summary: '目标卡2', content: '目标旧正文'
+  });
+  const source = await service.upsertMemory({
+    scopeKey: 'group:510', type: 'fact', summary: '源卡2', content: '源旧正文'
+  });
+  let releaseMerge;
+  let hitResolve;
+  const hit = new Promise((resolve) => { hitResolve = resolve; });
+  let gated = true;
+  const originalEmbed = service.embedder.embed.bind(service.embedder);
+  service.embedder.embed = async (input) => {
+    if (gated) {
+      gated = false;
+      hitResolve();
+      await new Promise((resolve) => { releaseMerge = resolve; });
+    }
+    return originalEmbed(input);
+  };
+  const pending = service.mergeMemories(target.id, [source.id]);
+  await hit;
+  await service.upsertMemory({ ...target, content: '目标并发新正文' });
+  releaseMerge();
+  await assert.rejects(pending, /目标记忆已被更新/);
+  assert.equal(service.store.getMemory(target.id)?.content, '目标并发新正文');
+  assert.equal(service.store.getMemory(source.id)?.content, '源旧正文', '源卡不能被误删');
+});

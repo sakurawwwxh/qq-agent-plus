@@ -73,7 +73,10 @@ export async function readForwardEntry(ctx, entry) {
     }
     const storedText = ex.cacheText || ex.text;
     const partial = ex.complete === false;
-    ctx.store.updateByMid(ctx.chatKey, entry.mid, { text: storedText, appendMedia: ex.media || [] });
+    const updated = ctx.store.updateByMid(ctx.chatKey, entry.mid, { text: storedText, appendMedia: ex.media || [] });
+    if (updated === false) {
+      return { error: '消息已撤回，不能展开或写回转发内容。', options: { reportIncident: false } };
+    }
     const images = (ex.media || []).filter((item) => item?.kind === 'image').length;
     const videos = (ex.media || []).filter((item) => item?.kind === 'video').length;
     return {

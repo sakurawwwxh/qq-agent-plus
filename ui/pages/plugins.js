@@ -1528,12 +1528,14 @@ function bindPluginsSection() {
       if (writeSwitch) {
         event.preventDefault();
         const block = writeSwitch.closest?.('[data-pd-settings]');
-        // checkbox 的 checked 在点击后已翻转：以翻转后的值为准
-        await toggleWriteSwitch(
+        // checkbox 的 checked 在点击后已翻转：以翻转后的值为准；失败时回滚。
+        const enabled = writeSwitch.checked === true;
+        const ok = await toggleWriteSwitch(
           block?.getAttribute?.('data-pd-settings') || '',
           writeSwitch.getAttribute('data-pd-write-switch') || '',
-          writeSwitch.checked === true
+          enabled
         );
+        if (ok === false) writeSwitch.checked = !enabled;
         return;
       }
       const pendingBtn = event.target?.closest?.('[data-pd-approve-pending]');
@@ -1722,10 +1724,11 @@ function bindPluginsSection() {
     if (action === 'uninstall') {
       const ok = await askForConfirmation(`确定卸载插件「${id}」？代码会被移走。`);
       if (!ok) return;
-      // 第二次问数据：默认保留（重装后还在），只有明确点「确定」才连凭据一起删
+      // 第二次问数据：默认保留（重装后还在）；凭据始终清除，避免同 id 重装继承。
       const purge = await askForConfirmation(
-        '同时删除这个插件的数据与凭据吗？\n\n'
-        + '「确定」= 一并删除（重装后不会恢复）；「取消」= 只卸载代码，数据保留。'
+        '同时删除这个插件的数据吗？\n\n'
+        + '凭据（Cookie/Token）会始终清除，避免同 id 重装继承；'
+        + '「确定」= 数据也删除（重装后不会恢复）；「取消」= 只卸载代码，数据保留。'
       );
       button.disabled = true;
       try {

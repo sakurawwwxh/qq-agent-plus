@@ -56,14 +56,14 @@ const SUITES = {
   'cleanup-probe': [[process.execPath, ['test/fixtures/cleanup-probe.mjs']]],
   // 覆盖率：与 unit 同一批文件，只是多一个 Node 内置覆盖率开关；
   // 走这里可以复用 TMPDIR 重定向与统一清理。
-  // 2026-11-05 基线：line 68.15% / branch 70.06% / funcs 73.58%，门槛各留约 1 个点余量。
+  // 2026-12-11 基线：line 69.34% / branch 70.77% / funcs 75.13%，门槛各留约 1 个点余量并上调。
   // ratchet：每个 release 只许上调，不许下调；低于门槛 Node 直接以非 0 退出。
   coverage: [[process.execPath, [
     `--test-concurrency=${TEST_CONCURRENCY}`,
     '--experimental-test-coverage',
-    '--test-coverage-lines=67',
-    '--test-coverage-branches=69',
-    '--test-coverage-functions=72',
+    '--test-coverage-lines=68',
+    '--test-coverage-branches=70',
+    '--test-coverage-functions=74',
     '--test', ...UNIT_FILES
   ]]],
 };

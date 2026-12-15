@@ -25,7 +25,9 @@ function sentReceipts(list) {
   return (Array.isArray(list) ? list : [])
     .map((item) => ({
       text: String(item?.text ?? '').slice(0, 200),
-      messageId: item?.messageId ?? null
+      messageId: item?.messageId ?? null,
+      segmentId: String(item?.segmentId || ''),
+      part: Number.isInteger(item?.part) ? item.part : 0
     }))
     .filter((item) => item.text);
 }
@@ -63,6 +65,11 @@ function digestPendingItems(store, chatKey, runId, detail) {
   const sentInLedger = new Set(Object.entries(detail?.segmentResults || {})
     .filter(([key, item]) => key.startsWith('segment:') && item?.state === 'sent')
     .map(([key]) => key));
+  // 部分发送成功但账本只写成 unknown 时，sentSegments 是唯一的分段送达证据。
+  const sentInDetail = new Set((Array.isArray(detail?.sentSegments) ? detail.sentSegments : [])
+    .filter((item) => item && item.segmentId)
+    .map((item) => `segment:${item.segmentId}|${Number.isInteger(item.part) ? item.part : 0}`));
+  const deliveredAll = new Set([...delivered, ...sentInLedger, ...sentInDetail]);
   const outbox = (store?.listUnknownOperations?.(chatKey, 500) || [])
     .filter((op) => String(op.runId || '') === String(runId || ''))
     .map((op) => {
@@ -75,8 +82,7 @@ function digestPendingItems(store, chatKey, runId, detail) {
       };
     })
     .filter((item) => item.text && !(item.id
-      && (delivered.has(`segment:${item.id}|${item.part}`)
-        || sentInLedger.has(`segment:${item.id}|${item.part}`))));
+      && (deliveredAll.has(`segment:${item.id}|${item.part}`))));
   // 同一失败可能同时出现在 segmentResults 和 failedSegments 两处：先按账本自己的
   // 分段键/ID 合并，避免把一条旧记录算成两条补发。
   const ledger = [];
@@ -84,7 +90,7 @@ function digestPendingItems(store, chatKey, runId, detail) {
   const pendingNoId = [];
   for (const item of pendingSegmentItems(detail)) {
     const segmentKey = item.id ? `segment:${item.id}|${item.part}` : '';
-    if (segmentKey && delivered.has(segmentKey)) continue;
+    if (segmentKey && deliveredAll.has(segmentKey)) continue;
     const key = item.id
       ? segmentKey
       : `row:${item.segmentKey || `${item.part}|${item.text}`}`;
@@ -97,7 +103,7 @@ function digestPendingItems(store, chatKey, runId, detail) {
   for (const failed of failedSegmentItems(detail)) {
     if (failed.id) {
       const key = `segment:${failed.id}|${failed.part}`;
-      if (delivered.has(key)) continue;
+      if (deliveredAll.has(key)) continue;
       if (ledgerKeys.has(key)) continue;
       ledgerKeys.add(key);
       ledger.push(failed);
@@ -240,7 +246,7 @@ export class GroupDigestManager {
   }
 
   /** 全部群都被"观察/暂停/白名单"挡下时的当日重试（30 分钟一次，最多 8 次）。 */
-  #scheduleDefer() {
+  #scheduleDefer(day = todayKey(this.now())) {
     if (this.stopped) return;
     if (this.deferAttempts >= DEFER_MAX) return;   // 放弃当天，等下一个计划日
     this.deferAttempts += 1;
@@ -249,7 +255,8 @@ export class GroupDigestManager {
     if (this.deferTimer) clearTimeout(this.deferTimer);
     this.deferTimer = setTimeout(() => {
       this.deferTimer = null;
-      withTrace(newTraceId(), () => this.runOnce({ skipDone: true })).catch((error) => this.log('[group-digest] 补跑出错:', error));
+      // 补跑仍归属发起当天：23:45 排的补跑跨过午夜后不能按新一天重发/挤掉次日计划。
+      withTrace(newTraceId(), () => this.runOnce({ skipDone: true, day })).catch((error) => this.log('[group-digest] 补跑出错:', error));
     }, DEFER_MS);
     if (this.deferTimer.unref) this.deferTimer.unref();
     this.log(`[group-digest] 当前不可运行，${DEFER_MS / 60000} 分钟后重试（第 ${this.deferAttempts} 次）`);
@@ -314,7 +321,7 @@ export class GroupDigestManager {
     }
   }
 
-  async #runOnceBody({ skipDone = false, forceUnknown = false } = {}) {
+  async #runOnceBody({ skipDone = false, forceUnknown = false, day: forcedDay = null } = {}) {
     const cfg = this.#cfg();
     // 自动补跑（skipDone）必须尊重 enabled：关闭功能时 stop() 可能已经错过某个在途补跑，
     // 手动「立即运行」不传 skipDone，仍按显式意图执行（2026-10-19 复审 P2）。
@@ -322,7 +329,7 @@ export class GroupDigestManager {
     if (!cfg.chats.length) return { skipped: 'no-chats' };
     const results = [];
     // 归属日：整轮只算一次。跨午夜时发送时刻已经是第二天，但这一轮仍属于开始那天。
-    const day = todayKey(this.now());
+    const day = forcedDay || todayKey(this.now());
     {
       const today = this.#todayDone(day);
       // 老状态只有 lastRanDay：自动路径按旧口径整体当今天跑过，否则升级当天定时器会把
@@ -361,7 +368,7 @@ export class GroupDigestManager {
       // 有群被观察/暂停挡下、或发送前确定没发出去：30 分钟后重试（skipDone 会跳过已发成功的群）。
       const anyBlocked = results.some((r) => r.ok === false && (r.retryable === true || this.#retryableFailure(r.error)));
       if (anyBlocked) {
-        this.#scheduleDefer();
+        this.#scheduleDefer(day);
       } else {
         this.deferAttempts = 0;
       }
@@ -387,9 +394,14 @@ export class GroupDigestManager {
     if (!this.effects?.resolve) return { ok: false, error: '账本不可用，无法核对上次未知发送' };
     // 账本已经确认 sent 的分段，对应的 unknown 外发行是“回执没记上”，核对结果也应是
     // sent；按 failed 清掉会让控制台审计与实际送达相反。
-    const sentKeys = new Set(Object.entries(existing?.detail?.segmentResults || {})
-      .filter(([key, segment]) => key.startsWith('segment:') && segment?.state === 'sent')
-      .map(([key]) => key));
+    const sentKeys = new Set([
+      ...Object.entries(existing?.detail?.segmentResults || {})
+        .filter(([key, segment]) => key.startsWith('segment:') && segment?.state === 'sent')
+        .map(([key]) => key),
+      ...(Array.isArray(existing?.detail?.sentSegments) ? existing.detail.sentSegments : [])
+        .filter((item) => item?.segmentId)
+        .map((item) => `segment:${item.segmentId}|${Number.isInteger(item.part) ? item.part : 0}`)
+    ]);
     let cleared = true;
     for (const op of this.store.listUnknownOperations?.(chatKey, 500) || []) {
       if (String(op.runId || '') !== String(existing.id)) continue;
@@ -609,6 +621,21 @@ export class GroupDigestManager {
     // planned 已经有一个发送/补发在途：必须在读消息、调模型之前挡住。否则每次手点
     // 「立即试跑一次」都会先花一次模型调用，最后才返回 in-flight。
     if (existing?.state === 'planned') {
+      // begin() 内部的 TTL 只在新一轮 begin 时生效；这里为了省模型调用提前返回，
+      // 必须自己看一次 created_at，否则 settle 写库失败留下的 planned 会永久卡住。
+      const ttl = Math.max(60_000, Number(this.effects?.ttlMs) || 15 * 60 * 1000);
+      const age = this.now() - Number(existing.created_at || 0);
+      if (age < ttl) return { ok: false, error: '上一轮日报还在发送中' };
+      try {
+        const expired = this.effects?.begin({ kind: 'digest', chatKey, idemKey, detail: { day } });
+        if (expired?.action === 'review') {
+          return {
+            ok: false,
+            uncertain: true,
+            error: '上一轮日报超时未收口，已转为结果未知，请人工核对后再重试'
+          };
+        }
+      } catch { /* 账本读异常时仍按在途挡住，交给重启/人工处理 */ }
       return { ok: false, error: '上一轮日报还在发送中' };
     }
     if (existing?.state === 'unknown') {
@@ -660,7 +687,7 @@ export class GroupDigestManager {
         // 没发出去，也还没调模型：按 failed 结算（允许稍后手动再跑），
         // 不留下 planned 让下一次 begin 当成"在途"而永久卡住。
         settle('failed', { stage: 'too-few-messages', messages: rows.length });
-        return { ok: false, error: `消息太少（${rows.length} 条），跳过` };
+        return { ok: false, retryable: true, error: `消息太少（${rows.length} 条），跳过` };
       }
       // 参与者统计（含机器人自己的发言）
       const byUser = new Map();
@@ -719,7 +746,7 @@ export class GroupDigestManager {
       const text = String(r.message?.content || '').trim().slice(0, cfg.maxChars);
       if (!text) {
         settle('failed', { stage: 'model', error: 'empty-content' });
-        return { ok: false, error: '模型没有产出内容' };
+        return { ok: false, retryable: true, error: '模型没有产出内容' };
       }
       // 停机/停用后在途模型调用可能刚返回：此时不能再发，也不要把这一天记成已完成。
       if (this.stopped) {

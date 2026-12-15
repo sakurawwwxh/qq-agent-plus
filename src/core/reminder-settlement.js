@@ -23,7 +23,7 @@ export function createReminderSettlement(options) {
       confirmed.add(pair.occurrenceId);
       settle(pair, 'unknown', { reason });
       try {
-        if (pair.it.repeat && typeof pair.it.repeat === 'object') reminders.markFired(pair.it.id, now);
+        if (pair.it.repeat && typeof pair.it.repeat === 'object') reminders.markFired(pair.it.id, Math.max(Number(now) || 0, Date.now()));
         else reminders.failDelivery(pair.it.id, '发送结果未知，已停止自动重试，请人工核对');
       } catch (error) {
         log.error(`[reminder] 未知结果收尾失败：${pair.it.id}`, error?.message ?? error);
@@ -57,6 +57,7 @@ export function createReminderSettlement(options) {
           && (m.type == null || ['text', 'face', 'voice'].includes(m.type)));
       const items = batch.map((pair) => ({
         occurrenceId: pair.occurrenceId, id: pair.it.id, text: pair.it.text,
+        targetName: pair.it.targetName, createdBy: pair.it.createdBy,
         at: pair.it.at, createdAt: pair.it.createdAt, refAt: pair.it.refAt, repeat: pair.it.repeat
       }));
       const receipts = matchReminderReceipts(items, sent, { now: Date.now() });
@@ -78,7 +79,7 @@ export function createReminderSettlement(options) {
           receiptText: safeSlice(String(receipt?.text || ''), 200)
         });
         try {
-          reminders.markFired(pair.it.id, now);
+          reminders.markFired(pair.it.id, Math.max(Number(now) || 0, Date.now()));
         } catch (error) {
           log.error(`[reminder] 已送达但 markFired 失败：${pair.it.id}`, error?.message ?? error);
         }

@@ -31,7 +31,7 @@ function read(rel) {
 
 const pkg = JSON.parse(read('package.json'));
 const version = String(pkg.version || '');
-if (!/^\d+\.\d+\.\d+$/.test(version)) fail(`package.json 版本不合法：${version}`);
+if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) fail(`package.json 版本不合法：${version}`);
 
 // 1) CHANGES：有"未发布"段时，必须先改名成版本章节才能发版
 const changes = read('docs/CHANGES.md');
@@ -42,7 +42,7 @@ if (/^##\s+未发布/m.test(changes)) {
     notes.push('CHANGES 仍有未发布段（--allow-unreleased 已放行）');
   }
 }
-const versionHeadings = [...changes.matchAll(/^##\s+(?:0\.\s*)?(\d+\.\d+\.\d+)/gm)].map((m) => m[1]);
+const versionHeadings = [...changes.matchAll(/^##\s+(?:0\.\s*)?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/gm)].map((m) => m[1]);
 if (versionHeadings.length && versionHeadings[0] !== version) {
   fail(`CHANGES 最新版本章节是 ${versionHeadings[0]}，package.json 是 ${version}`);
 } else if (!versionHeadings.length) {
@@ -51,11 +51,14 @@ if (versionHeadings.length && versionHeadings[0] !== version) {
 
 // 2) 镜像 pin：compose/README/README.en/DOCKER 必须与 package.json 一致
 const compose = read('docker-compose.yml');
-if (!compose.includes(`wangxinhong/qq-agent-plus:${version}`)) {
-  fail(`docker-compose.yml 的 Agent 镜像 pin 不是 ${version}`);
+const composeTags = [...compose.matchAll(/wangxinhong\/qq-agent-plus:(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g)].map((m) => m[1]);
+if (!composeTags.length) fail('docker-compose.yml 里没有 Agent 镜像 pin');
+else {
+  const stale = [...new Set(composeTags)].filter((tag) => tag !== version);
+  if (stale.length) fail(`docker-compose.yml 的 Agent 镜像 pin 不是 ${version}：${stale.join(', ')}`);
 }
 for (const rel of ['README.md', 'README.en.md', 'docs/DOCKER.md']) {
-  const tags = [...read(rel).matchAll(/qq-agent-plus:(\d+\.\d+\.\d+)/g)].map((m) => m[1]);
+  const tags = [...read(rel).matchAll(/qq-agent-plus:(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g)].map((m) => m[1]);
   if (!tags.length) fail(`${rel} 里没有镜像 tag 示例`);
   const stale = [...new Set(tags)].filter((tag) => tag !== version);
   if (stale.length) fail(`${rel} 里还有旧镜像 tag：${stale.join(', ')}`);
@@ -71,6 +74,15 @@ if (tagArg) {
     fail(`读不到 tag ${tagArg} 指向的提交（git log 退出 ${log.status}）`);
   } else if (/\[(?:skip ci|ci skip|skip-ci)\]/i.test(log.stdout)) {
     fail(`tag ${tagArg} 指向的提交带 [skip ci]：Release/Docker 工作流不会触发`);
+  }
+  // tag 必须在 main 祖先链上：否则版本号会绕过 main 上尚未发布的热修/审查修复。
+  const mainRef = ['origin/main', 'main'].find((ref) =>
+    spawnSync('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: ROOT }).status === 0);
+  if (tagArg && !mainRef) fail(`找不到 main（或 origin/main），无法校验 tag ${tagArg} 的祖先关系`);
+  if (mainRef && log.status === 0) {
+    const ancestor = spawnSync('git', ['merge-base', '--is-ancestor', tagArg, mainRef], { cwd: ROOT });
+    if (ancestor.status === 1) fail(`tag ${tagArg} 不在 ${mainRef} 祖先链上`);
+    else if (ancestor.status !== 0 && ancestor.status !== 1) fail(`无法校验 tag ${tagArg} 与 ${mainRef} 的祖先关系`);
   }
 } else {
   const head = spawnSync('git', ['log', '-1', '--format=%B'], { cwd: ROOT, encoding: 'utf8' });

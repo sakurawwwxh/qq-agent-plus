@@ -388,7 +388,7 @@ export class GlobalPersonMemoryStore {
     }
     return adopted;
   }
-  replace(chatKey, userId, name, contents, { origin = 'consolidated' } = {}) {
+  replace(chatKey, userId, name, contents, { origin = 'consolidated', preserveImpressions = false } = {}) {
     const uid = String(userId || '').trim();
     if (!/^\d{1,15}$/.test(uid)) throw new Error('userId 必须是数字 QQ 号');
     const map = this.#ensure();
@@ -399,7 +399,13 @@ export class GlobalPersonMemoryStore {
       .map((x) => clean(x)).filter(Boolean).slice(0, memoryLimits().max);
     const hadSource = old.sourceChatKeys.includes(String(chatKey || '').trim());
     let member;
-    if (old.impressions.length && !hadSource) {
+    if (preserveImpressions) {
+      // 只改名字/备注：保留原印象、来源和关系，不把全局条目重新归到当前会话。
+      member = structuredClone(old);
+      member.userId = uid;
+      member.name = finalName;
+      member.updatedAt = now;
+    } else if (old.impressions.length && !hadSource) {
       // A globally known person can appear in a new chat before that chat has ever written memory.
       // Consolidation treats such a person as "new" for the chat. Merge the newly extracted
       // impressions instead of replacing the person's existing global memory.
@@ -472,7 +478,10 @@ export class GlobalPersonMemoryStore {
       map.delete(key);
     }
     trimMember(member, now);
+    const oldFile = globalMemberFile(old.userId, old.name);
+    const newFile = globalMemberFile(member.userId, member.name);
     this.#persist(member); map.set(uid, member);
+    if (oldFile !== newFile) { try { fs.rmSync(oldFile, { force: true }); } catch { /* 残留旧文件不影响已落盘的新文件 */ } }
     return structuredClone(member);
   }
   removeMember(userId) {
@@ -503,26 +512,31 @@ export class GlobalPersonMemoryStore {
       // 快照要在**清空之前**打：原来放在清空之后，backupPersonBeforeConsolidation 见到空列表
       // 直接返回 null，等于从来没备份过 —— 删掉的东西再也找不回来。
       const before = structuredClone(member);
+      let changed = false;
       if (content) {
         const n = member.impressions.length;
         // 带来源范围时按**条目自己的来源**过滤：这条内容只出现在别的会话的话，不该被这次删掉
         member.impressions = member.impressions.filter((x) =>
           x.content !== content || (scope && !sourceKeys(x.sourceChatKeys).includes(scope)));
-        removed ||= member.impressions.length !== n;
+        changed = member.impressions.length !== n;
       } else if (scope) {
         // 按 userId/target 删但带了会话范围：只摘这个会话来源的条目，别把私聊/别的群一起清空
         const n = member.impressions.length;
         member.impressions = member.impressions.filter((x) =>
           !sourceKeys(x.sourceChatKeys).includes(scope));
-        removed ||= member.impressions.length !== n;
-      } else { member.impressions = []; removed = true; }
-      // 摘掉印象后要重算成员级来源：否则这个人还会声称"来自 A 群"，而他在 A 群已经没有印象了
-      //（members(chatKey) / consolidationState 会把他算进 A 群；2026-10-13 全项目审查 P3）。
+        changed = member.impressions.length !== n;
+      } else {
+        changed = member.impressions.length > 0;
+        member.impressions = [];
+      }
+      removed ||= changed;
+      // 只有这个成员真的被改动时才重算来源、拍快照和落盘；否则按内容删除会把
+      // 同会话里没命中的成员也刷新 updatedAt，并轮转掉他们真实的快照历史。
+      if (!changed) continue;
       member.sourceChatKeys = sourceKeys(member.impressions.flatMap((x) => x.sourceChatKeys || []));
       // 只要真删掉了东西就留快照，不限于"整条被删空"：这个人还有别的来源时，
       // 被摘掉的那几条同样再也回不来 —— 而控制台文案承诺的是"服务端会留可回滚快照"。
-      // before 是动手前的克隆；它本来就是空列表时，备份函数自己会返回 null 不落盘。
-      if (removed) { try { backupPersonBeforeConsolidation(before, { sourceChatKey: scope, at: Date.now(), reason: 'manual-delete' }); } catch { /* 备份失败不阻断 */ } }
+      try { backupPersonBeforeConsolidation(before, { sourceChatKey: scope, at: Date.now(), reason: 'manual-delete' }); } catch { /* 备份失败不阻断 */ }
       if (!member.impressions.length) {
         map.delete(key); try { fs.rmSync(globalMemberFile(member.userId, member.name), { force: true }); } catch { /* 有意忽略：删残留文件失败仅造成文件残留，数据已先留快照可回滚 */ }
       } else { member.updatedAt = Date.now(); this.#persist(member); }

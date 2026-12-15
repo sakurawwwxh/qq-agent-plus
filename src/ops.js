@@ -25,6 +25,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { openDatabase } from './core/sqlite.js';
 import { verifyBackupDatabases } from './core/backup-verify.js';
+import { verifyBackupConfig } from './core/backup-config.js';
 import { runHealthCheck } from './core/health-check.js';
 import { readTextBounded } from './core/http-body.js';
 import { SNOWLUMA_BASELINE_IMAGE, createSnowlumaUpdater } from './core/snowluma-update.js';
@@ -34,7 +35,8 @@ import { idList } from './core/list.js';
 import { listSessionFiles, readSessionFile } from './core/session-files.js';
 import { EffectLedger } from './core/effects.js';
 import { reconcileEffectOutbox } from './core/effect-outbox.js';
-import { inspectInstanceLock, acquireDataDirTransitionLock } from './core/instance-lock.js';
+import { inspectInstanceLock, acquireDataDirTransitionLock, dataDirLockDir, dataDirLockKey } from './core/instance-lock.js';
+import { swapRestoreDirectory } from './core/restore-swap.js';
 import { backupKeyFile, loadBackupKey } from './core/backup-key.js';
 import { runTarCreate } from './core/backup-tar.js';
 import { acquireMaintenanceLock, createSignalGuard } from './core/maintenance.js';
@@ -1313,9 +1315,9 @@ async function cmdBackup(args) {
     if (!serviceManaged) {
       skipLine(`服务 ${cfg.service} 不存在或不可用：跳过停服务（直接打包）`);
     } else {
-      // 原本停着的服务，备份完不能被顺手拉起来；原本在跑的才恢复。
+      // 原本停着的服务，备份完不能被顺手拉起来；原本在跑/正在重启的才恢复。
       const activeProbe = systemctlUser(['is-active', cfg.service]);
-      serviceWasActive = String(activeProbe.stdout || '').trim() === 'active';
+      serviceWasActive = ['active', 'activating', 'reloading'].includes(String(activeProbe.stdout || '').trim());
       const stop = systemctlUser(['stop', cfg.service], { timeout: 60000 });
       if (!stop.ok) {
         // 备份要打的是"停服后的一致性快照"：停不下来就宁可不打，也不生成可能损坏的归档。
@@ -1406,6 +1408,13 @@ async function cmdBackup(args) {
       ngLine(`加密失败：${error?.message || error}（本次备份作废）`);
       return 1;
     }
+  }
+  // 新包必须先完整演练通过，才能参与轮转；否则一份坏包会把唯一可用的旧备份挤掉。
+  const newDrill = await runBackupDrill({ cfg, from: outFile, keyFile, noEncrypt });
+  if (newDrill !== 0) {
+    try { fs.rmSync(outFile, { force: true }); } catch { /* 忽略 */ }
+    ngLine('新备份演练未通过，本次备份作废；旧备份保持不变');
+    return 1;
   }
   const backups = listBackupFiles(cfg.backupDir);
   for (const stale of backups.slice(keep)) {
@@ -1601,6 +1610,8 @@ async function runBackupDrill({ cfg, from = null, keyFile = '', noEncrypt = fals
     if (!extracted.ok) { ngLine(`解包失败：${(extracted.stderr || '').trim().split('\n')[0] || extracted.code}`); return 1; }
     const dataRoot = locateDataRoot(extractDir);
     if (!dataRoot) { ngLine('归档里没有 config.json，不像 QQ Agent 数据目录'); return 1; }
+    const configCheck = verifyBackupConfig(dataRoot);
+    if (!configCheck.ok) { ngLine(configCheck.message); return 1; }
     const verification = verifyBackupDatabases(dataRoot);
     if (!verification.ok) {
       ngLine(verification.message);
@@ -1669,6 +1680,8 @@ async function cmdRestore(args) {
     if (!extracted.ok) { ngLine(`解包失败：${(extracted.stderr || '').trim().split('\n')[0] || extracted.code}`); return 1; }
     const dataRoot = locateDataRoot(extractDir);
     if (!dataRoot) { ngLine('归档里没有 config.json，不像 QQ Agent 数据目录'); return 1; }
+    const configCheck = verifyBackupConfig(dataRoot);
+    if (!configCheck.ok) { ngLine(configCheck.message); return 1; }
     // 正式恢复必须在停服/换目录之前复用演练的数据库校验，坏归档不能把生产目录换掉。
     const verification = verifyBackupDatabases(dataRoot);
     if (!verification.ok) {
@@ -1713,47 +1726,17 @@ async function cmdRestore(args) {
 
     let committed = false;
     let rolledBackPrevious = false;
-    let previousMoved = false;
     const hadPrevious = exists(targetDir);
-    try {
-      if (hadPrevious) { fs.renameSync(targetDir, pre); previousMoved = true; }
-      fs.mkdirSync(path.dirname(targetDir), { recursive: true });
-      fs.cpSync(dataRoot, targetDir, { recursive: true, force: true });
-      // 旧归档可能带着源主机的锁/中断标记（pid/hostname 都不属于本机）：恢复后必须清掉。
-      for (const runtimeFile of ['.server.lock', '.server.lock.guard', '.server.lock.guard.sqlite', '.server.lock.guard.sqlite-journal',
-        '.server.lock.guard.sqlite-wal', '.server.lock.guard.sqlite-shm',
-        '.auto-update.lock', '.auto-update.lock.takeover',
-        '.deploy.lock', '.deploy.lock.takeover', '.deploy-in-progress', '.maintenance.lock']) {
-        try { fs.rmSync(path.join(targetDir, runtimeFile), { recursive: true, force: true }); } catch { /* 忽略 */ }
-      }
-      try { fs.chmodSync(targetDir, 0o700); } catch { /* 忽略 */ }
-      committed = true;
-    } catch (error) {
-      ngLine(`恢复失败：${error?.message || error}`);
-      // cpSync 在创建目标目录之后失败会留下半套数据；旧逻辑只在"目标不存在"时才回滚，
-      // 结果服务会带着部分恢复的目录启动（2026-10-31 盲审 P1）。这里先挪走半成品再换回旧数据。
-      try {
-        if (previousMoved && exists(targetDir)) {
-          if (hadPrevious) {
-            const partial = `${targetDir}.restore-partial-${stamp}`;
-            fs.renameSync(targetDir, partial);
-            ngLine(`部分恢复的数据留在 ${partial}`);
-          } else {
-            fs.rmSync(targetDir, { recursive: true, force: true });
-          }
-        }
-        if (previousMoved && hadPrevious && exists(pre)) {
-          fs.renameSync(pre, targetDir);
-          rolledBackPrevious = true;
-        } else if (!previousMoved && hadPrevious && exists(targetDir)) {
-          // 改名就没成功：旧目录还是完整的，可以直接启动。
-          rolledBackPrevious = true;
-        }
-      } catch (rollbackError) {
-        ngLine(`回滚失败，恢复前的数据仍在 ${pre}：${rollbackError?.message || rollbackError}`);
-      }
-      return 1;
-    } finally {
+    const lockDir = dataDirLockDir(cfg.dataDir);
+    const lockKey = dataDirLockKey(cfg.dataDir);
+    const staging = `${targetDir}.restore-staging-${stamp}`;
+    const swap = swapRestoreDirectory({
+      targetDir, pre, staging, dataRoot, hadPrevious, lockDir, lockKey, stamp, log: ngLine
+    });
+    committed = swap.committed;
+    rolledBackPrevious = swap.rolledBackPrevious;
+    const swapFailed = Boolean(swap.error);
+    if (swapFailed && !rolledBackPrevious) return 1;
       // 目录替换已完成（或已回滚），释放交接锁再启动服务。
       transitionLock?.release(); const canStart = committed || rolledBackPrevious;
       if (serviceManaged && !canStart) {
@@ -1774,6 +1757,15 @@ async function cmdRestore(args) {
             ngLine('没有恢复前快照：保留已恢复的数据，服务保持停止；请检查日志后手动启动');
             return 1;
           }
+          // 交接锁已在启动服务前释放；回滚也要重新拿回来，避免另一个启动方
+          // 在 target→failed、pre→target 两次 rename 之间踩进来。
+          let rollbackLock = null;
+          try {
+            rollbackLock = acquireDataDirTransitionLock(cfg.dataDir, { timeoutMs: 30000 });
+          } catch (lockError) {
+            ngLine(`回滚前无法获取交接锁，服务保持停止：${lockError?.message || lockError}`);
+            return 1;
+          }
           try {
             const failed = `${targetDir}.restore-failed-${stamp}`;
             if (exists(targetDir)) fs.renameSync(targetDir, failed);
@@ -1782,10 +1774,15 @@ async function cmdRestore(args) {
             ngLine(`已回滚；恢复失败的数据留在 ${failed}`);
           } catch (rollbackError) {
             ngLine(`回滚失败：${rollbackError?.message || rollbackError}`);
+          } finally {
+            rollbackLock.release();
           }
           return 1;
         }
       }
+    if (swapFailed) {
+      ngLine('恢复失败，但旧数据已换回；服务已尝试按原状态启动');
+      return 1;
     }
     okLine(`恢复完成: ${cfg.dataDir}`);
     if (exists(pre)) noteLine(`恢复前的数据已留档: ${pre}`);

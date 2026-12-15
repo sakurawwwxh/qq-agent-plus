@@ -677,6 +677,7 @@ export function registerConfigRoutes(router, deps = {}) {
     const previousQzoneInteractions = JSON.stringify(cfgNow.qzoneInteractions || {});
     const previousIdentityPilot = JSON.stringify(cfgNow.identityPilot || {});
     const previousPlugins = JSON.stringify(cfgNow.plugins || {});
+    const previousToken = String(cfgNow.server?.token ?? '');
     const previousPersona = JSON.stringify(cfgNow.persona || {});
     const previousSlangPilot = JSON.stringify(cfgNow.slangPilot || {});
     const previousIncidentPilot = JSON.stringify(cfgNow.incidentPilot || {});
@@ -793,6 +794,15 @@ export function registerConfigRoutes(router, deps = {}) {
       compressAfterDays: next.store?.sessionCompressAfterDays,
       maxTotalMb: next.store?.sessionMaxTotalMb
     });
+    // server.token 也可能被整节替换清掉；保存路径必须像重载/轮换接口一样重评
+    // 插件与 MCP 的“无令牌 + 回环免鉴权”门禁，否则运行中的未隔离进程会突然获得管理员权限。
+    if (String(next.server?.token ?? '') !== previousToken) {
+      try { invalidateConsoleAuth(); } catch (error) { configLog('保存令牌后断开旧会话失败', error); }
+      Promise.resolve(pluginRegistry.reconfigure())
+        .catch((error) => configLog('保存令牌后插件重排失败', error));
+      try { await mcpManager.reload(); }
+      catch (error) { mcpLog('保存令牌后 MCP 重载失败:', error); }
+    }
     if (patch?.mcp) {
       try { await mcpManager.reload(); }
       catch (error) { mcpLog('配置保存后重载失败:', error); }

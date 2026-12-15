@@ -161,8 +161,12 @@ test('deploy.sh：数据目录排除按规范化路径计算（防 rsync --delet
     '符号链接祖先必须整条排除，否则 rsync --delete 会删掉链接本身');
   assert.ok(source.includes('rsync_escape()'),
     '数据目录名里的 * ? [ 要转义，不能当 rsync 通配符');
-  assert.match(source, /for RESTORE_SUFFIX in pre-restore- restore-partial- restore-failed-;/,
-    '恢复留下的回滚快照不能被 rsync --delete 删掉');
+  assert.match(source, /for RESTORE_SUFFIX in pre-restore- restore-partial- restore-failed- restore-staging-;/,
+    '恢复留下的回滚/暂存快照不能被 rsync --delete 删掉');
+  assert.ok(source.includes('DATA_LOCK_REL="${DATA_PARENT_REL}/locks"'),
+    '数据目录嵌套时，同级 locks/ 也要排除，否则 --data-dir $INSTALL_DIR/var/data 会删锁目录');
+  assert.ok(source.includes('QQ_AGENT_SOURCE_REVISION') && source.includes('$DATA_CANON/update-work/'),
+    '自动更新器放在数据目录 update-work/ 下的候选树要被受控放行');
   assert.ok(source.includes('--exclude="/$DATA_REL_ESC.${RESTORE_SUFFIX}*"'),
     '回滚快照排除规则要跟数据目录名/转义后的前缀对齐');
 });

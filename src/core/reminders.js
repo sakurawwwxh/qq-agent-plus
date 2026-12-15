@@ -700,7 +700,11 @@ export function buildReminderNote(items, { now = Date.now(), lateMs = 3 * 60000 
   const first = list[0];
   // 重试会把 at 推到 now+5min；note 里的时间要用承诺时刻 originalAt，否则跨午夜会写成第二天。
   const dueAt = (it) => Number(it?.originalAt) || Number(it?.at) || Date.now();
-  const at = reminderClockLabel(dueAt(first));
+  const tzOf = (it) => {
+    const tz = String(it?.repeat?.tz || '').trim();
+    return validTimezone(tz) ? tz : 'Asia/Shanghai';
+  };
+  const at = reminderClockLabel(dueAt(first), tzOf(first));
   const late = now - dueAt(first);
   const whoOf = (it) => {
     const from = String(it.createdBy || '').trim();
@@ -712,8 +716,8 @@ export function buildReminderNote(items, { now = Date.now(), lateMs = 3 * 60000 
   };
   const body = list.length === 1
     ? `之前${String(first.createdBy || '').trim() || '有人'}让你在 ${at} 提醒`
-      + `${String(first.targetName || '').trim() ? `${String(first.targetName).trim()}：` : '：'}${reminderBodyWithDates(first.text, first)}`
-    : `到点了，要你提醒的事有 ${list.length} 件：${list.map((x) => `「${reminderBodyWithDates(x.text, x)}」${whoOf(x) ? `（${whoOf(x)}）` : ''}`).join('、')}`;
+      + `${String(first.targetName || '').trim() ? `${String(first.targetName).trim()}：` : '：'}${reminderBodyWithDates(first.text, first, tzOf(first))}`
+    : `到点了，要你提醒的事有 ${list.length} 件：${list.map((x) => `「${reminderBodyWithDates(x.text, x, tzOf(x))}」${whoOf(x) ? `（${whoOf(x)}）` : ''}`).join('、')}`;
   const hasNames = list.some((x) => String(x.createdBy || '').trim() || String(x.targetName || '').trim());
   const howto = hasNames
     ? '现在自然地把这些说出来（一两句，别说"系统提醒"）：是谁请你提醒谁的要说清，别猜也别含糊。'
@@ -765,14 +769,35 @@ function reminderTokens(text) {
 }
 
 const NEGATION_RE = /不用|不必|不要|没有|不|没|未|别|勿|取消/;
+const FORGET_RE = /(?:别|不要|勿|不)忘(?:记)?/;
 
 function wantsNegative(text) {
   const raw = String(text ?? '');
-  return NEGATION_RE.test(raw) && !/(?:别|不要|勿)忘(?:记)?/.test(raw);
+  return NEGATION_RE.test(raw) && !FORGET_RE.test(raw);
+}
+
+function dateTokenRanges(text) {
+  // “周一不用开会”里的“周一”只是日期，不是被否定的动作；判断否定时跳过日期片段，
+  // 否则“周一”会被当成一处肯定说法，把整个否定句翻回肯定。
+  const ranges = [];
+  const patterns = [
+    /(?:周|星期|礼拜)[一二三四五六日天]/g,
+    /(?:今天|明天|后天|昨天|前天|下周|这周|本周|周末)/g,
+    /\d{1,4}年(?:\d{1,2}月)?(?:\d{1,2}日)?/g,
+    /\d{1,2}月\d{1,2}[日号]/g,
+    /\d{1,2}(?:点|时)(?:半|\d{1,2}分?)?/g
+  ];
+  for (const re of patterns) {
+    for (const match of text.matchAll(re)) {
+      if (match.index == null) continue;
+      ranges.push([match.index, match.index + String(match[0]).length]);
+    }
+  }
+  return ranges;
 }
 
 function negatedBefore(text, at) {
-  const before = text.slice(Math.max(0, at - 8), at);
+  const before = text.slice(Math.max(0, at - 8), at).replace(FORGET_RE, '');
   return /(?:不用|不必|不要|没有|不|没|未|别|勿|取消)[\s\S]{0,6}$/.test(before);
 }
 
@@ -783,17 +808,22 @@ function negatedAfter(text, at, length) {
 /** 否定/取消语义：肯定提醒不能被“不开会/不用开会/开会取消”结清；同一段里另有一处肯定说法仍算播报。
  *  返回 null=没提到动作，true=只提到否定说法，false=至少有一处肯定说法。 */
 function negationState(text, tokens) {
-  const cleaned = text.replace(/(?:别|不要|勿)忘(?:记)?/g, '');
+  const cleaned = text.replace(new RegExp(FORGET_RE.source, 'g'), '');
+  const dateRanges = dateTokenRanges(cleaned);
   let seen = false;
   for (const token of tokens) {
-    if (token.length < 2) continue;
+    if (token.length < 2 || NEGATION_RE.test(token)) continue;
+    // normalizeReminderDelivery 把日期/星期/数量替换成占位符；它们不是动作词，
+    // 不能让“周一不用开会”里的 wtk 被当成一处肯定说法。
+    if (/^(?:wtk|dtk|wqk|qtk)$/.test(token)) continue;
     let from = 0;
     while (true) {
       const at = cleaned.indexOf(token, from);
       if (at < 0) break;
+      from = at + token.length;
+      if (dateRanges.some(([start, end]) => at >= start && at < end)) continue;
       seen = true;
       if (!negatedBefore(cleaned, at) && !negatedAfter(cleaned, at, token.length)) return false;
-      from = at + token.length;
     }
   }
   return seen ? true : null;
@@ -912,6 +942,27 @@ export function reminderSpoken(item, sentTexts = [], options = {}) {
   const wantText = String(item?.text || '');
   const needle = normalizeReminderDelivery(wantText);
   if (!needle) return false;
+  // 同一句“喝水”可能同时提醒张三和李四。回执里必须出现对应目标人，
+  // 否则只播报张三的文本会把李四的提醒一起结清。
+  const targetName = String(item?.targetName || '').trim().replace(/[（(].*?[）)]/g, '').trim();
+  const target = normalizeReminderDelivery(targetName);
+  const targetHit = (rawText) => {
+    // 目标必须和某一次“提醒”绑定；不能只看最后一次（多提醒合并成一条 note 时目标可能在前面）。
+    // 允许“李四，提醒你”这种目标在动词前的自然语序，但排除“张三让你提醒李四”里的 creator。
+    if (!target || /^\d+$/.test(target)) return true;
+    const plain = normalizeReminderDelivery(rawText);
+    let from = 0;
+    while (true) {
+      const verb = plain.indexOf('提醒', from);
+      if (verb < 0) break;
+      if (plain.indexOf(target, verb + 2) >= 0) return true;
+      const before = plain.slice(0, verb);
+      const at = before.lastIndexOf(target);
+      if (at >= 0 && !/(?:让|请|叫|托)/.test(before.slice(at + target.length))) return true;
+      from = verb + 2;
+    }
+    return false;
+  };
   const tzRaw = options.tz || item?.repeat?.tz || 'Asia/Shanghai';
   const tz = validTimezone(tzRaw) ? tzRaw : 'Asia/Shanghai';
   const now = Number(options.now) || Date.now();
@@ -929,6 +980,11 @@ export function reminderSpoken(item, sentTexts = [], options = {}) {
   const chars = new Set([...core].filter((ch) => /\p{Script=Han}|\d/u.test(ch)));
   if (!want.size && !chars.size) return false;
   const wantNeg = wantsNegative(wantText);
+  const wantClauses = String(wantText).split(/[。！？；\n，,、]+/)
+    .map((part) => normalizeReminderDelivery(part))
+    .filter(Boolean);
+  const wantStates = wantClauses.map((clause) => negationState(clause, want)).filter((state) => state !== null);
+  const wantMixed = wantStates.includes(true) && wantStates.includes(false);
   const matches = (rawText) => {
     // 关键事实必须在这一条回执里全部对上；不能拿另一条消息的时间来救这一条的动作。
     if (keyFactsMismatch(wantText, rawText, factOptions)) return false;
@@ -937,12 +993,25 @@ export function reminderSpoken(item, sentTexts = [], options = {}) {
     if (!itemRescheduled && RESCHEDULE_RE.test(rawText)) return false;
     const text = normalizeReminderDelivery(rawText);
     if (!text) return false;
+    if (!targetHit(rawText)) return false;
+    // 混合肯定/否定提醒（“早点睡，别熬夜”）原样复述时，不能因为句子里有“别”就判成取消。
+    if (wantNeg) {
+      const fullWant = normalizeReminderDelivery(wantText);
+      if (fullWant && text.includes(fullWant)) return true;
+    }
     const clauses = String(rawText).split(/[。！？；\n，,、]+/)
       .map((part) => normalizeReminderDelivery(part))
       .filter(Boolean);
     // 否定词可能出现在上一条小句里；按小句判断，避免“不开会，开会”被前一处的“不”误伤。
     const states = clauses.map((clause) => negationState(clause, want)).filter((state) => state !== null);
-    if (states.length && (wantNeg ? states.includes(false) || !states.includes(true) : !states.includes(false))) return false;
+    if (states.length && (wantMixed
+      ? !(states.includes(true) && states.includes(false))
+      : (wantNeg ? !states.includes(true) : !states.includes(false)))) return false;
+    if (wantMixed) {
+      const positiveWant = wantClauses.filter((clause) => negationState(clause, want) === false).join('');
+      const positiveSent = clauses.filter((clause) => negationState(clause, want) === false).join('');
+      if (positiveWant && positiveSent && reminderMatchScore(positiveWant, positiveSent) >= 5) return true;
+    }
     const contained = clauses.some((clause) => clause.includes(needle) || clause.includes(core));
     if (contained) {
       if (wantNeg) return true;

@@ -47,7 +47,9 @@ jobs:
               echo "::warning::ffmpeg 安装失败（apt 源不可达），相关用例将跳过"
             fi
           fi
-          ffmpeg -version | head -n 1 || echo "ffmpeg unavailable; dependent tests will be skipped"
+          # 发布闸门不能用 skip 换绿：Docker 镜像本身带 ffmpeg，GIF/语音链路必须真跑。
+          ffmpeg -version >/dev/null 2>&1 || { echo "::error::ffmpeg 不可用，发布闸门拒绝通过" >&2; exit 1; }
+          ffmpeg -version | head -n 1
       - name: 语法检查（src / scripts / test / ui，递归）
         run: |
           set -e
@@ -150,7 +152,7 @@ jobs:
   release:
     needs: [verify, windows]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     # 写权限只给这个 job：它只做"生成说明 + 建草稿 Release"，不跑 npm ci、不跑测试。
     permissions:
       contents: write
@@ -170,24 +172,51 @@ jobs:
 
       - name: 生成发布说明草稿
         run: |
-          # 基准 tag 必须显式排除当前 tag：旧 tag 被重打（creatordate 变新）会让"第二新"取到
-          # 错误的上一个 tag，区间合法但内容是错的（审查 2026-09-28）；仓库只有当前一个 tag
-          # 时回落到最近 20 条提交。
-          PREV_TAG="$(git tag --sort=-creatordate | grep -vx "${GITHUB_REF_NAME}" | head -1 || true)"
+          # 用当前 tag 的最近祖先 tag 作为基准，不能按 creatordate 取“第二新”：
+          # 重跑旧版本或 tag 创建顺序异常时，creatordate 会取到更新/无关的 tag，
+          # `git log newer..older` 可能为空或混入别的提交。仓库没有更早 tag 时回落到最近 20 条。
+          PREV_TAG="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
           if [ -n "$PREV_TAG" ]; then
             RANGE="${PREV_TAG}..${GITHUB_REF_NAME}"
           else
             RANGE=""
           fi
+          VERSION="${GITHUB_REF_NAME#v}"
+          MAJOR_MINOR="$(printf '%s' "$VERSION" | awk -F. '{print $1"."$2}')"
+          # 优先用 docs/CHANGES.md 的对应版本章节，避免 Release 只有三行 commit 列表。
+          SECTION_FILE="${RUNNER_TEMP:-/tmp}/release-section.md"
+          awk -v ver="$VERSION" '
+            index($0, "## " ver) == 1 || index($0, "## 0. " ver) == 1 {on=1; next}
+            on && /^## / {exit}
+            on {print}
+          ' docs/CHANGES.md > "$SECTION_FILE"
           {
             echo "## 本次改动"
             echo
-            if [ -n "$RANGE" ]; then
+            if [ -s "$SECTION_FILE" ]; then
+              cat "$SECTION_FILE"
+            elif [ -n "$RANGE" ]; then
               git log --no-merges --pretty=format:'- %s (%h)' "$RANGE" 2>/dev/null || git log --no-merges --pretty=format:'- %s (%h)' -20
             else
               git log --no-merges --pretty=format:'- %s (%h)' -20
             fi
             echo
+            echo
+            echo "## 升级"
+            echo
+            echo "Docker 稳定 tag：\`${VERSION}\`、\`${MAJOR_MINOR}\`、\`latest\`。"
+            echo
+            echo '```bash'
+            echo "docker pull ghcr.io/${{ github.repository }}:${VERSION}"
+            echo "# 国内 ACR"
+            echo "docker pull crpi-xejkraqtqkngfp11.cn-guangzhou.personal.cr.aliyuncs.com/wangxinhong/qq-agent-plus:${VERSION}"
+            echo '```'
+            echo
+            echo "Compose：\`docker compose pull && docker compose up -d\`；源码部署：\`git pull && npm ci\` 后重启服务。"
+            echo
+            echo "## 验证"
+            echo
+            echo "完整门禁与验证数字见 docs/CHANGES.md 对应版本章节；CI、Release、Docker 状态以本次 tag 的 Actions 为准。"
             echo
             echo "安装与部署见 [docs/OPS.md](docs/OPS.md)。"
           } > RELEASE_NOTES.md
@@ -205,6 +234,53 @@ jobs:
             sleep 10
           done
           echo "::error::20 分钟内未在 GHCR 看到 ${VERSION} 镜像；Release 不创建"
+          exit 1
+
+      - name: 校验镜像来源是本次 tag 的提交
+        run: |
+          set -e
+          VERSION="${GITHUB_REF_NAME#v}"
+          docker buildx imagetools inspect "ghcr.io/${{ github.repository }}:${VERSION}" \
+            --format '{{json .Image}}' > "${RUNNER_TEMP:-/tmp}/image-config.json"
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const images = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP ? `${process.env.RUNNER_TEMP}/image-config.json` : '/tmp/image-config.json', 'utf8'));
+          const revisions = Object.values(images).map((item) => item?.config?.Labels?.['org.opencontainers.image.revision']);
+          if (!revisions.length || revisions.some((revision) => revision !== process.env.GITHUB_SHA)) {
+            console.error(`镜像 revision 与本次提交不一致：${JSON.stringify(revisions)} != ${process.env.GITHUB_SHA}`);
+            process.exit(1);
+          }
+          console.log(`镜像 revision 校验通过：${process.env.GITHUB_SHA}`);
+          NODE
+
+      - name: 确认国内镜像已发布（默认 compose 指向 ACR）
+        env:
+          CN_REGISTRY: ${{ vars.CN_REGISTRY }}
+          CN_NAMESPACE: ${{ vars.CN_NAMESPACE }}
+          CN_IMAGE_NAME: ${{ vars.CN_IMAGE_NAME }}
+        run: |
+          set -e
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$CN_REGISTRY" ]; then
+            echo "::warning::CN_REGISTRY 未配置，跳过 ACR 校验"
+            exit 0
+          fi
+          DST="${CN_REGISTRY}/${CN_NAMESPACE}/${CN_IMAGE_NAME:-qq-agent-plus}"
+          GHCR_DIGEST="$(docker buildx imagetools inspect "ghcr.io/${{ github.repository }}:${VERSION}" 2>/dev/null | awk '/^Digest:/{print $2; exit}')"
+          [ -n "$GHCR_DIGEST" ] || { echo "::error::读不到 GHCR ${VERSION} digest" >&2; exit 1; }
+          for _ in $(seq 1 120); do
+            ACR_DIGEST="$(docker buildx imagetools inspect "${DST}:${VERSION}" 2>/dev/null | awk '/^Digest:/{print $2; exit}' || true)"
+            if [ -n "$ACR_DIGEST" ]; then
+              if [ "$ACR_DIGEST" != "$GHCR_DIGEST" ]; then
+                echo "::error::ACR ${VERSION} digest 与 GHCR 不一致（${ACR_DIGEST} != ${GHCR_DIGEST}）" >&2
+                exit 1
+              fi
+              echo "ACR ${DST}:${VERSION} 已发布，digest=${ACR_DIGEST}"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::20 分钟内未在 ACR 看到 ${VERSION}；默认 compose 会拉不到镜像，Release 不创建" >&2
           exit 1
 
       - name: 创建 Release（草稿，确认后发布）并上传连接脚本

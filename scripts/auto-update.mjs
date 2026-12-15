@@ -968,12 +968,14 @@ async function run() {
   }
   if (mode === 'probe') {
     writeAutoUpdateState(dataDir, {
-      status: 'idle',
+      status: ['queued', 'checking', 'testing', 'deploying'].includes(previous.status) ? 'idle' : (previous.status || 'idle'),
       mode,
       phase: 'complete',
       completedAt: Date.now(),
-      error: '',
-      autoDisabled: false,
+      error: previous.error || '',
+      // 连通性 probe 只验证网络，不能清掉 disableOnFailure 的自停标记；
+      // 否则点一次“测试连通性”就能把自动更新重新打开。
+      autoDisabled: previous.autoDisabled === true,
       connectivity
     });
     return;
@@ -1016,7 +1018,8 @@ async function run() {
       // 原因进 state（此前只在日志里，控制台/接口看不到"为什么没更新"；2026-10-12 审查）
       reason: String(notice?.reason || 'unknown'),
       error: '',
-      autoDisabled: false
+      // 手动检查可以走到这里；不能顺手清掉失败自停。
+      autoDisabled: previous.autoDisabled === true
     });
     return;
   }
@@ -1038,7 +1041,7 @@ async function run() {
       transport,
       reason: 'revision-already-current',
       error: '',
-      autoDisabled: false
+      autoDisabled: previous.autoDisabled === true
     });
     return;
   }
@@ -1248,13 +1251,14 @@ try {
     process.exitCode = 0;
   } else if (mode === 'probe') {
     const message = sanitizeUpdateError(error);
+    const previous = readAutoUpdateState(dataDir);
     writeAutoUpdateState(dataDir, {
-      status: 'idle',
+      status: ['queued', 'checking', 'testing', 'deploying'].includes(previous.status) ? 'idle' : (previous.status || 'idle'),
       mode: 'probe',
       phase: 'complete',
       completedAt: Date.now(),
-      error: '',
-      autoDisabled: false,
+      error: previous.error || '',
+      autoDisabled: previous.autoDisabled === true,
       connectivity: {
         status: 'failed',
         transport: '',
@@ -1266,7 +1270,7 @@ try {
         revision: '',
         error: message
       },
-      notification: { pending: false }
+      notification: previous.notification || { pending: false }
     });
     console.error(`[auto-update] connectivity probe failed: ${message}`);
     process.exitCode = 0;

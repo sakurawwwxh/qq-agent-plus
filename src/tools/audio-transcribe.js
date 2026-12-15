@@ -106,6 +106,7 @@ export function ffmpegToPcm(inputPath, { timeoutMs = 10 * 60 * 1000, signal } = 
 const isFetchableUrl = (value) => /^https?:\/\//i.test(String(value || '').trim());
 
 export async function currentMessageAudioUrl(ctx, entry) {
+  if (entry?.eventKind === 'recalled' || String(entry?.text || '').trim() === '[消息已撤回]') return null;
   const media = entry.media || [];
   if (entry.mid != null && typeof ctx.onebot?.getMsg === 'function') {
     try {

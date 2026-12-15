@@ -113,6 +113,13 @@ test('global person memory migration and isolation rules', async (t) => {
     assert.equal(appended()[0]?.origin, 'manual', '控制台手改的要标成 manual');
   });
 
+  await t.test('只改名字时保留现有印象，不把群/私聊记忆清空', () => {
+    memory.editMemberImpression('group:900', { userId: '97531', name: 'Eve 改名' });
+    const entries = memory.getMember('group:900', '97531').impressions;
+    assert.ok(entries.some((entry) => entry.content === '手动写的一条'), '缺省 impressions 不能清空正文');
+    assert.equal(memory.getMember('group:900', '97531').name, 'Eve 改名');
+  });
+
   await t.test('来源能穿过子类透传到存储层（曾经在 replaceMember 少写形参处静默丢掉）', () => {
     // 走真实实例（memory.js 的子类）→ memory-global → 存储层，端到端确认 options 没丢
     memory.replaceMember('group:910', '86420', 'Frank', ['人手改的一条'], { origin: 'manual' });
@@ -197,6 +204,15 @@ test('global person memory migration and isolation rules', async (t) => {
     assert.equal(memory.remove('group:600', 'memberImpression', { content: '临时印象待删' }), true);
     assert.deepEqual(memory.getMember('group:600', '11111').impressions.map((x) => x.content), ['该保留的印象']);
     assert.match(memory.formatHandoffForPrompt('group:600'), /这个会话的工作状态/);
+  });
+
+  await t.test('按内容删只刷新命中的成员，不碰同会话其他成员的 updatedAt', async () => {
+    memory.append('group:610', 'memberImpression', '待删内容', { userId: '12121', target: '命中者' });
+    memory.append('group:610', 'memberImpression', '保留内容', { userId: '13131', target: '无关者' });
+    const before = memory.getMember('group:610', '13131').updatedAt;
+    await new Promise((resolve) => setTimeout(resolve, 3));
+    assert.equal(memory.remove('group:610', 'memberImpression', { content: '待删内容' }), true);
+    assert.equal(memory.getMember('group:610', '13131').updatedAt, before, '无关成员不能被刷新');
   });
 
   await t.test('三个都不给才清空本会话的印象，且不再连会话交接一起删', () => {

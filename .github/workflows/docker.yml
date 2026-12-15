@@ -53,6 +53,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
@@ -66,7 +67,9 @@ jobs:
               echo "::warning::ffmpeg 安装失败（apt 源不可达），相关用例将跳过"
             fi
           fi
-          ffmpeg -version | head -n 1 || echo "ffmpeg unavailable; dependent tests will be skipped"
+          # 发布闸门不能用 skip 换绿：Docker 镜像本身带 ffmpeg，GIF/语音链路必须真跑。
+          ffmpeg -version >/dev/null 2>&1 || { echo "::error::ffmpeg 不可用，发布闸门拒绝通过" >&2; exit 1; }
+          ffmpeg -version | head -n 1
       - name: Tag 与版本号一致
         if: github.ref_type == 'tag'
         run: |
@@ -187,7 +190,7 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=semver,pattern={{version}},enable=${{ github.event_name == 'push' && github.ref_type == 'tag' }}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
             type=sha,prefix=sha-
             type=raw,value=${{ inputs.version }},enable=${{ inputs.version != '' }}
             type=raw,value=latest,enable=${{ github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
@@ -220,6 +223,7 @@ jobs:
     # cn_only 时 build 被跳过，这里仍要执行（复制 GHCR 上已有的清单，不重建）
     if: always() && vars.CN_REGISTRY != '' && (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.push_cn == true && inputs.version != '')) && (needs.build.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.cn_only == true))
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: read
@@ -260,16 +264,27 @@ jobs:
           VERSION="${VERSION_INPUT:-${GITHUB_REF_NAME#v}}"
           MAJOR_MINOR="$(printf '%s' "$VERSION" | awk -F. '{print $1"."$2}')"
           # 手动构建只推 VERSION；正式稳定 tag 才带 0.9 与 latest（预发布不带）。
-          # cn_only 补发是把已发布的同一个版本补齐国内 tag，同样要带 0.9 与 latest。
+          # cn_only 补发只复制精确版本，绝不动 latest/大版本：否则补旧版会把 ACR 降级。
           TAGS="${VERSION}"
           STABLE=false
           [ "${VERSION#*-}" = "$VERSION" ] && STABLE=true
-          if { [ "${{ github.ref_type }}" = "tag" ] || [ "${CN_ONLY_INPUT:-false}" = "true" ]; } && [ "$STABLE" = true ]; then
+          if [ "${{ github.ref_type }}" = "tag" ] && [ "$STABLE" = true ]; then
             TAGS="${TAGS} ${MAJOR_MINOR} latest"
           fi
 
           printf '%s' "$GHCR_TOKEN" | skopeo login ghcr.io --username "$GHCR_USER" --password-stdin
-          printf '%s' "$CN_REGISTRY_PASSWORD" | skopeo login "$CN_REGISTRY" --username "$CN_REGISTRY_USERNAME" --password-stdin
+          # ACR 登录偶发 invalid username/password（实际 v1.0.3 发版撞到过），
+          # 先重试几次再判失败，避免一次瞬时错误把整个发布链打红。
+          login_ok=false
+          for attempt in 1 2 3; do
+            if printf '%s' "$CN_REGISTRY_PASSWORD" | skopeo login "$CN_REGISTRY" --username "$CN_REGISTRY_USERNAME" --password-stdin; then
+              login_ok=true
+              break
+            fi
+            echo "ACR login failed (attempt ${attempt}/3), retrying..."
+            sleep 10
+          done
+          [ "$login_ok" = true ] || { echo "::error::ACR 登录连续失败，检查 CN_REGISTRY_PASSWORD" >&2; exit 1; }
 
           for tag in $TAGS; do
             SRC_DIGEST="$(skopeo inspect --format '{{.Digest}}' "docker://${SRC}:${tag}" 2>/dev/null || true)"
@@ -282,13 +297,20 @@ jobs:
               echo "::error::${DST}:${tag} 已存在且 digest 不同（${DST_DIGEST} != ${SRC_DIGEST}）；已发布 tag 不可覆盖"
               exit 1
             fi
+            # 已经复制过就跳过：既避免重复上传几十分钟，也避免把已存在的 tag 再折腾一遍。
+            if [ -n "$SRC_DIGEST" ] && [ "$DST_DIGEST" = "$SRC_DIGEST" ]; then
+              echo "${DST}:${tag} 已与 GHCR digest 一致，跳过复制"
+              echo "docker pull ${DST}:${tag}" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
             attempt=0
             ok=false
             while [ "$attempt" -lt 5 ]; do
               attempt=$((attempt + 1))
               # ACR 对 BuildKit 的 HTTP/2 上传会随机 PROTOCOL_ERROR；强制 HTTP/1.1，
               # 并在 shell 层重试（失败的层不会重传已完成的部分）。
-              if GODEBUG=http2client=0 skopeo copy --all --preserve-digests \
+              # timeout：v1.0.3 实际出现过 skopeo 卡住 20+ 分钟，不能让它无限占着 job。
+              if timeout 600 env GODEBUG=http2client=0 skopeo copy --all --preserve-digests \
                 "docker://${SRC}:${tag}" "docker://${DST}:${tag}"; then
                 ok=true
                 break

@@ -13,7 +13,7 @@ import { createSseSender } from './sse.js';
 import { createNoticeDedup, emojiNoticeKey, pokeNoticeKey } from './notice-dedup.js';
 import { applyPendingRecall, handleRecallNotice } from './recall-sync.js';
 
-import { asrApiKey, asrAvailable, asrConfigured, asrKeyHost, asrKeySlots, asrKeySource, asrLocalBin, asrLocalModel, asrSecretId, asrSecretKey, conversationConfigForChat, findWhisperBinSync, getConfig, getConfigConflict, identityPilotEnabled, imageGenAvailable, imageGenKeyHosts, incidentPilotEnabled, slangPilotEnabled, storeConfigForChat, updateConfig, onTimeControlChange, DATA_DIR, ROOT } from '../core/config.js';
+import { asrApiKey, asrAvailable, asrConfigured, asrKeyHost, asrKeySlots, asrKeySource, asrLocalBin, asrLocalModel, asrSecretId, asrSecretKey, conversationConfigForChat, findWhisperBinSync, getConfig, getConfigConflict, identityPilotEnabled, imageGenAvailable, imageGenKeyHosts, incidentPilotEnabled, readRawServerOption, reloadConfig, slangPilotEnabled, storeConfigForChat, updateConfig, onTimeControlChange, DATA_DIR, ROOT } from '../core/config.js';
 import { redactText } from '../core/redact.js';
 import { warmMarketIndex } from '../skills/market.js';
 import { catchupReplyWindowMs, catchupLogLine, isFreshForReply } from '../core/catchup-policy.js';
@@ -108,7 +108,7 @@ import { hostStats } from '../core/host-stats.js';
 import { runHealthCheck } from '../core/health-check.js';
 import { isContainerRuntime, containerUpdateHint } from '../core/runtime.js';
 import { AutoUpdateManager } from '../auto-update.js';
-import { acquireInstanceLock } from '../core/instance-lock.js';
+import { acquireInstanceLock, recoverRestoreForStartup } from '../core/instance-lock.js';
 
 // /healthz 用：只暴露名称、版本与运行状态，不含任何配置内容
 const PKG = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
@@ -379,17 +379,17 @@ const defaultConsoleLog = (...args) => consoleLogger.info(...args);
  * 同进程可重入（测试会创建多个 app 对象），跨进程严格互斥。
  */
 export function createApp(options = {}) {
-  const lock = getConfig().server?.singleInstanceLock === false
-    ? null
-    : acquireInstanceLock(DATA_DIR, { log: options.log ?? defaultConsoleLog });
+  // 恢复收口前不能 getConfig()：它会缓存旧配置并安排回写，盖掉 journal 换上的新配置。
+  const lock = readRawServerOption('singleInstanceLock') === false ? null : acquireInstanceLock(DATA_DIR, { log: options.log ?? defaultConsoleLog });
   try {
+    const recovery = lock?.restoreRecovery || (lock ? null : recoverRestoreForStartup(DATA_DIR));
+    if (recovery?.action && recovery.action !== 'kept-target') reloadConfig();
     return buildApp(options, lock);
   } catch (error) {
     lock?.release();
     throw error;
   }
 }
-
 function buildApp({
   log = defaultConsoleLog,
   autoUpdateOptions = {},
@@ -2162,9 +2162,9 @@ function buildApp({
   // updateConfig 的"非回环必须有令牌"校验不能只看配置里的 host（配置改成 127.0.0.1 校验就过了，
   // 监听却还开着 0.0.0.0）。'' 表示尚未绑定（测试直连路由的场景）。
   let boundServerHost = '';
-
   function authorize(req) {
     const token = String(getConfig().server?.token ?? '');
+    if (/^(?:cross-site|same-site)$/.test(String(req.headers['sec-fetch-site'] || '').toLowerCase())) return false;
     const origin = String(req.headers.origin || '');
     if (origin && origin !== `http://${req.headers.host}` && origin !== `https://${req.headers.host}`) return false;
     if (!token) {

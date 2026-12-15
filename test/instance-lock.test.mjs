@@ -392,16 +392,27 @@ test('server.singleInstanceLock=false：不建锁，第二个进程也能启动'
 
 test('并发接管陈旧锁：多个进程同时抢，只能有一个成功', async () => {
   const dir = path.join(root, 'race');
-  fs.mkdirSync(dir, { recursive: true });
+  const outcomes = path.join(dir, 'outcomes');
+  const release = path.join(dir, 'release');
+  fs.mkdirSync(outcomes, { recursive: true });
   fs.writeFileSync(lockFile(dir), JSON.stringify({ pid: 2147483647, hostname: os.hostname(), startedAt: 1 }));
-  const script = `import { acquireInstanceLock } from ${JSON.stringify(lockModuleUrl)};
+  // 用 barrier 代替固定 400ms：每个子进程先登记“已尝试”，winner 等到父进程放行才释放锁。
+  // 慢 runner 上 Node 启动超过 400ms 时，固定窗口会让晚到的进程在 winner 释放后又拿到锁。
+  const script = `import fs from 'node:fs';
+    import path from 'node:path';
+    import { acquireInstanceLock } from ${JSON.stringify(lockModuleUrl)};
     try {
       const h = acquireInstanceLock(${JSON.stringify(dir)});
+      fs.writeFileSync(path.join(${JSON.stringify(outcomes)}, process.pid + '-acquired.txt'), '1');
       console.log('ACQUIRED');
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      while (!fs.existsSync(${JSON.stringify(release)})) await new Promise((resolve) => setTimeout(resolve, 25));
       h.release();
       process.exit(0);
-    } catch (error) { console.log(error.code || error.message); process.exit(3); }`;
+    } catch (error) {
+      fs.writeFileSync(path.join(${JSON.stringify(outcomes)}, process.pid + '-locked.txt'), '1');
+      console.log(error.code || error.message);
+      process.exit(3);
+    }`;
   const run = () => new Promise((resolve) => {
     const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -409,7 +420,17 @@ test('并发接管陈旧锁：多个进程同时抢，只能有一个成功', as
     child.stderr.on('data', (chunk) => { out += chunk; });
     child.on('close', (code) => resolve({ code, out }));
   });
-  const results = await Promise.all(Array.from({ length: 5 }, run));
+  const pending = Promise.all(Array.from({ length: 5 }, run));
+  let results;
+  try {
+    for (let i = 0; i < 200 && fs.readdirSync(outcomes).length < 5; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(fs.readdirSync(outcomes).length, 5, '5 个子进程都要先登记尝试结果');
+  } finally {
+    fs.writeFileSync(release, '1');
+    results = await pending;
+  }
   const winners = results.filter((r) => /ACQUIRED/.test(r.out));
   const losers = results.filter((r) => /E_INSTANCE_LOCKED/.test(r.out));
   assert.equal(winners.length, 1, `必须恰好一个成功：${results.map((r) => r.out).join(' | ')}`);
@@ -509,4 +530,27 @@ fs.writeFileSync(path.join(process.env.LOCK_OUT, path.basename(process.argv[1]) 
   assert.notEqual(lockDirs[0], lockDirs[1], '两个测试文件不能共用同一把锁目录');
   assert.notEqual(lockDirs[0], path.join(work, 'locks'), '不能落回共享的 <TMPDIR>/locks');
   for (const dir of lockDirs) assert.match(dir, /qq-test-locks-/);
+});
+
+test('空 .instance-id 超过宽限期会重建，不把服务永久锁死', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-empty-id-'));
+  const lockDir = path.join(dir, 'locks');
+  fs.mkdirSync(lockDir, { recursive: true });
+  const idFile = path.join(lockDir, '.instance-id');
+  fs.writeFileSync(idFile, '');
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(idFile, old, old);
+  const before = process.env.QQ_AGENT_LOCK_DIR;
+  process.env.QQ_AGENT_LOCK_DIR = lockDir;
+  try {
+    const key = dataDirLockKey(path.join(dir, 'data'));
+    assert.match(key, /^[A-Za-z0-9._-]{6,80}$/);
+    assert.equal(fs.readFileSync(idFile, 'utf8').trim(), key);
+    assert.ok(fs.readdirSync(lockDir).some((name) => name.startsWith('.instance-id.invalid-')),
+      '空文件要留档，方便排查');
+  } finally {
+    if (before === undefined) delete process.env.QQ_AGENT_LOCK_DIR;
+    else process.env.QQ_AGENT_LOCK_DIR = before;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

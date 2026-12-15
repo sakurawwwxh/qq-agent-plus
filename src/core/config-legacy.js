@@ -2546,10 +2546,9 @@ export function updateConfig(patch, { force = false } = {}) {
   if (!Number.isInteger(Number(next.server?.port)) || next.server.port < 1 || next.server.port > 65535) {
     throw invalidConfig('Invalid server port');
   }
-  if (!['127.0.0.1', 'localhost', '::1'].includes(next.server.host) && !String(next.server.token || '').trim()) {
-    throw invalidConfig('A console token is required for LAN access');
-  }
-  const previousConfig = currentConfig;
+  const consoleToken = String(next.server?.token ?? '').trim();
+  if (consoleToken === '' && next.server?.token) throw invalidConfig('A console token cannot be blank');
+  if (!['127.0.0.1', 'localhost', '::1'].includes(next.server.host) && !consoleToken) throw invalidConfig('A console token is required for LAN access');  const previousConfig = currentConfig;
   currentConfig = next;
 
   // ── 响应概率：以滑条位置为唯一真相 ──

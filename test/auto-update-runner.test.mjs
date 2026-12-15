@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import {
   autoUpdatePaths,
   readAutoUpdateState,
-  writeAutoUpdateRequest
+  writeAutoUpdateRequest,
+  writeAutoUpdateState
 } from '../src/auto-update.js';
 import { skipOnWindows } from './helpers/platform.mjs';
 
@@ -510,6 +511,8 @@ test('probe request checks repository and branch without fetching or deploying',
     server: { host: '127.0.0.1', port: 3210, token: 'token' }
   }));
   writeDeployment(appDir, dataDir);
+  // requestManual 会先写 queued；probe 完成必须是终态，不能把 queued 原样写回导致 UI 一直 busy。
+  writeAutoUpdateState(dataDir, { status: 'queued', mode: 'probe', phase: 'queued', progressAt: Date.now() });
   writeAutoUpdateRequest(dataDir, 'probe');
 
   const fakeGit = path.join(binDir, 'git');
@@ -1019,6 +1022,8 @@ test('auto-update：候选测试与 CI 一样按测试文件隔离锁目录', ()
     '候选测试不能继承服务/容器的锁目录（Docker 的 /locks 会让所有 worker 抢同一把）');
   assert.match(source, /delete testEnv\.QQ_AGENT_INSTANCE_ID/,
     '候选测试不能继承线上实例 ID');
+  assert.ok((source.match(/autoDisabled: previous\.autoDisabled === true/g) || []).length >= 3,
+    'probe/no-update 不能清掉 disableOnFailure 的自停标记');
 });
 
 test('并发更新：抢锁失败的一方不碰胜出方的锁与源码包（2026-09-29 审查 P1）', fakeShellOnly, async (t) => {

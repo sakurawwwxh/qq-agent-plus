@@ -296,14 +296,14 @@ export class ChatStore {
         let row = existing;
         let marked = false;
         // 首次落库与"后来才知道它是引擎私聊"可能竞速（发送端先写、回显后到，或反之）：命中重复时把 game-secret 补上，避免这行永远留在模型可见的历史里（2026-09-29 审查）
-        if (m.eventKind === 'game-secret' && existing.event_kind !== 'game-secret') {
+        if (existing.event_kind !== 'recalled' && m.eventKind === 'game-secret' && existing.event_kind !== 'game-secret') {
           this.db.prepare("UPDATE messages SET event_kind='game-secret' WHERE chat_key=? AND mid=?").run(chatKey, mid);
           row = { ...existing, event_kind: 'game-secret' };
           marked = true;
         }
         // 发送回执与 message_sent 回显竞速时，谁先落库谁说了算；后来的 media（比如自发图片的 stickerId）合并进去，别因为 duplicate 丢掉看图兜底（Issue #99）。
         const added = Array.isArray(m.media) ? m.media.filter(Boolean) : [];
-        if (added.length) {
+        if (added.length && existing.event_kind !== 'recalled') {
           const current = entry(row);
           const seen = new Set((current.media || []).map(mediaIdentity));
           const merged = [...(current.media || [])];
@@ -779,9 +779,11 @@ export class ChatStore {
             ORDER BY rowid DESC LIMIT ?
           )`).run(limit);
       // runs 保留期清理后，带 run_id 的终态 outbox 行会变成孤儿；它们没有别的回收路径。
+      // 但日报/游戏/提醒把 effect id 当 run_id；这些是“分段已送达”的证据，不能删。
       const orphan = this.db.prepare(`DELETE FROM outbox
         WHERE run_id IS NOT NULL AND run_id != '' AND ${terminal}
-          AND run_id NOT IN (SELECT id FROM runs)`).run();
+          AND run_id NOT IN (SELECT id FROM runs)
+          AND run_id NOT IN (SELECT id FROM effects)`).run();
       return (Number(result?.changes) || 0) + (Number(orphan?.changes) || 0);
     } catch {
       return 0;
@@ -1515,13 +1517,11 @@ export class ChatStore {
       const key = mediaIdentity(v);
       if (key && !seen.has(key)) { media.push(v); seen.add(key); }
     }
-    // 查找用的是归一化后的 mid，更新也必须用同一个值，
-    // 否则传 "#123" 时会"找到条目、更新 0 行、却返回 true"。
-    this.db.prepare('UPDATE messages SET text=?,media=? WHERE chat_key=? AND mid=?')
+    // 查找用归一化 mid，更新也必须用同一个值；event_kind 条件防止撤回后的异步回包写回正文/媒体。
+    const result = this.db.prepare("UPDATE messages SET text=?,media=? WHERE chat_key=? AND mid=? AND event_kind!='recalled'")
       .run(text == null ? m.text : String(text), JSON.stringify(media), chatKey, normalizeMid(mid));
-    return true;
+    return Number(result?.changes) > 0;
   }
-
   activeMembers(chatKey, limit = 10) {
     return this.db.prepare(`SELECT sender_id AS userId, sender_name AS name, MAX(ts) AS lastTs,
       COUNT(*) AS count FROM messages WHERE chat_key=? AND self=0

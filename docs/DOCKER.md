@@ -244,7 +244,8 @@ QQ_AGENT_IMAGE=ghcr.io/sakurawwwxh/qq-agent-plus:<上一个版本> docker compos
 | 国内镜像 | 阿里云 ACR 个人版 / 腾讯云 TCR | 国内用户拉得快；CI 复制 GHCR 的 manifest，不重新构建 |
 | 离线包 | GitHub Release 的 `docker save` 压缩包（可选） | 完全离线/内网；体积大，按需生成 |
 
-**每次发版推这些 tag**：`1.0.3`、`1.0`、`sha-<短哈希>`、`latest`。
+**每次发版推这些 tag**：GHCR 推 `1.0.3`、`1.0`、`sha-<短哈希>`、`latest`；
+ACR 补发只复制精确版本 tag，`1.0`/`latest` 只在正式 tag 发版时更新，补旧版不会把移动标签降级。
 长期部署请固定版本号，不要依赖 `latest`。
 
 ### 配置国内镜像（可选）

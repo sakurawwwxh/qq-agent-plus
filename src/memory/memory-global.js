@@ -282,10 +282,17 @@ export class MemoryStore {
     memberImpression.sort((a, b) => (b.lastObservedAt || b.createdAt) - (a.lastObservedAt || a.createdAt));
     return { memberImpression };
   }
-  editMemberImpression(chatKey, { userId, name = '', note, impressions = [] }) {    // 控制台手动改的：来源标成 manual，跟模型自动记的/整理改写的区分开。
+  editMemberImpression(chatKey, { userId, name, note, impressions } = {}) {    // 控制台手动改的：来源标成 manual，跟模型自动记的/整理改写的区分开。
     // 走 replaceMember（子类 override 会先打快照）—— 直接调 this.people.replace 会绕过快照，
     // 让"记忆页手工改写"成为唯一不可恢复的破坏性写入。
-    const member = this.replaceMember(chatKey, userId, name, impressions, { origin: 'manual' });
+    const current = this.people.get(userId);
+    // 缺省字段保留原值：以前 route 只改名字时传 impressions: []，会把群和私聊印象全清空。
+    const preserveImpressions = impressions === undefined;
+    const nextName = name === undefined ? (current.name || '') : name;
+    const nextImpressions = preserveImpressions ? [] : impressions;
+    const member = this.replaceMember(chatKey, userId, nextName, nextImpressions, {
+      origin: 'manual', preserveImpressions
+    });
     // 备注的写入口径收敛在 setMemberNote（与模型工具 set_member_note 共用）
     // note **缺席**（undefined）= 不动备注；显式空串才是"删备注"。
     // 原来默认空串 + 路由写 `body.note ?? ''`，任何不带 note 的调用都会静默清掉称呼（2026-10-13 全项目审查 P3）。

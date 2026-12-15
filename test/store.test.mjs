@@ -738,4 +738,37 @@ describe('ChatStore', () => {
     const { store: normal } = fixture(t, 0, { synchronous: 'NORMAL' });
     assert.equal(sync(normal), 1, '构造参数也生效');
   });
+
+  it('pruneOutbox 保留 effect 账本的终态证据，只清真正的孤儿', (t) => {
+    const { store } = fixture(t);
+    const effectId = 'effect-evidence-1';
+    store.db.prepare(`INSERT INTO effects(id,kind,chat_key,idem_key,state,detail,created_at)
+      VALUES (?,?,?,?,?,?,?)`).run(effectId, 'digest', 'group:1', 'digest:group:1:2026-12-11', 'sent', '{}', Date.now());
+    const insertOutbox = store.db.prepare(`INSERT INTO outbox(id,run_id,chat_key,state,payload,created_at)
+      VALUES (?,?,?,?,?,?)`);
+    insertOutbox.run('out-effect', effectId, 'group:1', 'sent', '{"text":"已发"}', Date.now());
+    insertOutbox.run('out-orphan', 'run-that-does-not-exist', 'group:1', 'failed', '{"text":"孤儿"}', Date.now());
+    assert.equal(store.pruneOutbox(), 1, '只应删除不在 runs/effects 里的孤儿');
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM outbox WHERE id=?').get('out-effect').n, 1,
+      'effect 的已送达证据必须保留');
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM outbox WHERE id=?').get('out-orphan').n, 0);
+  });
+});
+
+describe('ChatStore recall media guard', () => {
+  it('撤回后迟到的重复入站不能再把媒体合并回来', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-store-recall-media-'));
+    const store = new ChatStore(0, { dataDir: dir });
+    t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+    const first = store.appendIncoming('group:1', { mid: 'rm-1', text: '原始', senderId: '42', senderName: 'x' });
+    store.db.prepare("UPDATE messages SET event_kind='recalled', text='[消息已撤回]', media='[]' WHERE id=?").run(first.id);
+    store.appendIncoming('group:1', {
+      mid: 'rm-1', text: '迟到回显', senderId: '42', senderName: 'x',
+      media: [{ kind: 'image', url: 'https://example.com/late.jpg' }]
+    });
+    const row = store.findByMid('group:1', 'rm-1');
+    assert.equal(row.eventKind, 'recalled');
+    assert.equal(row.text, '[消息已撤回]');
+    assert.deepEqual(row.media, []);
+  });
 });

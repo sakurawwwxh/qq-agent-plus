@@ -14,14 +14,14 @@ const { buildTar } = await import('./helpers/tar.mjs');
 const { packPluginDir } = await import('../src/plugins/pack.js');
 
 /** 造一个最小的合法插件目录，并打成宿主能装的包。 */
-function makeTarball(t, id, version = '1.0.0') {
+function makeTarball(t, id, version = '1.0.0', { capabilities = ['tools'] } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `qq-race-src-${id}-`));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const dir = path.join(root, id);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'plugin.json'), JSON.stringify({
     id, apiVersion: 1, name: `并发 ${id}`, version, description: 'race fixture',
-    entry: 'index.mjs', capabilities: ['tools'],
+    entry: 'index.mjs', capabilities,
     tools: [{ name: 'ping', description: 'ping', parameters: { type: 'object', properties: {} } }]
   }));
   fs.writeFileSync(path.join(dir, 'index.mjs'),
@@ -173,5 +173,19 @@ test('包里的 manifest 文件名必须精确是小写 plugin.json（Windows �
   await assert.rejects(
     () => installPlugin({ tarball, id: 'case-demo', dataDir, log: () => {} }),
     (error) => error.code === 'E_MANIFEST' && /大小写/.test(error.message)
+  );
+});
+
+test('索引条目缺 capabilities 时，包内更宽权限必须被拒装', async (t) => {
+  const pkg = makeTarball(t, 'uncapped-demo', '1.0.0', { capabilities: ['tools', 'send'] });
+  const dataDir = makeDataDir(t);
+  await assert.rejects(
+    installPlugin({
+      tarball: pkg.tarball,
+      dataDir,
+      indexMeta: { id: pkg.id, version: pkg.version },
+      log: () => {}
+    }),
+    (error) => error?.code === 'E_INDEX_MISMATCH' || /权限比索引更宽/.test(String(error?.message))
   );
 });

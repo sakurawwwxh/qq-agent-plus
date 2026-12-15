@@ -128,6 +128,14 @@ export async function expandForwardMedia(onebot, messageId, segments, media = []
  * 返回合并后的媒体数组，并把新拿到的地址写回存档。
  */
 export async function refreshMessageMedia({ onebot, store, chatKey, entry, isBlocked = null, strictUnverified = false } = {}) {
+  const recalled = () => {
+    try {
+      const current = store?.findByMid?.(chatKey, entry?.mid);
+      return current?.eventKind === 'recalled'
+        || String(current?.text || '').trim() === '[消息已撤回]';
+    } catch { return false; }
+  };
+  if (recalled()) return [];
   let media = Array.isArray(entry?.media) ? entry.media.slice() : [];
   let direct = [];
   // 存档已是展开正文且命中关键词：旧媒体不能再被返回（管理员可能是在入库后才加的规则）。
@@ -169,5 +177,5 @@ export async function refreshMessageMedia({ onebot, store, chatKey, entry, isBlo
     // 无法重新展开就不能再当成已核实媒体交给模型。
     if (!String(entry?.text || '').startsWith('[合并转发 共') || strictUnverified) media = direct;
   }
-  return media;
+  return recalled() ? [] : media;
 }

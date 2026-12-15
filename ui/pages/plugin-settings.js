@@ -245,8 +245,10 @@ async function toggleWriteSwitch(id, action, enabled) {
     setSettingsStatus(id, enabled
       ? `已允许「${action}」：模型的下一次对话起能看到这个工具（执行仍需逐次批准）`
       : `已关闭「${action}」：模型的下一次对话起不再看到这个工具`, 'success');
+    return true;
   } catch (error) {
     setSettingsStatus(id, `开关失败：${String(error?.message || error)}`, 'error');
+    return false;
   }
 }
 

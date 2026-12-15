@@ -283,17 +283,16 @@ export async function installPlugin({
       throw fail('E_ENGINE', `插件要求宿主 ≥ ${minEngine}，当前是 ${hostVersion}，已中止安装`);
     }
     // 索引声明 vs 包内 manifest：索引把权限写窄、包里却更宽，是最容易被忽略的信任缺口。
-    // 只在索引**确实声明了**对应字段时比较（没写的旧条目不做有罪推定）。
+    // 索引条目没写 capabilities 不等于“零权限”：旧条目/被篡改的索引会因此跳过整个
+    // 宽权限校验。除 tools/log/config 这类基础能力外，包里有任何未声明的能力都 fail-closed。
     if (indexMeta && typeof indexMeta === 'object' && !allowIndexMismatch) {
       const advertisedCaps = new Set(Array.isArray(indexMeta.capabilities) ? indexMeta.capabilities : []);
       const actualCaps = parsed.manifest.capabilities || [];
-      const broaderCaps = advertisedCaps.size
-        ? actualCaps.filter((cap) => !advertisedCaps.has(cap) && !['tools', 'log', 'config'].includes(cap))
-        : [];
+      const broaderCaps = actualCaps.filter((cap) => !advertisedCaps.has(cap)
+        && !['tools', 'log', 'config'].includes(cap));
       const advertisedDomains = new Set(Array.isArray(indexMeta.httpDomains) ? indexMeta.httpDomains : []);
-      const broaderDomains = advertisedDomains.size
-        ? (parsed.manifest.httpDomains || []).filter((domain) => !advertisedDomains.has(domain))
-        : [];
+      const broaderDomains = (parsed.manifest.httpDomains || [])
+        .filter((domain) => !advertisedDomains.has(domain));
       if (broaderCaps.length || broaderDomains.length) {
         throw fail('E_INDEX_MISMATCH',
           `包声明的权限比索引更宽（能力：${broaderCaps.join('、') || '无'}；域名：${broaderDomains.join('、') || '无'}）。`

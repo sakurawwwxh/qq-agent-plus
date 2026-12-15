@@ -806,3 +806,62 @@ test('上次结果未知时：自动补跑被挡住，控制台「立即试跑�
     assert.equal(store.listUnknownOperations('group:1').length, 0, '旧未知行要被核对掉');
   } finally { store.close(); }
 });
+
+test('模型返回空正文：不记当天完成，标成可补跑', async () => {
+  fs.rmSync(path.join(root, 'group-digest-state.json'), { force: true });
+  const f = fixture();
+  globalThis.fetch = async () => Response.json({ choices: [{ message: { content: '' } }] });
+  const out = await f.manager.runOnce({ skipDone: true });
+  assert.equal(out.results[0].ok, false);
+  assert.equal(out.results[0].retryable, true);
+  assert.ok(f.manager.deferTimer, '空正文要安排补跑');
+  const stateFile = path.join(root, 'group-digest-state.json');
+  const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : { doneChats: [] };
+  assert.equal((state.doneChats || []).includes('group:1'), false);
+});
+
+test('消息太少：不记当天完成，标成可补跑', async () => {
+  fs.rmSync(path.join(root, 'group-digest-state.json'), { force: true });
+  const f = fixture({ rows: [{ mid: 'm1', ts: Date.now(), self: false, sender: { uin: 1, nickname: '甲' }, text: '在吗' }] });
+  const out = await f.manager.runOnce({ skipDone: true });
+  assert.equal(out.results[0].ok, false);
+  assert.equal(out.results[0].retryable, true);
+  assert.ok(f.manager.deferTimer, '消息太少要安排补跑');
+  const stateFile = path.join(root, 'group-digest-state.json');
+  const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : { doneChats: [] };
+  assert.equal((state.doneChats || []).includes('group:1'), false);
+});
+
+test('跨午夜补跑沿用发起当天，不按新日期重发', async () => {
+  fs.rmSync(path.join(root, 'group-digest-state.json'), { force: true });
+  const f = fixture();
+  const day = '2026-12-10';
+  await f.manager.runOnce({ day });
+  const state = JSON.parse(fs.readFileSync(path.join(root, 'group-digest-state.json'), 'utf8'));
+  assert.equal(state.lastRanDay, day, '归属日必须由调用方传入，不能用补跑时刻');
+  assert.equal(state.doneChats.includes('group:1'), true);
+});
+
+test('过期 planned 预检会转 unknown，不会永久挡住日报', async () => {
+  fs.rmSync(path.join(root, 'group-digest-state.json'), { force: true });
+  const store = new ChatStore(0, { dataDir: fs.mkdtempSync(path.join(root, 'digest-planned-')) });
+  try {
+    const fixed = Date.parse('2026-12-10T23:00:00+08:00');
+    const day = '2026-12-10';
+    const ledger = new EffectLedger(store.db, { now: () => fixed });
+    ledger.begin({ kind: 'digest', chatKey: 'group:1', idemKey: `digest:group:1:${day}`, detail: { day } });
+    store.db.prepare('UPDATE effects SET created_at=? WHERE kind=? AND idem_key=?')
+      .run(fixed - 20 * 60 * 1000, 'digest', `digest:group:1:${day}`);
+    const f = fixture({
+      effects: ledger,
+      now: () => fixed,
+      store: { recent: () => [], listChats: () => ['group:1'], hasUncertainEffects: () => false }
+    });
+    const out = await f.manager.runOnce({ day });
+    assert.equal(out.results[0].ok, false);
+    assert.equal(out.results[0].uncertain, true);
+    assert.equal(f.stats.modelCalls, 0, '过期 planned 不能先花模型钱');
+  } finally {
+    store.close();
+  }
+});

@@ -5,6 +5,7 @@
 // production invariants: promoted capabilities are not user-switchable,
 // automated slang research is retired, and admin.ownerUin is the sole
 // administrator configuration source.
+import fs from 'node:fs';
 import * as legacy from './config-legacy.js';
 import { idList } from './list.js';
 import {
@@ -126,6 +127,18 @@ export function loadConfig() {
 
 export function getConfig() {
   return stabilize(legacy.getConfig(), { persist: true });
+}
+
+/** 启动早期只读一个 server 字段，避免在恢复收口前初始化/持久化整份配置。 */
+export function readRawServerOption(key) {
+  try {
+    let text = fs.readFileSync(legacy.CONFIG_FILE, 'utf8');
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    const parsed = JSON.parse(text);
+    return parsed?.server?.[key];
+  } catch {
+    return undefined;
+  }
 }
 
 export function reloadConfig() {

@@ -21,6 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { recoverRestoreJournal } from './restore-journal.js';
 
 const LOCK_NAME = '.server.lock';
 const GUARD_NAME = '.server.lock.guard.sqlite';
@@ -368,6 +369,42 @@ export function dataDirLockDir(dataDir) {
   return path.join(path.dirname(canonicalDataDir(dataDir)), 'locks');
 }
 
+/** 原子发布 .instance-id：先写临时文件并 fsync，再 link 到目标；崩溃不会留下空文件。 */
+function writeInstanceId(idFile, value) {
+  const tmp = `${idFile}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  let fd = null;
+  try {
+    fd = fs.openSync(tmp, 'wx', 0o600);
+    fs.writeSync(fd, value);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    try { fs.chmodSync(tmp, 0o600); } catch { /* 某些文件系统不支持 */ }
+    try {
+      fs.linkSync(tmp, idFile);
+    } catch (error) {
+      if (error?.code === 'EEXIST') return false;
+      // 硬链接不可用的文件系统（部分 FAT/网络盘）：退回 O_EXCL，写入失败会删掉半成品。
+      if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'ENOSYS'].includes(error?.code)) throw error;
+      let out = null;
+      try {
+        out = fs.openSync(idFile, 'wx', 0o600);
+        fs.writeSync(out, value);
+        fs.fsyncSync(out);
+      } catch (fallback) {
+        if (fallback?.code === 'EEXIST') return false;
+        throw fallback;
+      } finally {
+        if (out !== null) { try { fs.closeSync(out); } catch { /* ignore */ } }
+      }
+    }
+    return true;
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+    try { fs.rmSync(tmp, { force: true }); } catch { /* 已 link 或未创建 */ }
+  }
+}
+
 /** 同一父目录下多个数据目录时，用稳定实例 ID 区分锁文件；不能只看目录名。 */
 export function dataDirLockKey(dataDir) {
   const explicit = String(process.env.QQ_AGENT_INSTANCE_ID || '').trim();
@@ -400,9 +437,25 @@ export function dataDirLockKey(dataDir) {
   try { exists = fs.existsSync(idFile); } catch { exists = false; }
   if (exists) {
     const value = readSettled();
+    if (value) return value;
     // 文件存在但内容无效：绝不能现场换一个随机 ID 继续跑，否则两次获取会各拿一把锁。
-    if (!value) fail('文件存在但内容无效');
-    return value;
+    // 唯一例外是“0 字节且已过创建宽限期”的硬杀残留：把它改名留档后原子重建；
+    // 非空损坏内容仍然 fail-closed。
+    let staleEmpty = false;
+    try {
+      const stat = fs.statSync(idFile);
+      staleEmpty = Number(stat.size) === 0
+        && Date.now() - Number(stat.mtimeMs || 0) >= FRESH_LOCK_GRACE_MS;
+    } catch { staleEmpty = false; }
+    if (staleEmpty) {
+      try {
+        fs.renameSync(idFile, `${idFile}.invalid-${Date.now()}`);
+      } catch (error) {
+        fail(`空标识文件无法移走（${error?.message ?? error}）`);
+      }
+    } else {
+      fail('文件存在但内容无效');
+    }
   }
   // 兼容上一个版本把 ID 写在数据目录里的部署：搬进恢复不会替换的 locks/。
   let legacy = '';
@@ -413,7 +466,11 @@ export function dataDirLockKey(dataDir) {
   const generated = legacy || crypto.randomBytes(16).toString('hex');
   try {
     fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(idFile, generated, { mode: 0o600, flag: 'wx' });
+    if (!writeInstanceId(idFile, generated)) {
+      const raced = readSettled();
+      if (raced) return raced;
+      fail('并发创建后内容无效');
+    }
   } catch (error) {
     if (error?.code === 'EEXIST') {
       const raced = readSettled();
@@ -434,8 +491,38 @@ export function dataDirLockKey(dataDir) {
 export function acquireDataDirTransitionLock(dataDir, { timeoutMs = 10 * 60 * 1000 } = {}) {
   // 只用所有参与者都看得见的共享目录；不再回退到进程自己的 os.tmpdir()，
   // 否则不同 TMPDIR/容器命名空间会各拿一把锁，restore 与启动失去互斥。
-  const lockPath = path.join(dataDirLockDir(dataDir), `${dataDirLockKey(dataDir)}.restore.lock.sqlite`);
-  return acquireSqliteMutex(lockPath, { timeoutMs, label: '数据目录恢复/启动锁' });
+  const lockDir = dataDirLockDir(dataDir);
+  const key = dataDirLockKey(dataDir);
+  const lockPath = path.join(lockDir, `${key}.restore.lock.sqlite`);
+  const lock = acquireSqliteMutex(lockPath, { timeoutMs, label: '数据目录恢复/启动锁' });
+  try {
+    // 拿到交接锁后再收口：如果上一次 restore 在两次 rename 之间被硬杀，这里把
+    // staging 换上去（或把 pre 换回来），不能对着空目录启动。
+    const recovery = recoverRestoreJournal({ dataDir, lockDir, key });
+    if (recovery.error) {
+      const error = new Error(`数据目录恢复未收口：${recovery.error}`);
+      error.code = 'E_RESTORE_RECOVERY';
+      throw error;
+    }
+    lock.restoreRecovery = recovery;
+    return lock;
+  } catch (error) {
+    try { lock.release(); } catch { /* 忽略 */ }
+    throw error;
+  }
+}
+
+/**
+ * 只做启动前的 restore journal 收口，不创建实例锁。
+ * singleInstanceLock=false 时也必须跑，否则中断的 restore 会对着空目录启动。
+ */
+export function recoverRestoreForStartup(dataDir, options = {}) {
+  const transition = acquireDataDirTransitionLock(dataDir, options);
+  try {
+    return transition.restoreRecovery || { recovered: false, action: '' };
+  } finally {
+    transition.release();
+  }
 }
 
 /**
@@ -447,7 +534,9 @@ export function acquireInstanceLock(dataDir, options = {}) {
   // 实例锁在数据目录内，restore 会把整个目录改名；启动必须先在目录外和恢复交接。
   const transition = acquireDataDirTransitionLock(dataDir);
   try {
-    return acquireInstanceLockInner(dataDir, options);
+    const handle = acquireInstanceLockInner(dataDir, options);
+    handle.restoreRecovery = transition.restoreRecovery;
+    return handle;
   } finally {
     transition.release();
   }

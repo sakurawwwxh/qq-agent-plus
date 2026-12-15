@@ -359,3 +359,22 @@ test('维护锁：另一个维护任务持锁时，备份直接拒绝且不生�
     lock.release();
   }
 });
+
+test('新备份演练失败时不轮转旧备份', { skip: skipTar }, (t) => {
+  const root = tempDir(t);
+  const data = path.join(root, 'data');
+  const backups = path.join(root, 'backups');
+  seedDataDir(data);
+  fs.writeFileSync(path.join(data, 'messages.sqlite'), 'not a database');
+  fs.mkdirSync(backups, { recursive: true });
+  const old = path.join(backups, 'qq-agent-data-20200101-000000.tar.gz');
+  fs.writeFileSync(old, 'old backup');
+  const res = runOps([
+    'backup', '--confirm', '--no-encrypt', '--keep=1',
+    '--data', data, '--backup-dir', backups,
+    '--service', 'qq-agent-missing-test'
+  ]);
+  assert.notEqual(res.status, 0, '坏库的新备份不能被当作成功');
+  assert.equal(fs.existsSync(old), true, '唯一可用的旧备份不能被轮转删除');
+  assert.equal(fs.readdirSync(backups).filter((name) => name.endsWith('.tar.gz')).length, 1);
+});

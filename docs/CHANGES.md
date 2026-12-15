@@ -421,6 +421,32 @@ HTML 里的 markdown 星号）。
 并加了一条端到端用例：起这个示例插件、调它的工具、断言内网地址被**宿主侧**的网络守卫拦下 ——
 这既证明示例可用，也证明"插件拿不到裸 fetch 能力"。
 
+## 未发布
+
+- **restore 崩溃恢复**：恢复先复制到同级 staging，再做两次 rename；共享 locks/ 写 restore journal，
+  启动/下一次 restore 拿到交接锁后自动收口，避免硬杀后对着空目录启动；copying 阶段不会提升半套目录。
+  回滚前重新获取交接锁；singleInstanceLock=false 也会先收口；符号链接数据目录按真实路径比较。
+- **备份**：新包先完整 drill（解密/路径/SQLite/config.json），失败不轮转旧备份；config 预检兼容 BOM；
+  `is-active` 为 activating/reloading 时也按原本在运行恢复。
+- **人物记忆与长期记忆**：只改名字/备注不再清空印象；按内容删只刷新命中的成员；
+  合并期间源卡或目标卡被并发更新时中止并保留新正文，回滚重新向量化。
+- **提醒与撤回**：同文提醒按目标人区分，目标必须在“提醒”之后；否定/“别忘了”/混合提醒按小句和自然改写判断；
+  周期提醒 note 使用 repeat.tz，结算按当前时间重排；撤回后的晚到回包、媒体合并、音频转写都不能复活内容。
+- **自动更新**：probe/no-update 不再清掉 `autoDisabled` 自停标记和待发通知；默认布局下
+  `<data>/update-work/` 候选 checkout 可由 deploy.sh 受控放行；候选测试锁隔离补行为回归。
+- **群日报**：空正文/消息太少标成可重试，不再记当天完成；补跑携带归属日，跨午夜不重发；
+  过期 planned 会转 unknown，不会永久挡住；sentSegments 作为已送达证据，避免部分成功分段重发。
+- **outbox/effect**：清理不再删除 effect 账本的终态分段证据；failed→planned 检查 UPDATE 结果，
+  避免与人工 resolve 竞态重复外发；补真实重启回归。
+- **实例 ID**：`.instance-id` 改为临时文件 + fsync + link 原子发布；空文件过宽限期可留档重建。
+- **控制台/插件安全**：拒绝 cross-site/same-site 请求；纯空白 token 在保存层拒绝；
+  索引缺 capabilities 时按包内真实能力 fail-closed；保存清空 token 时重评插件/MCP 门禁；
+  插件写开关失败回滚 UI，卸载提示明确凭据始终清除。
+- **发布链**：Release 等 ACR digest 与 GHCR 一致并校验镜像 revision；publish-cn 登录重试、
+  digest 相同跳过复制、单次复制 600 秒超时、job 30 分钟上限；cn_only 只复制精确版本；
+  发布闸门 ffmpeg 失败硬失败；上一 tag 按祖先关系取；Docker verify 拉全历史；
+  release-check 支持 semver 预发布。deploy.sh 的 rsync 保护嵌套 data 目录的 locks/ 和 restore-staging。
+
 ## 1.0.3：自动更新候选测试锁隔离
 
 > 这是 v1.0.2 的补丁版本，修自动更新在部署前测试门禁超时的问题。

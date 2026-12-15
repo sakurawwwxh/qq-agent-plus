@@ -539,13 +539,14 @@ export class AutoUpdateManager {
     if (result?.status !== 0) {
       const message = cleanText(result?.stderr || '无法启动自动更新服务');
       if (probeOnly) {
+        const previous = readAutoUpdateState(this.dataDir);
         writeAutoUpdateState(this.dataDir, {
-          status: 'idle',
+          status: ACTIVE_STATES.has(previous.status) ? 'idle' : (previous.status || 'idle'),
           mode: 'probe',
           phase: 'complete',
           completedAt: Date.now(),
-          error: '',
-          autoDisabled: false,
+          error: previous.error || '',
+          autoDisabled: previous.autoDisabled === true,
           connectivity: {
             status: 'failed',
             checkedAt: Date.now(),
@@ -553,7 +554,7 @@ export class AutoUpdateManager {
             latencyMs: 0,
             error: message
           },
-          notification: { pending: false }
+          notification: previous.notification || { pending: false }
         });
         throw updateError(message);
       }

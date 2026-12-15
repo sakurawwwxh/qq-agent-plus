@@ -57,11 +57,13 @@ test('包声明的权限比索引更宽时拒绝安装（可用 allowIndexMismat
   assert.equal(allowed.ok, true);
 });
 
-test('索引没写域名/能力时不做事后推断（旧条目仍可安装）', async (t) => {
+test('索引没写域名/能力时按 fail-closed 拒绝，不再把旧条目当零权限', async (t) => {
   const dir = tempDir(t);
-  const result = await installPlugin({
-    id: 'demo', tarball: pack({ capabilities: ['tools', 'http'], httpDomains: ['x.example'] }),
-    dataDir: dir, indexMeta: { capabilities: [] }, log: () => {}
-  });
-  assert.equal(result.ok, true);
+  await assert.rejects(
+    () => installPlugin({
+      id: 'demo', tarball: pack({ capabilities: ['tools', 'http'], httpDomains: ['x.example'] }),
+      dataDir: dir, indexMeta: { capabilities: [] }, log: () => {}
+    }),
+    (error) => error.code === 'E_INDEX_MISMATCH'
+  );
 });

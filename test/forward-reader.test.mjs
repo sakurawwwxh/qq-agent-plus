@@ -1115,3 +1115,34 @@ test('节点只有嵌套转发时也要展开，并把内层图片带回外层',
   assert.ok(ex.media.some((m) => m.kind === 'image' && m.url === 'https://example.com/inner.jpg'),
     '内层图片不能被丢掉');
 });
+
+test('read_forward：展开期间撤回，晚到回包不能把正文/图片写回', async () => {
+  const entry = { mid: '-784', text: '', eventKind: 'message', media: [] };
+  let recalled = false;
+  const store = {
+    findByMid: () => (recalled
+      ? { ...entry, text: '[消息已撤回]', eventKind: 'recalled', media: [] }
+      : { ...entry }),
+    updateByMid: (chatKey, mid, patch) => {
+      if (recalled) return false;
+      Object.assign(entry, patch);
+      return true;
+    }
+  };
+  const ctx = {
+    chatKey: 'group:1',
+    store,
+    onebot: {
+      call: async () => {
+        recalled = true;
+        return { messages: [{ sender: { nickname: 'x' }, message: [{ type: 'text', data: { text: '迟到正文' } }] }] };
+      }
+    }
+  };
+  const tool = buildToolDefs().find((t) => t.name === 'read_forward');
+  const result = await tool.execute(ctx, { messageId: '-784' });
+  assert.equal(result.isError, true);
+  assert.match(String(result.content), /撤回/);
+  assert.equal(entry.text, '', '已撤回后不能再写入正文');
+  assert.deepEqual(entry.media, [], '已撤回后不能再追回媒体');
+});

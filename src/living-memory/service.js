@@ -442,7 +442,32 @@ export class LivingMemoryService {
       source: sources.reduce((acc, item) => mergeSource(acc, item.source), target.source)
     };
     const saved = await this.upsertMemory(merged);
-    for (const item of sources) this.store.removeMemory(item.id);
+    // 向量化是异步的：写回 A 后、删 B 前，A/B 都可能被另一条编辑更新。
+    // A 若已被并发版本覆盖，合并结果就不在了，此时删 B 会永久丢掉 B 的正文；
+    // 先确认 A 仍是本次合并写入的版本，再检查 B。
+    const contentKey = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
+    const targetCurrent = this.store.getMemory(target.id);
+    if (!targetCurrent || contentKey(targetCurrent.content) !== contentKey(merged.content)) {
+      throw new Error('合并期间目标记忆已被更新，已取消合并并保留源记忆');
+    }
+    const changedSource = sources.find((item) => {
+      const current = this.store.getMemory(item.id);
+      return !current || Number(current.updatedAt) !== Number(item.updatedAt)
+        || contentKey(current.content) !== contentKey(item.content);
+    });
+    if (changedSource) {
+      // 回滚走服务层重新向量化，避免回滚后的旧正文配着合并正文的向量。
+      await this.upsertMemory(target);
+      throw new Error('合并期间源记忆已被更新，已取消合并并保留新内容');
+    }
+    for (const item of sources) {
+      const current = this.store.getMemory(item.id);
+      if (!current || Number(current.updatedAt) !== Number(item.updatedAt)
+        || contentKey(current.content) !== contentKey(item.content)) {
+        throw new Error('合并期间源记忆已被更新，已取消合并并保留新内容');
+      }
+      this.store.removeMemory(item.id);
+    }
     return saved;
   }
 

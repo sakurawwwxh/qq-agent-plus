@@ -156,14 +156,32 @@ export function registerMemoryRoutes(router, deps = {}) {
   });
   router.add('PUT', /^\/api\/memory-files\/(group|private)_(\d+)\/members\/(\d+)$/, async (req, res, params) => {
     const chatKey = `${params[1]}:${params[2]}`;
-    const body = await readBody(req).catch(() => ({}));
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (error) {
+      return json(res, 400, { ok: false, error: `读取请求体失败：${String(error?.message ?? error)}` });
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return json(res, 400, { ok: false, error: '请求体必须是对象' });
+    }
+    const hasName = Object.prototype.hasOwnProperty.call(body, 'name');
+    const hasNote = Object.prototype.hasOwnProperty.call(body, 'note');
+    const hasImpressions = Object.prototype.hasOwnProperty.call(body, 'impressions');
+    if (hasImpressions && !Array.isArray(body.impressions)) {
+      return json(res, 400, { ok: false, error: 'impressions 必须是数组' });
+    }
+    if (!hasName && !hasNote && !hasImpressions) {
+      return json(res, 400, { ok: false, error: '没有可更新的字段' });
+    }
     try {
       const member = memory.editMemberImpression(chatKey, {
         userId: params[3],
-        name: String(body.name ?? ''),
-        // 只在显式传了 note 时才动备注：缺席＝保留现值（省略即删除会把称呼静默清掉，2026-10-13 审查）
-        ...(Object.prototype.hasOwnProperty.call(body, 'note') ? { note: body.note ?? '' } : {}),
-        impressions: body.impressions ?? []
+        ...(hasName ? { name: String(body.name ?? '') } : {}),
+        // 只在显式传了 note 时才动备注：缺席＝保留现值。
+        ...(hasNote ? { note: body.note ?? '' } : {}),
+        // 缺席＝保留现有印象；显式空数组才是清空。
+        ...(hasImpressions ? { impressions: body.impressions } : {})
       });
       emit('memory-update', { chatKey });
       return json(res, 200, { ok: true, member });

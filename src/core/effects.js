@@ -106,8 +106,20 @@ export class EffectLedger {
     if (row.state === 'failed') {
       // 合并而不是替换：resolve 写入的 resolvedBy/resolvedAt 要留在这条记录上（审计）
       const merged = { ...parseJson(row.detail), ...(detail || {}) };
-      this.db.prepare(`UPDATE effects SET state='planned', detail=?, created_at=?, settled_at=0
+      const result = this.db.prepare(`UPDATE effects SET state='planned', detail=?, created_at=?, settled_at=0
         WHERE id=? AND state='failed'`).run(safeJson(merged), now, row.id);
+      if (Number(result?.changes) === 0) {
+        // 读与写之间被另一个进程（如 ops effects resolve）改成了 sent/unknown；
+        // 不能再返回 proceed，否则会把已经人工确认送达的动作再执行一次。
+        const current = this.#byId(row.id);
+        if (!current || current.state === 'sent' || current.state === 'skipped') {
+          return { id: row.id, action: 'done', state: current?.state || 'sent', duplicate: true };
+        }
+        if (current.state === 'unknown') {
+          return { id: row.id, action: 'review', state: 'unknown', duplicate: true };
+        }
+        return { id: row.id, action: 'in-flight', state: current.state, duplicate: true };
+      }
       return { id: row.id, action: 'proceed', state: 'planned', duplicate: true, retried: true };
     }
     // state === 'planned'

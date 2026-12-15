@@ -101,6 +101,7 @@ canon_path() {
 }
 ROOT_CANON="$(canon_path "$ROOT")" || { printf 'Cannot normalize the source path: %s\n' "$ROOT" >&2; exit 2; }
 INSTALL_CANON="$(canon_path "$INSTALL_DIR")" || { printf 'Cannot normalize the installation path: %s\n' "$INSTALL_DIR" >&2; exit 2; }
+DATA_CANON="$(canon_path "$DATA_DIR")" || { printf 'Cannot normalize the data path: %s\n' "$DATA_DIR" >&2; exit 2; }
 # 共享目录判定放在归一化之后：`/srv/`、`/srv/../srv` 或指向 /srv 的符号链接
 # 归一化后都会命中；只比较未归一化的原始字符串会被这些等价写法绕过。
 case "$INSTALL_CANON" in
@@ -114,13 +115,19 @@ if [[ "$ROOT_CANON" != "$INSTALL_CANON" && "$INSTALL_CANON" == "$ROOT_CANON/"* ]
   exit 2
 fi
 if [[ "$ROOT_CANON" != "$INSTALL_CANON" && "$ROOT_CANON" == "$INSTALL_CANON/"* ]]; then
-  printf 'The source repository must not be nested inside the installation path\n' >&2
-  exit 2
+  # 自动更新器把候选 checkout 放在 <数据目录>/update-work/ 下；默认布局里数据目录
+  # 本身在安装目录内，这不是"用户把源码仓库塞进安装目录"，而是受控的候选树。
+  # 数据目录会被 rsync 排除，放行这一种受控路径；其他嵌套仍然拒绝。
+  if [[ -n "${QQ_AGENT_SOURCE_REVISION:-}" && "$ROOT_CANON" == "$DATA_CANON/update-work/"* ]]; then
+    :
+  else
+    printf 'The source repository must not be nested inside the installation path\n' >&2
+    exit 2
+  fi
 fi
 # 数据目录 = 安装目录时，下面按相对路径排除数据的逻辑会退化成只排除 /data/，而源码树里没有
 # data/ —— 第二次部署的 `rsync -a --delete` 会把 config.json / SQLite / 会话全删掉。
 # 这是"传了两个参数看起来都合理"的组合，必须在任何改动之前拒绝（与 rsync --delete 同一口径）。
-DATA_CANON="$(canon_path "$DATA_DIR")" || { printf 'Cannot normalize the data path: %s\n' "$DATA_DIR" >&2; exit 2; }
 if [[ "$DATA_CANON" == "$INSTALL_CANON" ]]; then
   printf 'The data directory must be different from the installation directory: rsync --delete would wipe it\n' >&2
   exit 2
@@ -360,6 +367,9 @@ RSYNC_PRESERVE=(
   --exclude=/.env
   --exclude='/.env.*'
   --exclude='*.log'
+  # 旧默认数据目录即使已经迁移，也可能留着唯一一份旧配置/消息库；源码树不包含 data/，
+  # 不排除会被 --delete 整目录删掉。无条件保护，不影响当前数据目录的动态排除。
+  --exclude=/data/
   # 数据/安装共享锁：不能被 rsync --delete 删掉（restore/启动正在用）
   --exclude=/locks/
   # 更新器跑测试时会在 checkout 根建这两个目录（runner 会在 rsync 前删掉，这里再兜一层：
@@ -401,10 +411,18 @@ if [[ "$DATA_CANON" == "$INSTALL_CANON/"* ]]; then
   DATA_REL="${DATA_CANON#"$INSTALL_CANON"/}"
   DATA_REL_ESC="$(rsync_escape "$DATA_REL")"
   RSYNC_PRESERVE+=(--exclude="/$DATA_REL_ESC/")
+  # 数据目录嵌在安装目录里时（--data-dir $INSTALL_DIR/var/data），锁目录是
+  # 同级的 var/locks，不在顶层 /locks/ 的覆盖范围；必须单独排除。
+  DATA_PARENT_REL="$(dirname "$DATA_REL")"
+  if [[ "$DATA_PARENT_REL" != "." ]]; then
+    DATA_LOCK_REL="${DATA_PARENT_REL}/locks"
+    DATA_LOCK_ESC="$(rsync_escape "$DATA_LOCK_REL")"
+    RSYNC_PRESERVE+=(--exclude="/$DATA_LOCK_ESC/")
+  fi
   # restore 在数据目录同级留下 pre-restore / restore-partial / restore-failed 快照；
-  # 它们不在源码树里，rsync --delete 会把唯一一份恢复前副本删掉。按数据目录名
-  # 精确排除同名后缀，部署和自动更新都会走这组规则。
-  for RESTORE_SUFFIX in pre-restore- restore-partial- restore-failed-; do
+  # 新的 staging 目录也一样。它们不在源码树里，rsync --delete 会把唯一一份副本删掉。
+  # 按数据目录名精确排除同名后缀，部署和自动更新都会走这组规则。
+  for RESTORE_SUFFIX in pre-restore- restore-partial- restore-failed- restore-staging-; do
     RSYNC_PRESERVE+=(--exclude="/$DATA_REL_ESC.${RESTORE_SUFFIX}*")
   done
 else
