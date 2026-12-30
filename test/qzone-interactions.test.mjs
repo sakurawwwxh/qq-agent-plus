@@ -300,6 +300,32 @@ test('context clipping keeps omitted older feeds unread for a later cycle', asyn
   assert.equal(f.manager.status().unreadFeeds, result.run.deferredFeeds);
 });
 
+test('single over-budget feed is still processed once instead of starving the queue', async () => {
+  const feed = [{
+    uin: 2001,
+    nickname: 'LongPost',
+    time: nowSec,
+    appid: 311,
+    key: 'too-long',
+    html: htmlPost('超长'.repeat(5000))
+  }];
+  const f = fixture({
+    feed,
+    complete: async ({ messages }) => response({
+      feedActions: idsFromMessages(messages, 'feed').map((id) => ({
+        id, action: 'skip', content: '', reason: '太长，本轮跳过'
+      })),
+      replyActions: []
+    })
+  });
+  f.cfg.api.contextWindowTokens = 16000;
+  f.cfg.api.maxRunTokens = 20000;
+  setRuntimeConfig(f.cfg);
+  const result = await f.manager.runNow('feed');
+  assert.equal(result.run.selectedFeeds, 1, '单条超预算也要放行一次，否则同一条永远卡在最前面');
+  assert.equal(result.run.deferredFeeds, 0);
+});
+
 test('malformed tool JSON is corrected without consuming unread feeds', async () => {
   const feed = [{
     uin: 111,

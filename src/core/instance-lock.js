@@ -44,10 +44,22 @@ const MAX_ATTEMPTS = 55;   // ≈ FRESH_LOCK_GRACE_MS / 100ms + 余量
 const activeLocks = new Map();
 let nextLockToken = 1;
 
+/** realpath 失败时沿软链解析：restore 正把目标 rename 走时，不能退回软链自身路径。 */
+function resolveLinkTarget(target, depth = 0) {
+  if (depth < 10) {
+    try {
+      if (fs.lstatSync(target).isSymbolicLink()) {
+        return resolveLinkTarget(path.resolve(path.dirname(target), fs.readlinkSync(target)), depth + 1);
+      }
+    } catch { /* 不是软链/读不到 */ }
+  }
+  return path.resolve(target);
+}
+
 /** 同一物理目录的不同拼写（大小写/软链/./..）必须归并到同一把锁。 */
 function canonicalDataDir(dataDir) {
   try { return fs.realpathSync.native(dataDir); } catch {
-    try { return fs.realpathSync(dataDir); } catch { return path.resolve(dataDir); }
+    try { return fs.realpathSync(dataDir); } catch { return resolveLinkTarget(dataDir); }
   }
 }
 

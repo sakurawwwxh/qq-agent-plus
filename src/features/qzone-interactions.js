@@ -570,10 +570,11 @@ export class QzoneInteractionManager {
     // 此前是过滤后直接 slice：一旦超过上限，最老的 unread/unknown 会被静默丢掉——既不记日志
     // 也不改状态，等于那批动态再也不会被处理。
     const trim = (items) => {
-      const kept = items.filter((item) => item.status === 'unread' || item.status === 'unknown'
+      const activeStatus = (item) => item.status === 'unread' || item.status === 'unknown' || item.status === 'acting';
+      const kept = items.filter((item) => activeStatus(item)
         || Number(item.updatedAt || item.discoveredAt) >= cutoff);
-      const active = kept.filter((item) => item.status === 'unread' || item.status === 'unknown');
-      const settled = kept.filter((item) => item.status !== 'unread' && item.status !== 'unknown')
+      const active = kept.filter(activeStatus);
+      const settled = kept.filter((item) => !activeStatus(item))
         .sort((a, b) => Number(b.discoveredAt) - Number(a.discoveredAt));
       const room = Math.max(0, MAX_STATE_ITEMS - active.length);
       const keep = new Set([...active, ...settled.slice(0, room)]);
@@ -832,7 +833,9 @@ export class QzoneInteractionManager {
         ? publicPost(candidate.item.post)
         : publicReply(candidate.item);
       const cost = estimateQzoneTokens(publicItem) + 80;
-      if (estimatedTokens + cost > budget) break;
+      // 单条就超过预算时不能直接 break：本轮 0 条会以 idle 结束，而该条永远 unread，
+      // 下一轮又排在最前，后面的条目全部饿死。至少把这一条单独放行，让模型自己处理。
+      if (estimatedTokens + cost > budget && selected.length > 0) break;
       selected.push({ ...candidate, publicItem });
       estimatedTokens += cost;
     }

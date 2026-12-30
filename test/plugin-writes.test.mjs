@@ -46,13 +46,21 @@ function makeRegistry({ switchOn = true, ownerUin = '', behavior = {}, manifestP
     state: 'running',
     lastError: '',
     startedAt: Date.now(),
+    stats: {},
+    writeGrants: [],
+    grantsCleared: 0,
+    setWriteGrant(grant) { this.writeGrants.push(grant); },
+    clearWriteGrant() { this.grantsCleared += 1; },
     callTool: async (name, args, { context } = {}) => {
       calls.push({ name, args, context });
+      // 模拟插件在返回失败前已经打出去了外部请求（cap.send.* / 非 GET 的 cap.http.request）。
+      if (behavior.externalWrite) host.stats.externalWrites = (host.stats.externalWrites || 0) + 1;
       if (behavior.throw) {
         const error = new Error(behavior.throw);
         if (behavior.throwCode) error.code = behavior.throwCode;
         throw error;
       }
+      if (behavior.result) return { ...behavior.result };
       return { ok: true, verified: true, echo: args.bvid, approved: context?.approved || null };
     },
     status: () => ({ id: m.id, state: 'running', running: true, stats: {} }),
@@ -194,11 +202,14 @@ test('注册表全链路：开关隐藏工具 → 未批生成待批 → 批准�
 });
 
 test('注册表：60s 写入间隔下限 与 失败退还', async () => {
-  const { registry, calls } = makeRegistry({ behavior: {} });
+  const { registry, calls, host } = makeRegistry({ behavior: {} });
   grantApproval(dataDir, 'demo', 'write', { target: 'BVF', preview: '内容', uses: 5, ttlMs: 60_000 });
 
   const first = parse(await runTool(registry, { bvid: 'BVF', text: '内容' }));
   assert.equal(first.ok, true);
+  assert.equal(host.writeGrants.length, 1, '放行的写工具调用要设置 grant');
+  assert.equal(host.writeGrants[0].action, 'write');
+  assert.equal(host.grantsCleared, 1, '调用结束（成功/失败）都要清 grant');
 
   // 间隔下限：手动把 lastWriteAt 拨到"刚写过"，第二次同插件写被拒
   const saved = registry.lastWriteAt.get('demo');
@@ -215,6 +226,22 @@ test('注册表：60s 写入间隔下限 与 失败退还', async () => {
   const err = parse(await runTool(failing.registry, { bvid: 'BVE', text: '内容' }));
   assert.equal(err.error.includes('B 站接口挂了'), true);
   assert.equal(checkApproval(dataDir, 'demo', 'write', { target: 'BVE', preview: '内容' }).approved, true, '抛错后批准已退还');
+});
+
+test('注册表：外部请求已发出后返回失败 → 批准与配额都不退（结果未知，防重复写）', async () => {
+  // 前面的"额度耗尽"用例会把同一 dataDir 里的配额用完，这里先清干净再测结算语义。
+  clearPluginGrants(dataDir, 'demo');
+  const { registry } = makeRegistry({ behavior: { externalWrite: true, result: { ok: false, error: '对方接口 500' } } });
+  registry.lastWriteAt.set('demo', Date.now() - PLUGIN_WRITE_FLOOR_MS - 1000);
+  grantApproval(dataDir, 'demo', 'write', { target: 'BVX', preview: '内容', uses: 1, ttlMs: 60_000 });
+  const before = grantsStatus(dataDir, 'demo', { approvals: manifest().approvals, quotas: manifest().quotas });
+
+  const out = parse(await runTool(registry, { bvid: 'BVX', text: '内容' }));
+  assert.equal(out.ok, false, `插件自己报了失败（实际返回 ${JSON.stringify(out)}）`);
+  assert.equal(checkApproval(dataDir, 'demo', 'write', { target: 'BVX', preview: '内容' }).approved, false,
+    '请求可能已到达对方：批准不能退回，否则模型会重试造成重复写');
+  const after = grantsStatus(dataDir, 'demo', { approvals: manifest().approvals, quotas: manifest().quotas });
+  assert.equal(after.quota.write.used, before.quota.write.used + 1, '配额同样不能退回');
 });
 
 test('聊天内拒绝：owner 回「拒绝」出队并回话', async () => {

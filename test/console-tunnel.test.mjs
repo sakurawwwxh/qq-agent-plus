@@ -32,6 +32,15 @@ test('console-tunnel.bat：密钥失败时退回密码登录，不再硬卡 Batc
   assert.match(bat, /if not "%~2"=="" set "SRV=%~2"/, 'test 后可以直接带服务器地址');
 });
 
+test('console-tunnel 两个脚本都复用已编码的 #token，不把原始 Token 直接拼 URL', () => {
+  const bat = fs.readFileSync(path.join(repo, 'console-tunnel.bat'), 'utf8');
+  assert.match(source, /#token=/);
+  assert.match(source, /awk '\/\^URL:/);
+  assert.match(bat, /#token=/);
+  assert.match(bat, /awk '\/\^URL:/);
+  assert.doesNotMatch(bat, /#token=%TOKEN%/, '原始 Token 可能含 +/&/%，必须用文件里已编码的值');
+});
+
 test('console-tunnel.sh：test 后可以直接带服务器地址，不再交互式询问', () => {
   assert.match(source, /test\)\s*\n\s*MODE=test\s*\n\s*\[\[ -n "\$\{2:-\}" \]\] && SRV="\$2"/);
 });

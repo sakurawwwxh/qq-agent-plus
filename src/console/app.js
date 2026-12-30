@@ -682,22 +682,20 @@ function buildApp({
     });
   };
   // 长期语义记忆是独立的实验模块：即使服务端未部署/未配置令牌，也只降级它自己，绝不影响聊天主链路。
+  // 后台任务不在会话回合里，必须单独计入今日用量；否则这笔钱在控制台完全看不见。
+  const usageRecorder = (feature) => (response, model = '') => {
+    try {
+      const usage = emptyUsage(); addUsage(usage, response?.usage); usage.calls = 1;
+      const vendor = response?.originBaseUrl ? vendorOfBaseUrl(getConfig(), response.originBaseUrl) : '';
+      sessions.recordExternalUsage(usage, { model: model || response?.model || '', vendor, feature });
+    } catch { /* 记账失败不影响主流程 */ }
+  };
   const livingMemory = new LivingMemoryRuntime({
     getConfig,
     dataDir: DATA_DIR,
     log: moduleLog('living-memory'),
     emit,
-    // 提炼调用不在会话回合里，必须单独计入今日用量；否则这笔钱在控制台完全看不见。
-    recordUsage: (response, model = '') => {
-      try {
-        const usage = emptyUsage();
-        addUsage(usage, response?.usage);
-        usage.calls = 1;
-        const vendor = response?.originBaseUrl
-          ? vendorOfBaseUrl(getConfig(), response.originBaseUrl) : '';
-        sessions.recordExternalUsage(usage, { model: model || response?.model || '', vendor, feature: 'living-memory' });
-      } catch { /* 记账失败不影响主流程 */ }
-    }
+    recordUsage: usageRecorder('living-memory')
   });
   const onebot = new OneBotClient({
     wsUrl: cfg.onebot?.wsUrl,
@@ -724,7 +722,7 @@ function buildApp({
       log('[ingest] 处理事件出错:', error?.message ?? error);
     })
   });
-  const stickers = new StickerManager(onebot);
+  const stickers = new StickerManager(onebot, { recordUsage: usageRecorder('sticker-vision') });
   const sender = new SendQueue({
     onebot, store,
     onSent: ({ chatKey, text }) => log(`[发送 -> ${chatKey}] ${String(text).slice(0, 60)}`),
@@ -765,6 +763,7 @@ function buildApp({
     getIndexRevoked: indexRevokedRules,
     // 插件声明 send 能力后，发言走机器人自己那条发送队列（禁言/限频/白名单/记账全在里面）
     getSender: () => sender,
+    recordUsage: usageRecorder('plugin-media'),
     // 无令牌 + 无网络隔离时拒绝加载插件（loopback 免鉴权会被插件进程利用）
     getConsoleToken: () => String(getConfig().server?.token ?? '')
   });
@@ -2796,7 +2795,7 @@ function buildApp({
   });
 
   registerAssetRoutes(router, {
-    json, readBody, emit, assetObserver, stickers,
+    json, readBody, emit, assetObserver, stickers, recordUsage: usageRecorder('sticker-image'),
     slangPilotStatus, identityPilotStatus, refreshIdentityAfterAssetMutation
   });
 

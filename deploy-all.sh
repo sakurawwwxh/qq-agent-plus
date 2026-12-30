@@ -253,6 +253,10 @@ step() {
   printf '\n==> %s\n' "$*"
 }
 
+info() {
+  printf '%s\n' "$*"
+}
+
 prompt_value() {
   local label="$1" default="$2" answer=""
   if [[ "$ASSUME_YES" == true ]]; then

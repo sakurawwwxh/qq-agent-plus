@@ -105,9 +105,9 @@ export async function expandForwardMedia(onebot, messageId, segments, media = []
     || (Array.isArray(segments) && segments.some((seg) => seg?.type === 'forward'));
   if (!looksForward) return { media, added: [], blocked: false, complete: true };
   const nodesList = await readForwardMessages(onebot, messageId, segments);
-  const ex = await expandForwardNodes(nodesList, {
+  const ex = (await expandForwardNodes(nodesList, {
     fetchNested: (rid) => readForwardNodesById(onebot, rid)
-  });
+  })) || { text: '', fullText: '', media: [], complete: false };
   if (ex.text && typeof isBlocked === 'function' && isBlocked.call(null, ex.fullText || ex.text)) {
     return { media: [], added: [], blocked: true, text: ex.text, complete: ex.complete !== false };
   }

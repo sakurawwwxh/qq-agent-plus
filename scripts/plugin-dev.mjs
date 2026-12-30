@@ -25,7 +25,18 @@ import { parsePluginManifest } from '../src/plugins/manifest.js';
 import { PluginHost } from '../src/plugins/host.js';
 
 const args = process.argv.slice(2);
-const dir = args.find((a) => !a.startsWith('--'));
+// 有值的选项：定位插件目录时要把它们的值一起跳过，否则 --call players ./plugin
+// 会把 "players" 当成目录。
+const VALUE_FLAGS = new Set(['--call', '--args', '--observe', '--http-mock']);
+let dir = '';
+for (let i = 0; i < args.length; i += 1) {
+  if (args[i].startsWith('--')) {
+    if (VALUE_FLAGS.has(args[i])) i += 1;
+    continue;
+  }
+  dir = args[i];
+  break;
+}
 const flag = (name) => {
   const i = args.indexOf(`--${name}`);
   return i === -1 ? '' : (args[i + 1] ?? '');
@@ -128,6 +139,13 @@ if (!started) {
 /** 统一的调用出口：结果按"人看"或"机器看"两种格式打印。 */
 async function callTool(name, payload) {
   const startedAt = Date.now();
+  // 与生产 registry 同口径：只有 --approve-all 模拟"批准已通过"时，写工具调用期间
+  // 才允许 cap.http.request POST；默认不伪造批准，避免本地过、线上被审批挡住。
+  const tool = (parsed.manifest.tools || []).find((item) => item.name === name);
+  const grant = approveAll && tool?.action
+    ? { opId: `dev-${process.pid}`, action: tool.action, expiresAt: Date.now() + 300_000 }
+    : null;
+  if (grant) host.setWriteGrant(grant);
   try {
     const result = await host.callTool(name, payload);
     const ms = Date.now() - startedAt;
@@ -139,6 +157,8 @@ async function callTool(name, payload) {
     if (asJson) console.log(JSON.stringify({ ok: false, tool: name, ms, error: String(error?.message ?? error) }));
     else console.error(`✗ ${name} 失败（${ms}ms）：${error?.message ?? error}`);
     return false;
+  } finally {
+    if (grant) host.clearWriteGrant(grant.opId);
   }
 }
 

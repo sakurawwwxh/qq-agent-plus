@@ -58,6 +58,9 @@ export class GroupGameManager {
     // 只在扫描进行时生效，不进任何落盘状态。
     this._privateScanActive = false;
     this._privateScanFedIds = new Set();
+    // 入口私聊行动正在推进的**群会话**（groupKey -> 引用计数）：tick 本轮跳过，
+    // 防止终局播报与删局交错。用 Map 是因为同群多名玩家可能并发私聊行动。
+    this._privateActionActive = new Map();
     this.#load();
   }
 
@@ -291,29 +294,50 @@ export class GroupGameManager {
   async consumePrivateAction(chatKey, message) {
     const cfg = this.#cfg();
     if (!cfg.enabled) return false;
-    const uid = String(message?.senderId || '').split(':').pop();
-    // 兜底扫描正在跑、且这条已被扫描喂过引擎：视为已消费，不重复喂（2026-10-12 复核 P3：
-    // 双喂护栏做成双向的 —— 扫描侧跳过入口喂过的，入口侧跳过扫描喂过的）。
-    if (this._privateScanActive && this._privateScanFedIds.has(`${chatKey}|${String(message?.id)}`)) return true;
-    // 按"最近开局优先"逐个候选局试到有人认领；都没认领（非参与者/白天/已出局…）→ 交回普通链路。
-    // 插件可以用 consume:true 表示"我认领了这条但不必回执"（重复提交、回执超配额）——静默消耗。
-    const hit = this.#feedPrivate(chatKey, uid, String(message?.text || ''), Number(message?.ts) || this.now());
-    if (hit && this._privateScanActive) this._privateScanFedIds.add(`${chatKey}|${String(message?.id)}`);
-    if (!hit) {
-      // 没被认领 = 这条是聊天（白天闲聊/看不懂），交给模型；但水位要推——否则兜底扫描
-      // 在阶段变成"可行动"之后会把这条旧消息当行动补执行（2026-09-29 第三轮审查 P1）
+    // tick 和私聊行动都会推进/收尾同一局。tick 正在跑时先等它结束；随后用 active 标记
+    // 让下一轮 tick 跳过这个会话，避免"终局播报发送中 tick 把局删了、pendingEnd 丢失"。
+    if (this.tickTask) await this.tickTask.catch(() => {});
+    // 注意：这里进来的是私聊 key（private:<uid>），tick 遍历的是群 key（group:<gid>）。
+    // 真正要锁的是命中后的 hit.groupKey，不能拿 chatKey 去和 tick 的键比较。
+    let activeGroup = '';
+    try {
+      const uid = String(message?.senderId || '').split(':').pop();
+      // 兜底扫描正在跑、且这条已被扫描喂过引擎：视为已消费，不重复喂（2026-10-12 复核 P3：
+      // 双喂护栏做成双向的 —— 扫描侧跳过入口喂过的，入口侧跳过扫描喂过的）。
+      if (this._privateScanActive && this._privateScanFedIds.has(`${chatKey}|${String(message?.id)}`)) return true;
+      // 扫描刚喂完会清空 fed 标记；用已推水位再挡一次，避免同一条私聊在入口与扫描之间
+      // 被重复执行（结算类行动重复会二次扣分/重复发身份）。
+      const seen = Math.max(0, ...[...this.games.values()].map((x) => Number(x.privateSeen?.[uid] || 0)));
+      if (Number(message?.id) > 0 && Number(message.id) <= seen) return true;
+      // 按"最近开局优先"逐个候选局试到有人认领；都没认领（非参与者/白天/已出局…）→ 交回普通链路。
+      // 插件可以用 consume:true 表示"我认领了这条但不必回执"（重复提交、回执超配额）——静默消耗。
+      const hit = this.#feedPrivate(chatKey, uid, String(message?.text || ''), Number(message?.ts) || this.now());
+      if (hit && this._privateScanActive) this._privateScanFedIds.add(`${chatKey}|${String(message?.id)}`);
+      if (!hit) {
+        // 没被认领 = 这条是聊天（白天闲聊/看不懂），交给模型；但水位要推——否则兜底扫描
+        // 在阶段变成"可行动"之后会把这条旧消息当行动补执行（2026-09-29 第三轮审查 P1）
+        this.#notePrivateSeen(message?.id, uid);
+        return false;
+      }
+      // 同群两名玩家可能同时发私聊行动：用引用计数，先结束的不清掉后结束的锁。
+      activeGroup = String(hit.groupKey || '');
+      if (activeGroup) this._privateActionActive.set(activeGroup, (this._privateActionActive.get(activeGroup) || 0) + 1);
+      // 所有相关局（含别局）的水位一起推：owner 局结束后旧局不会把这条再吃一遍
       this.#notePrivateSeen(message?.id, uid);
-      return false;
+      this.#save();
+      await this.#applyEffects(hit.groupKey, hit.out.effects || []);
+      // 就地标记已读：这条私聊不再唤醒模型（省调用 + 零泄密面）
+      try { this.store.markRead(chatKey, [Number(message?.id)]); } catch { /* 标记失败不影响本局 */ }
+      this.#markActionSecret(chatKey, message?.id);
+      if (hit.out.state?.phase === 'ended') this.#finishIfEnded(hit.groupKey);
+      return true;
+    } finally {
+      if (activeGroup) {
+        const left = (this._privateActionActive.get(activeGroup) || 1) - 1;
+        if (left > 0) this._privateActionActive.set(activeGroup, left);
+        else this._privateActionActive.delete(activeGroup);
+      }
     }
-    // 所有相关局（含别局）的水位一起推：owner 局结束后旧局不会把这条再吃一遍
-    this.#notePrivateSeen(message?.id, uid);
-    this.#save();
-    await this.#applyEffects(hit.groupKey, hit.out.effects || []);
-    // 就地标记已读：这条私聊不再唤醒模型（省调用 + 零泄密面）
-    try { this.store.markRead(chatKey, [Number(message?.id)]); } catch { /* 标记失败不影响本局 */ }
-    this.#markActionSecret(chatKey, message?.id);
-    if (hit.out.state?.phase === 'ended') this.#finishIfEnded(hit.groupKey);
-    return true;
   }
 
   /** 已消费的私聊行动不能再作为普通历史进入模型（prompt/工具按 eventKind 过滤）。 */
@@ -754,10 +778,12 @@ export class GroupGameManager {
     await this.#flushDeliveries();
     for (const chatKey of [...this.games.keys()]) {
       if (this.stopped) break;
+      if (this._privateActionActive.has(chatKey)) continue;
       await this.#flushPrivate(chatKey, cfg);
     }
     for (const [chatKey, g] of [...this.games.entries()]) {
       if (this.stopped) break;
+      if (this._privateActionActive.has(chatKey)) continue;
       try {
         if (g.recruiting) { await this.#collectRecruiting(chatKey); continue; }
         if (!cfg.chats.includes(chatKey)) {

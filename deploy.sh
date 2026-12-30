@@ -809,6 +809,14 @@ else
 fi
 trap - ERR INT TERM HUP
 clear_deploy_marker
+# 升级只换代码、不会重跑 install-timers；这里补装一次，新增 timer 不会在旧安装上静默缺失。
+# 失败只警告：健康检查已通过，不能因为 systemd user 会话不可用把部署判失败。
+if [[ "${QQ_AGENT_SKIP_TIMERS:-}" != "1" ]]; then
+  QQ_AGENT_APP_DIR="$INSTALL_DIR" QQ_AGENT_DATA_DIR="$DATA_DIR" \
+    QQ_AGENT_SERVICE="${SERVICE%.service}.service" \
+    "$NODE_BIN" "$INSTALL_DIR/src/ops.js" install-timers --confirm >/dev/null 2>&1 \
+    || printf 'Warning: timer install failed; run: node %s/src/ops.js install-timers --confirm\n' "$INSTALL_DIR" >&2
+fi
 # 每份快照是整个安装目录（含 node_modules），而自动更新会无人值守地反复部署：
 # 不清理会把数据盘慢慢填满。保留最近的 3 份。
 if [[ "${QQ_AGENT_SOURCE_REVISION:-}" =~ ^[0-9a-f]{40}$ ]]; then

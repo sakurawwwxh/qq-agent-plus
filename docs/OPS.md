@@ -248,15 +248,15 @@ node src/ops.js install-timers --confirm
 
 ## 环境变量
 
-所有带默认值的路径均可覆盖。注意：`install.sh` / `deploy-all.sh` 默认部署到
-`/mnt/data/qq-agent`，而 `ops.js` 的历史默认仍是 `/data/qq-agent`。用安装器装完后请先
-`export QQ_AGENT_DIR=/mnt/data/qq-agent`（或显式传 `--dir` / `--data`），否则体检、备份和
-定时器会看错目录。
+所有带默认值的路径均可覆盖。`ops.js` 会先从自身位置推断部署根目录（
+`<root>/src` 与 `<root>/app/src` 两种布局），推断不出时才回退到历史默认
+`/data/qq-agent`。自定义布局仍建议显式设置 `QQ_AGENT_DIR`（或传 `--dir` / `--data`），
+避免体检、备份和定时器看错目录。
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `QQ_AGENT_DIR` | `/data/qq-agent` | 部署根目录 |
-| `QQ_AGENT_APP_DIR` | `$QQ_AGENT_DIR/app` | 应用目录（`src/`、`ui/`、自带 `.runtime/node`） |
+| `QQ_AGENT_DIR` | 自动推断，回退 `/data/qq-agent` | 部署根目录 |
+| `QQ_AGENT_APP_DIR` | `$QQ_AGENT_DIR/app`；原地部署时等于 `$QQ_AGENT_DIR` | 应用目录（`src/`、`ui/`、自带 `.runtime/node`） |
 | `QQ_AGENT_DATA_DIR` | `$QQ_AGENT_DIR/data` | 数据目录（config.json、sqlite、sessions） |
 | `QQ_AGENT_BACKUP_DIR` | `$HOME/qq-agent/backups` | 备份输出目录 |
 | `QQ_AGENT_BACKUP_KEY` | 空 | 备份加密密钥（64 位 hex 或口令）；不设则读密钥文件 |
@@ -269,7 +269,7 @@ node src/ops.js install-timers --confirm
 | `QQ_AGENT_LOG_LEVEL` | `info` | 应用日志级别（`error`/`warn`/`info`/`debug`，改进方案 #6） |
 | `QQ_AGENT_LOG_FORMAT` | `text` | 应用日志格式（`text` 保持原观感 / `json` 单行供 journald 过滤） |
 | `QQ_AGENT_CONSOLE_PORT` | `3210` | 控制台端口 |
-| `QQ_AGENT_ONEBOT_HTTP_PORT` | `3390` | 协议端 HTTP 端口 |
+| `QQ_AGENT_ONEBOT_HTTP_PORT` | `3000` | 协议端 HTTP 端口 |
 | `QQ_AGENT_CONSOLE_TOKEN` | 无（未设置时回退到 `config.json` 的 `server.token`；两者均无则跳过相关检查） | 控制台 API token |
 | `QQ_AGENT_ONEBOT_TOKEN` | 无（未设置时回退到 `config.json` 的 OneBot 令牌） | 协议端 access token |
 | `QQ_AGENT_UPDATE_TIMER` | `qq-agent-linux-update.timer` | 自动更新定时器名（`audit` 只读检查） |
@@ -283,6 +283,7 @@ node src/ops.js install-timers --confirm
 | `QQ_AGENT_WEBUI_PORT` | `5099` | SnowLuma WebUI 端口（`console` 隧道） |
 | `QQ_AGENT_VNC_PORT` | `6081` | QQ 远程桌面 / 扫码端口（`console` 隧道） |
 | `QQ_AGENT_SYSTEMD_DIR` | `~/.config/systemd/user` | `install-timers` 写入目录 |
+| `QQ_AGENT_SKIP_TIMERS` | 空 | 设为 `1` 时 `deploy.sh` 健康检查通过后不自动补跑 `install-timers` |
 | `QQ_AGENT_SRC_DIR` | `$HOME/qq-agent-src` | `deploy` 的源码 checkout 目录（也可用 `--dir=`） |
 | ~~`QQ_AGENT_ROOT_DIR`~~ | — | 已废弃：该环境变量**不生效**（代码从不读取）；`deploy` 的部署根目录请用 `--root-dir=` 参数，或直接用 `QQ_AGENT_DIR` |
 | `QQ_AGENT_MODEL_API_KEY` / `QQ_AGENT_MODEL_KEY_FILE` | 无（必填其一） | 模型凭据（文件优先级低于环境变量） |

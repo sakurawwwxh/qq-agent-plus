@@ -95,7 +95,7 @@ export function pluginDataDir(dataDir, pluginId) {
 export function createCapabilities({
   pluginId, dataDir, getSettings = () => ({}), log = () => {}, now = () => Date.now(),
   getSender = () => null, manifest = null, limits = {},
-  approveAll = false, httpMock = null
+  approveAll = false, httpMock = null, recordUsage = null, getWriteGrant = () => null
 } = {}) {
   // 注入点先落到本地常量：`node src/ops.js scan --strict`（CI 门禁）只认 const/let 声明与
   // KNOWN_IGNORE 里的名字，**直接调用解构参数的默认值会被判成"未定义调用"**
@@ -107,6 +107,8 @@ export function createCapabilities({
   // plugin-dev 的两个开发开关：只在这个脚本里注入，宿主生产路径永远不传。
   const devApproveAll = approveAll === true;
   const devHttpMock = typeof httpMock === 'function' ? httpMock : null;
+  const usageRecorder = typeof recordUsage === 'function' ? recordUsage : null;
+  const writeGrantOf = typeof getWriteGrant === 'function' ? getWriteGrant : () => null;
   const dir = pluginDataDir(dataDir, pluginId);
   const storageFile = path.join(dir, 'storage.json');
   const mediaDir = path.join(dir, 'media');
@@ -304,6 +306,15 @@ export function createCapabilities({
       }
       const verb = String(method || 'GET').toUpperCase();
       if (!['GET', 'POST'].includes(verb)) throw fail('E_ARGS', 'method 只允许 GET / POST');
+      // POST 只能由宿主已准入的写工具在调用期间发起：没有在途写调用时，定时任务/回调
+      // 不能绕过工具审批与配额直接写。已安装插件代码仍是受信代码，这不是进程级沙箱。
+      // plugin-dev 的 approveAll 是显式开发开关。
+      if (verb !== 'GET' && !devApproveAll) {
+        const grant = writeGrantOf();
+        if (!grant || Number(grant.expiresAt) < Date.now()) {
+          throw fail('E_APPROVAL', '写请求只能由已批准的写工具在调用期间发起（声明 action 并通过宿主审批）');
+        }
+      }
       const cleanHeaders = {};
       if (headers !== undefined && headers !== null) {
         if (typeof headers !== 'object' || Array.isArray(headers)) throw fail('E_ARGS', 'headers 必须是对象');
@@ -436,7 +447,8 @@ export function createCapabilities({
     [CAP_METHODS.mediaProbe]: async ({ file } = {}) => {
       const target = mediaFile(file);
       const result = await runTool('ffprobe', [
-        '-v', 'error', '-show_entries', 'format=duration,size,format_name', '-of', 'json', target
+        '-v', 'error', '-show_entries', 'format=duration,size,format_name', '-of', 'json',
+        '-protocol_whitelist', 'file', target
       ], 15000);
       let info = {};
       try { info = JSON.parse(result.stdout || '{}')?.format || {}; } catch { /* 下面统一报错 */ }
@@ -454,7 +466,9 @@ export function createCapabilities({
       const outPath = path.join(mediaDir, fileName);
       // 参数固定、不过 shell：插件没法借文件名注入命令
       await runTool('ffmpeg', [
-        '-y', '-i', videoPath, '-i', audioPath, '-c', 'copy', '-movflags', '+faststart', outPath
+        '-y', '-protocol_whitelist', 'file', '-i', videoPath,
+        '-protocol_whitelist', 'file', '-i', audioPath,
+        '-c', 'copy', '-movflags', '+faststart', outPath
       ], 120000);
       // 先剪枝再核配额：如果删掉旧媒体后正好回到上限内，这次写入应当成功。
       pruneMedia();
@@ -474,7 +488,7 @@ export function createCapabilities({
         const name = `${safePrefix}_${index}.jpg`;
         try {
           await runTool('ffmpeg', [
-            '-y', '-ss', (atMs / 1000).toFixed(3), '-i', source,
+            '-y', '-ss', (atMs / 1000).toFixed(3), '-protocol_whitelist', 'file', '-i', source,
             '-frames:v', '1', '-q:v', '3', path.join(mediaDir, name)
           ], 60_000);
         } catch (error) {
@@ -512,9 +526,11 @@ export function createCapabilities({
           ]
         }],
         maxTokens: 500,
-        purpose: 'media-describe'
+        purpose: 'media-describe',
+        feature: 'plugin-media'
       });
-      const text = String(response?.choices?.[0]?.message?.content ?? '').trim();
+      try { usageRecorder?.(response, response?.model || ''); } catch { /* 记账失败不影响描述 */ }
+      const text = String(response?.message?.content ?? '').trim();
       if (!text) throw fail('E_VISION', '视觉模型没有返回描述');
       return { description: text.slice(0, 2000) };
     },

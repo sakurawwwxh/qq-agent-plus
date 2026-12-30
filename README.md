@@ -448,8 +448,8 @@ node src/ops.js audit --dir=/mnt/data/qq-agent     # 查看 "OneBot: connected=f
 journalctl --user -u qq-agent-linux -n 80 | grep -i onebot
 ```
 
-> `ops.js` 直连协议端时默认使用 `3390` 端口；未修改过端口（安装脚本默认 `3000`）时，需设置
-> `QQ_AGENT_ONEBOT_HTTP_PORT=3000`，否则该行会误报不可达。
+> `ops.js` 直连协议端时默认使用 `3000` 端口，与安装脚本一致；改过端口时设置
+> `QQ_AGENT_ONEBOT_HTTP_PORT=<端口>`。
 
 按 error 内容对应处理：
 

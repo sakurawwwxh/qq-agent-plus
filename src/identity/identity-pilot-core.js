@@ -1034,6 +1034,7 @@ export class IdentityPilotManager {
         toolChoice: 'auto',
         temperature: 0.2,
         purpose: 'judge',   // 好友申请评估 = 判断类任务
+        feature: 'identity-pilot',
         maxTokens: 2048,
         signal: controller.signal
       }, 0);

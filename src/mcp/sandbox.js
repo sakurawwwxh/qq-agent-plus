@@ -21,7 +21,7 @@ const MODES = new Set(['off', 'auto', 'required']);
 // 只做黑名单也要把短参数和容易漏的口子全列上：`-v/:/host`（无空格挂载）、
 // 组合短参数 `-itv`（pflag 会拆成 -i -t -v）、`--volumes-from`、
 // `--security-opt`（可关 seccomp/apparmor）、`-p` 发布端口，以及会覆盖宿主硬化参数的 flag。
-const DOCKER_UNSAFE_RE = /^(?:--privileged|--volume(?:=|$)|--mount(?:=|$)|--device(?:=|$)|--cap-add(?:=|$)|--cap-drop(?:=|$)|--pid(?:=|$)|--ipc(?:=|$)|--userns(?:=|$)|--uts(?:=|$)|--cgroupns(?:=|$)|--security-opt(?:=|$)|--volumes-from(?:=|$)|--entrypoint(?:=|$)|--runtime(?:=|$)|--network(?:=|$)|--net(?:=|$)|--publish(?:=|$)|--expose(?:=|$)|--read-only(?:=|$)|--pids-limit(?:=|$)|--memory(?:=|$)|--memory-swap(?:=|$)|--tmpfs(?:=|$)|--cidfile(?:=|$)|-[^-]*[vp].*)/i;
+const DOCKER_UNSAFE_RE = /^(?:--privileged|--volume(?:=|$)|--mount(?:=|$)|--device(?:-[a-z-]+)?(?:=|$)|--cap-add(?:=|$)|--cap-drop(?:=|$)|--pid(?:=|$)|--ipc(?:=|$)|--userns(?:=|$)|--uts(?:=|$)|--cgroupns(?:=|$)|--security-opt(?:=|$)|--volumes-from(?:=|$)|--entrypoint(?:=|$)|--runtime(?:=|$)|--network(?:=|$)|--net(?:=|$)|--publish(?:=|$)|--expose(?:=|$)|--read-only(?:=|$)|--pids-limit(?:=|$)|--memory(?:=|$)|--memory-swap(?:=|$)|--tmpfs(?:=|$)|--cidfile(?:=|$)|--env-file(?:=|$)|--label-file(?:=|$)|--user(?:=|$)|--add-host(?:=|$)|--sysctl(?:=|$)|--gpus(?:=|$)|--group-add(?:=|$)|--ulimit(?:=|$)|-[^-]*[vpu].*)/i;
 const DOCKER_IMAGE_RE = /^[a-zA-Z0-9][\w./:@-]*$/;
 
 function baseName(command) {

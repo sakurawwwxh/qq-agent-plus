@@ -11,8 +11,25 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { assertTimeAllowed, watchTimeWindow } from '../core/time-gate.js';
 import { readJsonBounded, readTextBounded } from '../core/http-body.js';
 import { createLogger } from '../core/logger.js';
+import { budgetStatus, readTodayUsage } from '../core/budget.js';
 
 const log = createLogger('llm');
+
+/**
+ * 后台任务（有 feature 标签）在日预算超限后不再发起新调用：群日报/早报/说说/空间互动/
+ * 表情判断/记忆提炼都没有会话回合兜底，不拦就会在 block 模式下继续花钱。
+ * 主聊天不带 feature，仍由 orchestrator 按 block/degrade 策略处理。
+ */
+function assertBackgroundBudget(feature) {
+  if (!feature) return;
+  const cfg = getConfig();
+  if (cfg?.api?.budget?.enabled !== true) return;
+  const status = budgetStatus(cfg, readTodayUsage());
+  if (!status.exceeded) return;
+  const error = new Error(`今日预算已用完（估算 ¥${status.spentYuan.toFixed(2)} / ¥${status.limitYuan}），后台任务 ${feature} 暂停`);
+  error.code = 'BUDGET_EXCEEDED';
+  throw error;
+}
 
 // 聊天响应可能是长文，给宽松但有限的上限：8 MiB 已远超正常回答，
 // 又能拦住畸形上游一口气吐几百 MB 把常驻进程读爆。
@@ -343,6 +360,7 @@ function pickFallback(args) {
  * 自动改用 config.api.fallback 里配置的备用模型再试一次（只切一次，不递归）。
  */
 export async function chatCompletionWithRetry(args, retries = 2) {
+  assertBackgroundBudget(args.feature);
   llmRuntimeStats.requests += 1;
   let response = null;
   let primaryError = null;
@@ -431,6 +449,7 @@ export async function chatCompletion({
   feature = '',
   configSnapshot = null
 }) {
+  assertBackgroundBudget(feature);
   assertTimeAllowed();
   llmRuntimeStats.attempts += 1;
   // 直接调用 chatCompletion 的后台任务（群日报/早报/记忆提炼）也支持独立模型。

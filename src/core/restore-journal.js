@@ -82,19 +82,54 @@ export function recoverRestoreJournal({ dataDir, lockDir, key }) {
     return { recovered: false, action: '', error: 'restore journal 路径不合法' };
   }
 
+  const phase = String(journal?.phase || '');
+  // 回滚进行中：target 还在说明 target→failed 还没发生（target 是新数据、pre 是旧数据），
+  // 不能走下面的 kept-target 直接清掉 journal；先把 target 隔离再换回 pre。
+  if (phase === 'rolling-back') {
+    const failedRaw = String(journal?.failed || '') || `${expected}.restore-failed-${String(journal?.stamp || 'recovery')}`;
+    const failed = canonicalForCompare(failedRaw);
+    if (!valid(failed, '.restore-failed-')) {
+      return { recovered: false, action: '', error: 'restore journal 的 failed 路径不合法' };
+    }
+    if (fs.existsSync(target) && fs.existsSync(pre)) {
+      let dest = failed;
+      for (let n = 1; fs.existsSync(dest); n += 1) dest = `${failed}.${n}`;
+      fs.renameSync(target, dest);
+      fs.renameSync(pre, target);
+      clearRestoreJournal(lockDir, key);
+      return { recovered: true, action: 'rolled-back-previous' };
+    }
+    if (!fs.existsSync(target) && fs.existsSync(pre)) {
+      fs.renameSync(pre, target);
+      clearRestoreJournal(lockDir, key);
+      return { recovered: true, action: 'restored-previous' };
+    }
+    if (fs.existsSync(target)) {
+      clearRestoreJournal(lockDir, key);
+      return { recovered: true, action: 'kept-target' };
+    }
+    return { recovered: false, action: '', error: 'restore journal 回滚中，但 target/pre 都不存在' };
+  }
   // 目标还在：要么还没开始换目录，要么新目录已经换好；staging 只是残留。
   if (fs.existsSync(target)) {
     try { fs.rmSync(staging, { recursive: true, force: true }); } catch { /* 忽略 */ }
     clearRestoreJournal(lockDir, key);
     return { recovered: true, action: 'kept-target' };
   }
-  // 只有 swapping 阶段才代表 staging 已完整复制并校验过；copying 的暂存区可能只有半套，
+  // 只有 swapping 阶段才代表 staging 已完整复制并校验过；copying/aborting 的暂存区可能只有半套，
   // 绝不能把它提升为正式数据，否则一次中断恢复就会启用半套目录。
-  if (String(journal?.phase || '') !== 'swapping') {
+  if (phase !== 'swapping') {
     if (fs.existsSync(pre)) {
       fs.renameSync(pre, target);
       clearRestoreJournal(lockDir, key);
       return { recovered: true, action: 'restored-previous' };
+    }
+    // 首次恢复（本来就没有旧数据）在 copying/aborting 时中断：没有数据可保护，
+    // 丢掉半套 staging 并清 journal，否则启动和重试都会被永久挡住。
+    if (journal?.hadPrevious === false) {
+      try { fs.rmSync(staging, { recursive: true, force: true }); } catch { /* 忽略 */ }
+      clearRestoreJournal(lockDir, key);
+      return { recovered: true, action: 'discarded-partial-first-restore' };
     }
     return {
       recovered: false,

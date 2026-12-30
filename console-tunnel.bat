@@ -22,6 +22,7 @@ rem  等价工具（本机已装 Node 时）：node src/ops.js console --open
 rem ===========================================================================
 
 set "CFG=%~dp0.console-tunnel.cfg"
+del "%TEMP%\qq-console-*.url" >nul 2>&1
 if "%QQ_AGENT_STACK_DIR%"=="" (set "STACK_DIR=/mnt/data/qq-agent") else (set "STACK_DIR=%QQ_AGENT_STACK_DIR%")
 set "SSHOPTS=-o"BatchMode=yes" -o"ServerAliveInterval=30" -o"ServerAliveCountMax=3" -o"ConnectTimeout=15" -o"ExitOnForwardFailure=yes""
 set "SSH_READ=-o"BatchMode=yes" -o"ConnectTimeout=10""
@@ -44,9 +45,17 @@ if "%SRV%"=="" (
   set /p "SRV=服务器: "
 )
 if "%SRV%"=="" goto nohost
+rem 这些值会进 ssh 参数和远端 shell：先做白名单校验，挡住 - 开头/空白/命令分隔符。
+set "VALIDATE_SRV=!SRV!"
+set "VALIDATE_STACK=!STACK_DIR!"
+set "VALIDATE_PORTS=!CONSOLE_PORT! !WEBUI_PORT! !VNC_PORT!"
+powershell -NoProfile -Command "$bad=$false; if ($env:VALIDATE_SRV -notmatch '^[A-Za-z0-9._@:\[\]-]+$') { $bad=$true }; if ($env:VALIDATE_STACK -notmatch '^[A-Za-z0-9._/:-]+$') { $bad=$true }; foreach ($p in ($env:VALIDATE_PORTS -split ' ')) { $n=0; if (-not [int]::TryParse($p, [ref]$n) -or $n -lt 1 -or $n -gt 65535) { $bad=$true } }; if ($bad) { exit 1 }" >nul 2>&1
+if errorlevel 1 goto badconfig
+if "!SRV:~0,1!"=="-" goto badconfig
 echo %SRV%>"%CFG%"
 
 rem ── 认证方式：优先密钥；没有密钥就退回普通 SSH，让用户输密码 ─────────────
+where ssh >nul 2>&1 || goto nossh
 ssh %SSH_READ% %SRV% "exit 0" >nul 2>&1
 if errorlevel 1 (
   set "SSH_READ=-o"ConnectTimeout=10""
@@ -56,18 +65,16 @@ if errorlevel 1 (
 
 rem ── 从服务器读取控制台 Token，用于打开浏览器时免登录 ─────────────────────
 set "TOKEN="
-set "REMOTE_CMD=for f in %STACK_DIR%/data/console-access.txt /data/qq-agent/data/console-access.txt; do if [ -f $f ]; then awk '/^Token/{print $2; exit}' $f; break; fi; done"
-rem 注意：ssh 的 -o 选项必须用「贴紧」写法（-o"K=V"），带空格的写法在 for /f 里会被拆坏。
-rem 令牌可能含 !，这一段必须关掉 delayed expansion；用临时文件把值带回外层作用域。
+set "REMOTE_CMD=for f in %STACK_DIR%/data/console-access.txt /data/qq-agent/data/console-access.txt; do if [ -f $f ]; then v=$(awk '/^URL:/{sub(/^.*#token=/,""); print; exit}' $f); [ -n "$v" ] || v=$(awk '/^Token/{print $2; exit}' $f); echo "$v"; break; fi; done"
+rem 令牌可能含 !/&/|，关闭 delayed expansion 并用重定向直接落文件；
+rem 不要再走 for /f + echo（远端输出里的命令分隔符会被本地 cmd 重新解释）。
 set "TOKEN_FILE=%TEMP%\qq-agent-token-%RANDOM%-%RANDOM%.txt"
 setlocal disabledelayedexpansion
-for /f "usebackq delims=" %%t in (`ssh %SSH_READ% %SRV% "%REMOTE_CMD%"`) do >>"%TOKEN_FILE%" echo %%t
+ssh %SSH_READ% %SRV% "%REMOTE_CMD%" >"%TOKEN_FILE%" 2>nul
 endlocal
 if exist "%TOKEN_FILE%" set /p TOKEN=<"%TOKEN_FILE%"
 del "%TOKEN_FILE%" >nul 2>&1
-if "%TOKEN%"=="" (set "URL=http://127.0.0.1:%CONSOLE_PORT%/") else (set "URL=http://127.0.0.1:%CONSOLE_PORT%/#token=%TOKEN%")
-
-where ssh >nul 2>&1 || goto nossh
+if not defined TOKEN (set "URL=http://127.0.0.1:%CONSOLE_PORT%/") else (set "URL=http://127.0.0.1:%CONSOLE_PORT%/#token=!TOKEN!")
 
 echo ============================================================
 echo   QQ Agent 控制台（SSH 隧道到 %SRV%）
@@ -94,7 +101,7 @@ if defined GOT_CRED echo    （SnowLuma 登录账号固定 admin，只用密码�
 endlocal
 echo.
 echo 关闭本窗口 = 断开隧道；服务器上的机器人照常运行。
-if "%TOKEN%"=="" (
+if not defined TOKEN (
   echo.
   echo 没自动读到控制台令牌，打开控制台后手动登录即可。令牌取法：
   echo   ssh %SRV% "cat /data/qq-agent/data/console-access.txt"
@@ -131,12 +138,13 @@ if "%MODE%"=="test" (
   exit /b 0
 )
 echo 隧道就绪（用了 %tries% 秒），正在打开控制台...
-start "" "%URL%"
+call :openbrowser
 echo.
 echo 控制台已打开。若浏览器没弹出，把下面这行整条粘进地址栏：
-echo   %URL%
+echo   !URL!
 echo.
 pause >nul
+del "%OPEN_FILE%" >nul 2>&1
 exit /b 0
 
 :nocurl
@@ -147,11 +155,37 @@ if "%MODE%"=="test" (
   exit /b 1
 )
 %SystemRoot%\System32\timeout.exe /t 8 >nul
-start "" "%URL%"
+call :openbrowser
 echo 控制台已打开。若浏览器没弹出，把下面这行整条粘进地址栏：
-echo   %URL%
+echo   !URL!
 pause >nul
+del "%OPEN_FILE%" >nul 2>&1
 exit /b 0
+
+:openbrowser
+if not defined TOKEN (
+  start "" "!URL!"
+  exit /b 0
+)
+rem 带令牌的地址不直接放进 start 的进程参数（本机其他用户 ps 可见）：
+rem 写一个临时 .url 让浏览器自己跳转；PowerShell 不可用时退回原行为。
+set "OPEN_FILE=%TEMP%\qq-console-%RANDOM%-%RANDOM%.url"
+set "QQ_OPEN_URL=!URL!"
+setlocal disabledelayedexpansion
+set "QQ_OPEN_FILE=%OPEN_FILE%"
+powershell -NoProfile -Command "$p=$env:QQ_OPEN_FILE; [IO.File]::WriteAllLines($p, @('[InternetShortcut]', ('URL=' + $env:QQ_OPEN_URL)), (New-Object Text.UTF8Encoding $false))" >nul 2>&1
+endlocal
+if exist "%OPEN_FILE%" (
+  start "" "%OPEN_FILE%"
+) else (
+  start "" "!URL!"
+)
+exit /b 0
+
+:badconfig
+echo 服务器地址 / 远端部署目录 / 端口格式不合法，已中止。
+echo   地址只允许字母数字 . _ @ : [ ] -；目录只允许字母数字 . _ / : -；端口 1-65535。
+exit /b 1
 
 :stalled
 echo.

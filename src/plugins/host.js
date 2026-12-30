@@ -55,7 +55,7 @@ export class PluginHost {
     spawn = spawnChild, spawnSyncImpl = spawnSync, nodePath = process.execPath,
     timeouts = {}, capabilities = null, now = () => Date.now(), requireIsolation = true,
     networkIsolation = true, requireNetworkIsolation = false, limits = {},
-    approveAll = false, httpMock = null, startGate = null
+    approveAll = false, httpMock = null, startGate = null, recordUsage = null
   } = {}) {
     this.manifest = manifest;
     this.id = manifest.id;
@@ -91,7 +91,8 @@ export class PluginHost {
     this.caps = capabilities ?? createCapabilities({
       pluginId: this.id, dataDir, getSettings, log, now, manifest,
       limits: this.limits,
-      approveAll, httpMock,
+      approveAll, httpMock, recordUsage,
+      getWriteGrant: () => this.activeWriteGrant(),
       getSender      // send 能力用：插件发言必须走机器人自己那条队列（守卫全在里面）
     });
 
@@ -108,6 +109,9 @@ export class PluginHost {
     this.stopping = false;
     this.rawLines = [];
     this.stats = { calls: 0, timeouts: 0, denied: 0, protocolErrors: 0, crashes: 0 };
+    // 已准入的写工具调用期间，才允许插件发非只读 HTTP；registry 在 callTool 前后设置/清除。
+    // 用 opId 做 key：并发调用各自清自己的 grant，不能把另一条仍在跑的调用清掉。
+    this.writeGrants = new Map();
     this.decoder = createLineDecoder({
       onMessage: (message) => this.#onMessage(message),
       onParseError: (text) => {
@@ -323,6 +327,19 @@ export class PluginHost {
     this.callWindow.push(this.now());
   }
 
+  /** 这次能力调用会不会在宿主之外留下副作用（发送 / 非只读 HTTP）。 */
+  #countExternalWrite(method, params = {}) {
+    const name = String(method || '');
+    if (name === 'cap.send.text' || name === 'cap.send.file') return true;
+    if (name === 'cap.http.request') {
+      const verb = String(params?.method || 'GET').toUpperCase();
+      if (['GET', 'HEAD', 'OPTIONS'].includes(verb)) return false;
+      // 没有准入 grant 时 capabilities 会直接拒绝，不能把它算成"已经发出去"。
+      return Boolean(this.activeWriteGrant());
+    }
+    return false;
+  }
+
   /**
    * 能力调用闸门（插件→宿主方向）：并发上限对所有能力生效，媒体类再加"同时 1 个"。
    * 媒体/HTTP/日志是内存与磁盘的主要放大器（80MB 下载、整包进内存、无限刷日志），
@@ -337,12 +354,13 @@ export class PluginHost {
       this.stats.busy = (this.stats.busy || 0) + 1;
       throw Object.assign(new Error(`插件 ${this.id} 能力调用并发已满（上限 ${maxConcurrency} 个），请稍后重试`), { code: 'E_BUSY' });
     }
-    const media = /^media\./.test(method);
+    const requirement = CAP_REQUIREMENT[method] || '';
+    const media = requirement === 'media';
     if (media && this.mediaInFlight >= 1) {
       this.stats.busy = (this.stats.busy || 0) + 1;
       throw Object.assign(new Error(`插件 ${this.id} 已有媒体任务在跑，请稍后重试`), { code: 'E_BUSY' });
     }
-    const heavy = media || /^http\./.test(method) || /^log\./.test(method);
+    const heavy = media || requirement === 'http' || requirement === 'log';
     const limit = Number(this.limits.callsPerMinute) || 0;
     if (limit > 0) {
       const cap = heavy ? limit : limit * 6;
@@ -354,6 +372,27 @@ export class PluginHost {
       }
       this[key].push(now);
     }
+  }
+
+  /** registry 在已准入的写工具调用前后设置/清除；capabilities 用它校验 POST。 */
+  setWriteGrant(grant) {
+    if (!grant?.opId) return null;
+    this.writeGrants.set(String(grant.opId), grant);
+    return String(grant.opId);
+  }
+
+  clearWriteGrant(opId) {
+    if (opId) this.writeGrants.delete(String(opId));
+    else this.writeGrants.clear();
+  }
+
+  activeWriteGrant() {
+    const now = this.now();
+    for (const [id, grant] of this.writeGrants) {
+      if (!(Number(grant?.expiresAt) > now)) this.writeGrants.delete(id);
+      else return grant;
+    }
+    return null;
   }
 
   /** 主动采样一次 RSS（注册表做"全部插件总内存"预算时用；非 Linux 返回插件自报值）。 */
@@ -665,7 +704,11 @@ export class PluginHost {
       reply(rpcError(id, error?.code || 'E_CAP', error?.message ?? String(error)));
       return;
     }
-    const media = /^media\./.test(method);
+    // 外写一旦发起，插件随后自报 ok:false/skipped 也不能自动退批准与配额。
+    if (this.#countExternalWrite(method, params)) {
+      this.stats.externalWrites = (this.stats.externalWrites || 0) + 1;
+    }
+    const media = CAP_REQUIREMENT[method] === 'media';
     this.capInFlight += 1;
     if (media) this.mediaInFlight += 1;
     try {

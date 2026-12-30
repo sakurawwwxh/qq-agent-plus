@@ -4042,7 +4042,9 @@ export class Orchestrator {
       temperature: 0.2,
       purpose: 'judge',
       signal,
-      overrides: { baseUrl: p.baseURL, apiKey: p.apiKey, model: mem.model, timeoutMs: 180000 }
+      feature: 'memory-consolidation',
+      // 专用模型可能换了一家：主渠道的额外参数/思考映射不能跟过去。
+      overrides: { baseUrl: p.baseURL, apiKey: p.apiKey, model: mem.model, timeoutMs: 180000, extraBody: {}, thinkingParams: {} }
     });
     this.#recordExternalUsage(response, mem.model);
     return response;

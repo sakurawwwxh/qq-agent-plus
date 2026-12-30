@@ -14,7 +14,7 @@ process.env.QQ_AGENT_DATA_DIR = root;
 process.env.QQ_AGENT_SKIP_INDEX_WARM = '1';
 process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* 忽略 */ } });
 
-const { acquireInstanceLock, acquireDataDirTransitionLock, dataDirLockKey } = await import('../src/core/instance-lock.js');
+const { acquireInstanceLock, acquireDataDirTransitionLock, dataDirLockKey, dataDirLockDir } = await import('../src/core/instance-lock.js');
 const lockModuleUrl = pathToFileURL(path.resolve('src/core/instance-lock.js')).href;
 
 /** 从**另一个进程**尝试拿锁；返回 { code, out }。 */
@@ -530,6 +530,26 @@ fs.writeFileSync(path.join(process.env.LOCK_OUT, path.basename(process.argv[1]) 
   assert.notEqual(lockDirs[0], lockDirs[1], '两个测试文件不能共用同一把锁目录');
   assert.notEqual(lockDirs[0], path.join(work, 'locks'), '不能落回共享的 <TMPDIR>/locks');
   for (const dir of lockDirs) assert.match(dir, /qq-test-locks-/);
+});
+
+test('软链数据目录在目标暂时不存在时仍定位到真实父目录的 locks', { skip: process.platform !== 'linux' }, () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-lock-symlink-'));
+  const real = path.join(base, 'real-data');
+  const link = path.join(base, 'data-link');
+  fs.mkdirSync(real, { recursive: true });
+  fs.symlinkSync(real, link, 'dir');
+  const before = process.env.QQ_AGENT_LOCK_DIR;
+  delete process.env.QQ_AGENT_LOCK_DIR;
+  try {
+    assert.equal(dataDirLockDir(link), path.join(path.dirname(real), 'locks'));
+    // restore 的 rename 窗口里软链会暂时悬空，锁目录不能跟着漂到软链所在目录。
+    fs.rmSync(real, { recursive: true, force: true });
+    assert.equal(dataDirLockDir(link), path.join(path.dirname(real), 'locks'));
+  } finally {
+    if (before === undefined) delete process.env.QQ_AGENT_LOCK_DIR;
+    else process.env.QQ_AGENT_LOCK_DIR = before;
+    fs.rmSync(base, { recursive: true, force: true });
+  }
 });
 
 test('空 .instance-id 超过宽限期会重建，不把服务永久锁死', () => {

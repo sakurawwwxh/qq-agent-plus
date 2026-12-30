@@ -217,7 +217,12 @@ import { esc } from './core/dom.js';
       });
       clearInterval(refreshTimer);
       refreshTimer = setInterval(() => {
-        if (document.body.contains(row)) readState(row).catch(() => {});
+        if (!document.body.contains(row)) {
+          clearInterval(refreshTimer);
+          refreshTimer = null;
+          return;
+        }
+        readState(row).catch(() => {});
       }, 15000);
     } catch {
       // 实验增强失败不能影响设置页主体。

@@ -16,7 +16,7 @@ const SCRIPT_RE = /\.(?:mjs|cjs|js)$/i;
 // Node 的 --allow-* 是累加的：追加在 --allow-fs-read=<目录> 后面的 --allow-fs-read=/
 // 会直接绕过隔离；--require/--loader 等也会在入口脚本前执行代码。args 来自配置，
 // 隔离模式下不允许出现这些参数。
-const UNSAFE_ARG_RE = /^(?:--permission|--experimental-permission|--allow-[a-z-]+|--max-old-space-size|--require|--import|--loader|--experimental-loader|-r|-e|--eval|-p|--print|--openssl-config|--icu-data-dir|--snapshot-blob)(?:=|$)/i;
+const UNSAFE_ARG_RE = /^(?:--permission|--experimental-permission|--allow-[a-z-]+|--max-old-space-size|--require|--import|--loader|--experimental-loader|--env-file(?:-if-exists)?|--inspect(?:-brk|-wait|-port|-publish-uid)?|--cpu-prof(?:-dir|-name)?|--heap-prof(?:-dir|-name)?|--experimental-sea-config|--report-[a-z-]+|--diagnostic-dir|--watch(?:-path)?|-r|-e|--eval|-p|--print|--openssl-config|--icu-data-dir|--snapshot-blob)(?:=|$)/i;
 
 function isInsideOrEqual(parent, child) {
   const p = process.platform === 'win32' ? parent.toLowerCase() : parent;
@@ -66,16 +66,23 @@ export function isNodeCommand(command, nodePath = process.execPath) {
 }
 
 /**
- * 入口脚本所在目录优先；取最后一个脚本参数，避开 `-r preload.js` 里的预加载脚本。
+ * 入口脚本所在目录优先；只取第一个**位置**脚本，跳过 `-r/--require` 等选项的值。
  * 没有入口脚本（-e / 纯 cwd 启动）时才退回 cwd。
  */
 export function mcpReadDir({ args = [], cwd = '' } = {}) {
   const base = String(cwd || '').trim() || process.cwd();
-  const scripts = (Array.isArray(args) ? args : [])
-    .map(String)
-    .filter((arg) => !arg.startsWith('-') && SCRIPT_RE.test(arg));
-  const entry = scripts[scripts.length - 1];
-  return entry ? path.dirname(path.resolve(base, entry)) : path.resolve(base);
+  const list = Array.isArray(args) ? args.map(String) : [];
+  let skipValue = false;
+  for (const arg of list) {
+    if (skipValue) { skipValue = false; continue; }
+    if (/^(?:-r|--require|--loader|--experimental-loader|--import)$/.test(arg)) {
+      skipValue = true;
+      continue;
+    }
+    if (arg.startsWith('-')) continue;
+    if (SCRIPT_RE.test(arg)) return path.dirname(path.resolve(base, arg));
+  }
+  return path.resolve(base);
 }
 
 /**
@@ -95,7 +102,8 @@ export function mcpPermissionSpec({
     return { ok: false, error: '本机 Node 不支持 --permission，MCP 进程无法与宿主隔离' };
   }
   const userArgs = Array.isArray(args) ? args.map(String) : [];
-  const unsafe = userArgs.filter((arg) => UNSAFE_ARG_RE.test(arg));
+  // Node 把长参数里的 _ 和 - 当同一个开关；先归一化，不能只拦 --allow-fs-*。
+  const unsafe = userArgs.filter((arg) => UNSAFE_ARG_RE.test(String(arg).replace(/_/g, '-')));
   if (unsafe.length) {
     return { ok: false, error: `permissionIsolation 不允许在 args 里传权限/加载器参数：${unsafe.join(', ')}` };
   }

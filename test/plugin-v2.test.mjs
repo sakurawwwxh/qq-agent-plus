@@ -200,6 +200,31 @@ test('能力：未声明的动作/配额/域名一律拒绝，媒体文件名不
   await assert.rejects(cap.methods[CAP_METHODS.sendFile]({ chatKey: 'private:1', file: 'x.mp4' }), /只支持群聊/);
 });
 
+test('cap.http.request 的 POST 必须绑定已批准的写工具调用', async () => {
+  let grant = null;
+  const cap = createCapabilities({
+    pluginId: 'http-grant',
+    dataDir,
+    manifest: parse(v2({ id: 'http-grant', httpDomains: ['api.example.com'] })).manifest,
+    getSettings: () => ({}),
+    httpMock: async () => ({ status: 200, body: 'ok' }),
+    getWriteGrant: () => grant
+  });
+  const write = () => cap.methods[CAP_METHODS.httpRequest]({
+    url: 'https://api.example.com/write', method: 'POST', body: 'x'
+  });
+  await assert.rejects(write(), /已批准的写工具/, '定时任务/回调不能绕过工具审批直接写');
+  grant = { expiresAt: Date.now() - 1 };
+  await assert.rejects(write(), /已批准的写工具/, '过期的 grant 也不行');
+  grant = { expiresAt: Date.now() + 60_000 };
+  const ok = await write();
+  assert.equal(ok.status, 200);
+  // GET 不要求 grant（读接口仍可在后台跑）。
+  await assert.doesNotReject(cap.methods[CAP_METHODS.httpRequest]({
+    url: 'https://api.example.com/read', method: 'GET'
+  }));
+});
+
 test('兼容：v1 插件带着 v2 字段（settings 等）仍然能加载，但拿不到 v2 能力', () => {
   const result = parse({
     id: 'legacy-settings',

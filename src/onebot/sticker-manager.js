@@ -49,8 +49,9 @@ import { createQuota } from '../core/quota.js';
 const log = createLogger('sticker');
 
 export class StickerManager {
-  constructor(onebot) {
+  constructor(onebot, { recordUsage = null } = {}) {
     this.onebot = onebot;
+    this.recordUsage = typeof recordUsage === 'function' ? recordUsage : null;
     this.storageError = null;
     try {
       this.entries = loadStickerStore(undefined, { strict: true });
@@ -581,6 +582,7 @@ export class StickerManager {
       toolChoice: { type: 'function', function: { name: 'submit_sticker_pick' } },
       temperature: 0.3,
       purpose: 'judge',   // 收不收这张表情 = 判断类任务
+      feature: 'sticker-vision',
       signal,
       // 思考会先吃掉 80~595 个 token，200 会把它截断到一个字段都收不到
       maxTokens: 600
@@ -634,6 +636,8 @@ export class StickerManager {
           { role: 'assistant', content: String(response?.message?.content || '（无内容）').slice(0, 200) },
           { role: 'user', content: '请用 submit_sticker_pick 工具正式提交你的决定（save: true/false）。' }
         ]);
+      // 每次视觉判断都花钱（包括没提交决定的尝试），逐次记账；记账失败不影响收藏。
+      try { this.recordUsage?.(response, response?.model || ''); } catch { /* 忽略 */ }
       if (String(response?.finishReason || '') === 'content_filter') filtered += 1;
       args = pickArgs(response);
     }

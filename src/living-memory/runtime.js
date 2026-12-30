@@ -463,12 +463,14 @@ export class LivingMemoryRuntime {
     if (!this.applies(memory?.scopeKey)) throw new Error('当前会话不在长期记忆允许范围内');
     const service = this.#service();
     if (!service) throw new Error('长期记忆已停止');
-    return service.upsertMemory({ ...memory, allowSensitive: false }).then((saved) => ({ memory: saved }));
+    // 与 remove/forget/merge 共用串行锁：提炼落库不能在删除/合并的 await 中间插进来。
+    return this.#serializeMemory(() => service.upsertMemory({ ...memory, allowSensitive: false })
+      .then((saved) => ({ memory: saved })));
   }
 
   /** 删除/遗忘前先等在途提炼落库：否则模型返回后会把刚删掉的卡片以新 id 写回。 */
   async #drainCaptures() {
-    while (this.inFlight.size) await Promise.all([...this.inFlight]);
+    while (this.inFlight.size) await Promise.allSettled([...this.inFlight]);
   }
 
   /** 破坏性记忆操作串行化：merge 的 await 期间不能被 remove/forget 插进来。 */

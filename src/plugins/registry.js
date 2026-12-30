@@ -99,7 +99,7 @@ export class PluginRegistry {
   constructor({
     root, dataDir, log = () => {}, getConfig = () => ({}), hostFactory = null, timeouts = {},
     probe = probeIsolation, scheduleIntervalMs = 15000, getIndexRevoked = () => [], getSender = () => null,
-    getConsoleToken = () => null
+    getConsoleToken = () => null, recordUsage = null
   } = {}) {
     this.root = root;
     this.dataDir = dataDir;
@@ -119,6 +119,7 @@ export class PluginRegistry {
     // 发送队列（插件声明 send 能力后由宿主注入）：**必须是机器人自己那条队列** ——
     // 插件发言要与非活跃时间、观察/暂停模式、群白名单、禁言预检、限频、outbox 记账共用同一套守卫。
     this.getSender = typeof getSender === 'function' ? getSender : () => null;
+    this.recordUsage = typeof recordUsage === 'function' ? recordUsage : null;
     this.hosts = new Map();      // id -> PluginHost
     this.discovered = [];        // [{ id, dir, manifest, error }]
     this.opChain = Promise.resolve(); // 起停/重载/安装的串行队列（见 #serialize）
@@ -383,6 +384,7 @@ export class PluginRegistry {
         limits: cfg.limits,
         getSender: () => this.getSender(),
         getSettings: () => this.#config().settings[item.id] ?? {},
+        recordUsage: this.recordUsage,
         // 崩溃重启走 host.start()，不在 registry 的启动路径上：把门禁一并带进去。
         startGate: () => this.#consoleGateError(this.#config())
       });
@@ -845,15 +847,17 @@ export class PluginRegistry {
    * 结果未知（超时、插件进程退出、写后宿主内部异常）**不退还**、记 unknown —— 退还后模型会重试，
    * 而请求可能已经到了对方服务器（评论/弹幕没有幂等键），会造成重复写入（2026-10-24 审查 P2）。
    */
-  #settleWrite(host, tool, gate, payload, { unknown = false } = {}) {
+  #settleWrite(host, tool, gate, payload, { unknown = false, externalWrite = false } = {}) {
     if (!gate?.opId) return;
     const outcome = unknown
       ? 'unknown'
-      : payload?.ok === false
-        ? 'failed'
-        : payload?.skipped
-          ? 'skipped'
-          : payload?.verified === false ? 'unknown' : 'ok';
+      : externalWrite && (payload?.ok === false || payload?.skipped)
+        ? 'unknown'
+        : payload?.ok === false
+          ? 'failed'
+          : payload?.skipped
+            ? 'skipped'
+            : payload?.verified === false ? 'unknown' : 'ok';
     const note = String(
       payload?.note
       || payload?.error
@@ -1136,6 +1140,7 @@ export class PluginRegistry {
       if (gate && gate.proceed !== true) return gate.result;
     }
     let settled = false;
+    let writesBefore = 0;
     try {
       // 每次真正调用都刷新"最近使用"：只在冷启动时记的话，一个持续在用的插件会在
       // "冷启动 + idle 分钟"那一刻被当成空闲停掉（日志还写着"空闲 N 分钟"，其实不是）
@@ -1153,16 +1158,26 @@ export class PluginRegistry {
       }
       // approved：写操作已过宿主三层门，插件不必（也不应）再走自己的 cap.approval.check
       if (gate?.proceed === true) context.approved = { action: gate.action, target: gate.target };
+      writesBefore = Number(host.stats?.externalWrites) || 0;
       // 工具级超时优先（manifest.timeoutMs，v2）：媒体类工具默认 20s 必超时，作者按需声明更长的
-      const result = await ready.callTool(tool.name, args ?? {}, {
-        timeoutMs: Number(tool.timeoutMs) > 0 ? Number(tool.timeoutMs) : PLUGIN_TOOL_TIMEOUT_MS,
-        context
-      });
+      const toolTimeoutMs = Number(tool.timeoutMs) > 0 ? Number(tool.timeoutMs) : PLUGIN_TOOL_TIMEOUT_MS;
+      // 只有已准入的写工具调用期间，插件才允许通过 cap.http.request 发 POST。
+      const writeGrant = gate?.proceed === true
+        ? { opId: gate.opId, action: gate.action, target: gate.target, expiresAt: Date.now() + toolTimeoutMs + 5000 }
+        : null;
+      if (writeGrant) ready.setWriteGrant?.(writeGrant);
+      let result;
+      try {
+        result = await ready.callTool(tool.name, args ?? {}, { timeoutMs: toolTimeoutMs, context });
+      } finally {
+        if (writeGrant) ready.clearWriteGrant?.(writeGrant.opId);
+      }
       const payload = result && typeof result === 'object' ? result : { value: result ?? null };
+      const externalWrite = (Number(host.stats?.externalWrites) || 0) > writesBefore;
       if (gate?.proceed === true) {
         // 先标记已结算：审计落盘失败也不能让外层 catch 把一次**成功**的写当成失败去退款
         settled = true;
-        try { this.#settleWrite(host, tool, gate, payload); } catch (error) {
+        try { this.#settleWrite(host, tool, gate, payload, { externalWrite }); } catch (error) {
           this.log(`写审计落盘失败（${host.id}/${tool.action}）：${error?.message ?? error}`);
         }
       }
@@ -1180,7 +1195,8 @@ export class PluginRegistry {
       const uncertain = ['E_TIMEOUT', 'E_PLUGIN_DOWN', 'E_PIPE', 'E_CLOSED', 'E_WRITE_UNKNOWN'].includes(code);
       if (gate?.proceed === true && !settled) {
         settled = true;
-        try { this.#settleWrite(host, tool, gate, { ok: false, note: message }, { unknown: uncertain }); } catch { /* 审计失败不遮挡原错误 */ }
+        const externalWrite = (Number(host.stats?.externalWrites) || 0) > writesBefore;
+        try { this.#settleWrite(host, tool, gate, { ok: false, note: message }, { unknown: uncertain, externalWrite }); } catch { /* 审计失败不遮挡原错误 */ }
         if (uncertain) {
           return {
             content: JSON.stringify({

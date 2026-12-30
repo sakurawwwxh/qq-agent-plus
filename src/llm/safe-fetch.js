@@ -89,9 +89,27 @@ export function isPrivateIp(ip) {
     if (h.startsWith('fec') || h.startsWith('fed') || h.startsWith('fee') || h.startsWith('fef')) return true;
     if (h.startsWith('2001:db8')) return true;
     if (h.startsWith('2001:2:') || h.startsWith('2001:10:') || h.startsWith('2001:20:')) return true;
-    const sixth4 = h.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4}):/i);
+    // Teredo：整个 2001:0000::/32 保守当作不可访问（地址里嵌了服务器/客户端的 IPv4）。
+    // 2001::1 这种把第二组 0 压缩掉的写法也要算进去。
+    if (h.startsWith('2001::') || h.startsWith('2001:0:') || h.startsWith('2001:0000:')) return true;
+    // NAT64：整个 64:ff9b::/96 都按不可访问处理（含 64:ff9b::1 这种压缩写法）。
+    if (h.startsWith('64:ff9b')) return true;
+    // 非规范全写的 ::1 / ::：8 组全是 0，最后一组 0/1。
+    const words = h.split(':');
+    if (words.length === 8 && words.slice(0, 7).every((word) => /^0+$/.test(word))
+      && /^0*[01]$/.test(words[7])) return true;
+    // 非压缩写法的 IPv4-mapped / IPv4-compatible 也要按内嵌 IPv4 判断。
+    const mapped = h.match(/^(?:0{1,4}:){5}ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i)
+      || h.match(/^(?:0{1,4}:){6}([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+    if (mapped) {
+      const num = (parseInt(mapped[1], 16) << 16) + parseInt(mapped[2], 16);
+      const ipv4 = `${(num >>> 24) & 255}.${(num >>> 16) & 255}.${(num >>> 8) & 255}.${num & 255}`;
+      if (isPrivateIp(ipv4)) return true;
+    }
+    // 6to4 的内嵌 IPv4 在前 32 位；压缩写法 `2002:7f00::1` 也必须能解析。
+    const sixth4 = h.match(/^2002:([0-9a-f]{0,4}):([0-9a-f]{0,4})(?::|$)/i);
     if (sixth4) {
-      const num = (parseInt(sixth4[1], 16) << 16) + parseInt(sixth4[2], 16);
+      const num = (parseInt(sixth4[1], 16) << 16) + (parseInt(sixth4[2] || '0', 16) || 0);
       const ipv4 = `${(num >>> 24) & 255}.${(num >>> 16) & 255}.${(num >>> 8) & 255}.${num & 255}`;
       if (isPrivateIp(ipv4)) return true;
     }

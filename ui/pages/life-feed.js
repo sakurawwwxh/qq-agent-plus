@@ -55,8 +55,16 @@ function candidateMeta(item) {
   return parts.join(' · ');
 }
 
+/** 只允许 http(s) 链接进 href/src；接口/插件给 javascript: 时退回不可点。 */
+function safeHttpUrl(value) {
+  const text = String(value || '').trim();
+  return /^https?:\/\//i.test(text) ? text : '';
+}
+
 function candidateCard(item) {
   const source = String(item.source || '');
+  const url = safeHttpUrl(item.url);
+  const cover = safeHttpUrl(item.cover);
   const badgeClass = source.startsWith('plugin:')
     ? 'feed-badge--plugin'
     : (source === 'rss' ? 'feed-badge--rss' : 'feed-badge--bilibili');
@@ -67,9 +75,9 @@ function candidateCard(item) {
   const score = Number(item.score) || 0;
   return `
       <article class="feed-card" data-lifefeed-row="${esc(item.id)}">
-        <a class="feed-card-cover" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer" tabindex="-1" aria-hidden="true">
-          ${item.cover
-            ? `<img src="${esc(item.cover)}" alt="" loading="lazy" />`
+        <a class="feed-card-cover" href="${url ? esc(url) : '#'}" ${url ? 'target="_blank" rel="noopener noreferrer"' : ''} tabindex="-1" aria-hidden="true">
+          ${cover
+            ? `<img src="${esc(cover)}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
             : '<span class="feed-card-cover-empty">无封面</span>'}
         </a>
         <div class="feed-card-body">
@@ -78,7 +86,7 @@ function candidateCard(item) {
             ${item.offeredAt ? '<span class="feed-badge feed-badge--muted">已领取</span>' : ''}
             ${score > 0 ? `<span class="feed-card-score" title="候选评分">评分 ${score}</span>` : ''}
           </div>
-          <a class="feed-card-title" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">${esc(item.title)}</a>
+          <a class="feed-card-title" href="${url ? esc(url) : '#'}" ${url ? 'target="_blank" rel="noopener noreferrer"' : ''}>${esc(item.title)}</a>
           ${meta ? `<div class="feed-card-meta">${esc(meta)}</div>` : ''}
           ${desc ? `<p class="feed-card-desc">${esc(desc)}</p>` : ''}
           ${tags.length ? `<div class="feed-card-tags">${tags.map((tag) => `<span class="feed-tag">${esc(tag)}</span>`).join('')}</div>` : ''}

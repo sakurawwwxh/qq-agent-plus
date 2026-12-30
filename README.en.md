@@ -506,9 +506,8 @@ node src/ops.js audit --dir=/mnt/data/qq-agent     # the "OneBot: connected=fals
 journalctl --user -u qq-agent-linux -n 80 | grep -i onebot
 ```
 
-> `ops.js` probes the protocol side on port `3390` by default. When the port was not changed (the
-> installer default is `3000`), set `QQ_AGENT_ONEBOT_HTTP_PORT=3000`, otherwise that line reports a
-> false unreachable result.
+> `ops.js` probes the protocol side on port `3000` by default, matching the installer. If you
+> changed the port, set `QQ_AGENT_ONEBOT_HTTP_PORT=<port>`.
 
 Behaviour by error value:
 

@@ -32,7 +32,21 @@ dns.promises.lookup = async (hostname, options) => (
 );
 
 const { DEFAULT_CONFIG, setRuntimeConfig } = await import('../src/core/config.js');
-const { safeFetchBinary, readBounded, safeFetchRequest, validateFetchUrl, assertPublicUrlLiteral } = await import('../src/llm/safe-fetch.js');
+const { safeFetchBinary, readBounded, safeFetchRequest, validateFetchUrl, assertPublicUrlLiteral, isPrivateIp } = await import('../src/llm/safe-fetch.js');
+
+test('IPv6 内嵌 IPv4：压缩 6to4 / NAT64 / Teredo 都按内网处理', () => {
+  assert.equal(isPrivateIp('2002:7f00::1'), true);
+  assert.equal(isPrivateIp('2002:c0a8:0101::1'), true);
+  assert.equal(isPrivateIp('64:ff9b::7f00:1'), true);
+  assert.equal(isPrivateIp('2001:0:4136:e378:8000:63bf:3fff:fdd2'), true);
+  assert.equal(isPrivateIp('2001::1'), true);
+  assert.equal(isPrivateIp('2002::1'), true);
+  assert.equal(isPrivateIp('64:ff9b::1'), true);
+  assert.equal(isPrivateIp('0:0:0:0:0:0:0:1'), true);
+  assert.equal(isPrivateIp('0:0:0:0:0:ffff:7f00:1'), true);
+  assert.equal(isPrivateIp('0:0:0:0:0:0:7f00:1'), true);
+  assert.equal(isPrivateIp('2002:0808:0808::1'), false);
+});
 
 const TLS_DIR = path.join(import.meta.dirname, 'fixtures', 'tls');
 const TLS_CERT = fs.readFileSync(path.join(TLS_DIR, 'localhost-cert.pem'));

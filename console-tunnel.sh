@@ -20,11 +20,14 @@ VNC_PORT="${QQ_AGENT_VNC_PORT:-6081}"
 MODE="run"
 SRV=""
 TUNNEL_PID=""
+REDIRECT_DIR=""
 
 info() { printf '%s\n' "$*"; }
 warn() { printf '！%s\n' "$*" >&2; }
+html_escape() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'; }
 
 cleanup() {
+  [[ -z "$REDIRECT_DIR" ]] || rm -rf "$REDIRECT_DIR"
   if [[ -n "$TUNNEL_PID" ]] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
     kill "$TUNNEL_PID" 2>/dev/null || true
     wait "$TUNNEL_PID" 2>/dev/null || true
@@ -63,7 +66,15 @@ if [[ -z "$SRV" ]]; then
   IFS= read -r SRV
 fi
 [[ -n "$SRV" ]] || { warn '没有服务器地址，已退出。'; exit 1; }
+# 目标地址只作为 ssh 的一个参数传入；仍要挡住以 - 开头的选项注入与空白字符。
+case "$SRV" in
+  -*) warn '服务器地址不能以 - 开头。'; exit 1 ;;
+  *[[:space:]]*) warn '服务器地址不能包含空白字符。'; exit 1 ;;
+esac
 printf '%s\n' "$SRV" >"$CFG"
+for port in "$CONSOLE_PORT" "$WEBUI_PORT" "$VNC_PORT"; do
+  [[ "$port" =~ ^[0-9]+$ ]] && ((port >= 1 && port <= 65535)) || { warn "端口不合法：$port"; exit 1; }
+done
 
 if ! command -v ssh >/dev/null 2>&1; then
   warn '本机缺少 ssh。Windows 可在“设置 → 应用 → 可选功能”添加 OpenSSH 客户端；macOS/Linux 请先安装 openssh-client。'
@@ -73,17 +84,23 @@ fi
 # 优先走密钥（BatchMode）；没有密钥时退回普通 SSH，让用户输一次密码。
 # 远端读取和隧道各一次认证，密码登录可能会提示两次。
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10)
-if ! ssh "${SSH_OPTS[@]}" "$SRV" true >/dev/null 2>&1; then
+if ! ssh "${SSH_OPTS[@]}" -- "$SRV" true >/dev/null 2>&1; then
   SSH_OPTS=(-o ConnectTimeout=10)
 fi
 
 # 读取控制台令牌与 SnowLuma/noVNC 密码。只读，不落盘。
 # 支持自定义部署根目录；legacy /data/qq-agent 仍作为兜底。
 STACK_DIR="${QQ_AGENT_STACK_DIR:-/mnt/data/qq-agent}"
+STACK_DIR_Q="$(printf '%q' "$STACK_DIR")"
 REMOTE_READ="$(cat <<EOF
-STACK_DIR='$STACK_DIR'
+STACK_DIR=$STACK_DIR_Q
 for f in "\$STACK_DIR/data/console-access.txt" /data/qq-agent/data/console-access.txt; do
-  if [ -f "\$f" ]; then awk '/^Token/{print \$2; exit}' "\$f"; break; fi
+  if [ -f "\$f" ]; then
+    v=\$(awk '/^URL:/{sub(/^.*#token=/,""); print; exit}' "\$f")
+    [ -n "\$v" ] || v=\$(awk '/^Token/{print \$2; exit}' "\$f")
+    printf '%s\n' "\$v"
+    break
+  fi
 done
 echo __CREDS__
 for f in "\$STACK_DIR/deployment-access.txt" /data/qq-agent/deployment-access.txt; do
@@ -92,7 +109,7 @@ done
 EOF
 )"
 ERR_FILE="$(mktemp "${TMPDIR:-/tmp}/qq-tunnel-ssh.XXXXXX")"
-REMOTE_OUT="$(ssh "${SSH_OPTS[@]}" "$SRV" "$REMOTE_READ" 2>"$ERR_FILE" || true)"
+REMOTE_OUT="$(ssh "${SSH_OPTS[@]}" -- "$SRV" "$REMOTE_READ" 2>"$ERR_FILE" || true)"
 if [[ -s "$ERR_FILE" ]]; then
   # 密码回退时不能把 stderr 丢掉：首次连接的 host key 提示/认证错误都在这里。
   sed 's/^/[ssh] /' "$ERR_FILE" >&2
@@ -104,6 +121,16 @@ CREDS="$(printf '%s\n' "$REMOTE_OUT" | sed -n '/^__CREDS__$/,$p' | tail -n +2)"
 CONSOLE_URL="http://127.0.0.1:${CONSOLE_PORT}/"
 if [[ -n "$TOKEN" ]]; then
   CONSOLE_URL="${CONSOLE_URL}#token=${TOKEN}"
+fi
+
+# 打开浏览器时不把带令牌的 URL 放进进程参数（本机其他用户 ps 可见）：
+# 有令牌时先打开一个本地跳转页，浏览器自己完成跳转。
+OPEN_URL="$CONSOLE_URL"
+if [[ -n "$TOKEN" ]]; then
+  # mktemp 的模板必须以 X 结尾（macOS/BSD 的硬要求），扩展名放进目录里。
+  REDIRECT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/qq-console.XXXXXX")"
+  printf '<meta http-equiv="refresh" content="0;url=%s">\n' "$(html_escape "$CONSOLE_URL")" >"$REDIRECT_DIR/console.html"
+  OPEN_URL="$REDIRECT_DIR/console.html"
 fi
 
 info '============================================================'
@@ -131,13 +158,14 @@ ssh -N \
   -L "${CONSOLE_PORT}:127.0.0.1:${CONSOLE_PORT}" \
   -L "${WEBUI_PORT}:127.0.0.1:${WEBUI_PORT}" \
   -L "${VNC_PORT}:127.0.0.1:${VNC_PORT}" \
-  "$SRV" &
+  -- "$SRV" &
 TUNNEL_PID=$!
 
 READY=false
 if command -v curl >/dev/null 2>&1; then
   for _ in $(seq 1 45); do
-    if curl -fsS --max-time 2 "$CONSOLE_URL" >/dev/null 2>&1; then READY=true; break; fi
+    # 探测不需要令牌：片段里的 token 不进 curl 的 argv（本机 ps 可见）。
+    if curl -fsS --max-time 2 "${CONSOLE_URL%%#*}" >/dev/null 2>&1; then READY=true; break; fi
     sleep 1
   done
 else
@@ -162,11 +190,11 @@ fi
 info ''
 info '隧道就绪，正在打开控制台...'
 if command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "$CONSOLE_URL" >/dev/null 2>&1 &
+  xdg-open "$OPEN_URL" >/dev/null 2>&1 &
 elif command -v open >/dev/null 2>&1; then
-  open "$CONSOLE_URL" >/dev/null 2>&1 &
+  open "$OPEN_URL" >/dev/null 2>&1 &
 elif command -v wslview >/dev/null 2>&1; then
-  wslview "$CONSOLE_URL" >/dev/null 2>&1 &
+  wslview "$OPEN_URL" >/dev/null 2>&1 &
 else
   info "请把下面这条粘进浏览器：$CONSOLE_URL"
 fi

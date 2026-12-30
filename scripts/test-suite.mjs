@@ -39,9 +39,11 @@ const UNIT_FILES = fs
   .sort()
   .map((f) => path.join('test', f));
 
-// 并发度默认压到 4：几百个测试文件里不少会临时监听端口/启动 app，默认按 CPU 核数
-// 并发时 Windows 上偶发端口抢占（表现为某个文件整体 "test failed"、单独跑却全绿）。
-const TEST_CONCURRENCY = String(Math.max(1, Number(process.env.QQ_AGENT_TEST_CONCURRENCY) || 4));
+// 几百个测试文件里不少会临时监听端口/启动 app。Windows 上并发 4 仍会偶发文件级
+// "test failed"（单独跑全绿，SQLite/端口/文件句柄在负载下互撞）；Windows 默认降到 2，
+// Linux/CI 保持 4。QQ_AGENT_TEST_CONCURRENCY 仍可显式覆盖。
+const DEFAULT_CONCURRENCY = process.platform === 'win32' ? 2 : 4;
+const TEST_CONCURRENCY = String(Math.max(1, Number(process.env.QQ_AGENT_TEST_CONCURRENCY) || DEFAULT_CONCURRENCY));
 
 const SUITES = {
   unit: [[process.execPath, [`--test-concurrency=${TEST_CONCURRENCY}`, '--test', ...UNIT_FILES]]],

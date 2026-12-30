@@ -339,7 +339,7 @@ else
   while IFS= read -r entry; do
     [[ -n "$entry" ]] || continue
     case "$(basename -- "$entry")" in
-      app|data|snowluma|src|backup|deployment-access.txt|deployment-access.txt.tmp|console-access.txt|console-access.txt.tmp|.deploy-all.lock|.deploy-all.lock.takeover)
+      app|data|locks|data.pre-restore-*|data.restore-failed-*|data.restore-staging-*|snowluma|src|backup|deployment-access.txt|deployment-access.txt.tmp|console-access.txt|console-access.txt.tmp|.deploy-all.lock|.deploy-all.lock.takeover)
         ;;
       *)
         die "部署根目录已有未知内容：$entry（请换一个空目录，或先人工确认）"

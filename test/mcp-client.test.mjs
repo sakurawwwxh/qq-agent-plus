@@ -339,7 +339,13 @@ it('permissionIsolation：args 里夹带权限/加载器参数一律拒绝', asy
     '--permission', '--experimental-permission', '--allow-fs-read=/', '--allow-fs-write=/tmp',
     '--allow-child-process', '--max-old-space-size=64', '--require', '-r', '--import=x',
     '--loader', '--experimental-loader=x', '-e', '--eval=1', '-p', '--print=x',
-    '--openssl-config=/tmp/x.cnf', '--icu-data-dir=/tmp', '--snapshot-blob=/tmp/x.blob'
+    '--openssl-config=/tmp/x.cnf', '--icu-data-dir=/tmp', '--snapshot-blob=/tmp/x.blob',
+    '--env-file=/tmp/x.env', '--env-file-if-exists=/tmp/x.env', '--inspect=127.0.0.1:9229',
+    '--inspect-brk', '--report-dir=/tmp', '--report-on-signal', '--diagnostic-dir=/tmp',
+    '--watch', '--watch-path=/tmp', '--inspect-port=9229', '--inspect-publish-uid=http',
+    '--cpu-prof', '--cpu-prof-dir=/tmp', '--heap-prof-dir=/tmp', '--experimental-sea-config=/tmp/sea.json',
+    // Node 把长参数里的下划线和连字符视为同一个开关，必须一起拦。
+    '--allow_fs_read=/', '--env_file=/tmp/x.env', '--inspect_brk'
   ]) {
     const spec = mcpPermissionSpec({ command: process.execPath, args: [flag, server] });
     assert.equal(spec.ok, false, `${flag} 必须被拒绝，否则白名单可被追加参数绕过`);
@@ -347,15 +353,19 @@ it('permissionIsolation：args 里夹带权限/加载器参数一律拒绝', asy
   }
 });
 
-it('permissionIsolation：读取目录取最后一个入口脚本，避开 -r 预加载脚本', async () => {
+it('permissionIsolation：读取目录取第一个位置入口脚本，跳过 -r 等选项的值', async () => {
   const { mcpReadDir } = await import('../src/mcp/isolation.js');
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-mcp-args-'));
   try {
-    const preload = path.join(base, 'preload.js');
+    const preloadDir = path.join(base, 'preload');
+    fs.mkdirSync(preloadDir);
+    const preload = path.join(preloadDir, 'preload.js');
     const server = path.join(base, 'server.mjs');
     fs.writeFileSync(preload, '');
     fs.writeFileSync(server, '');
+    // `-r preload/preload.js server.mjs`：不能把预加载脚本当成入口，否则白名单只剩 preload 目录。
     assert.equal(mcpReadDir({ args: ['-r', preload, server] }), base);
+    assert.equal(mcpReadDir({ args: ['--loader', preload, server] }), base);
     assert.equal(mcpReadDir({ args: [server, '--flag'] }), base);
     assert.equal(mcpReadDir({ args: [], cwd: base }), base);
   } finally {

@@ -36,7 +36,7 @@ import { listSessionFiles, readSessionFile } from './core/session-files.js';
 import { EffectLedger } from './core/effects.js';
 import { reconcileEffectOutbox } from './core/effect-outbox.js';
 import { inspectInstanceLock, acquireDataDirTransitionLock, dataDirLockDir, dataDirLockKey } from './core/instance-lock.js';
-import { swapRestoreDirectory } from './core/restore-swap.js';
+import { swapRestoreDirectory, rollbackRestoreDirectory } from './core/restore-swap.js';
 import { backupKeyFile, loadBackupKey } from './core/backup-key.js';
 import { runTarCreate } from './core/backup-tar.js';
 import { acquireMaintenanceLock, createSignalGuard } from './core/maintenance.js';
@@ -102,19 +102,23 @@ function formatStamp(date = new Date()) {
   const pad = (value, width = 2) => String(value).padStart(width, '0');
   return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
 }
-
+function defaultRootDir() {
+  if (path.basename(REPO_DIR) === 'src' && path.basename(path.resolve(REPO_DIR, '..')) === 'app' && exists(path.join(REPO_DIR, '..', '..', 'data'))) return path.resolve(REPO_DIR, '..', '..');
+  if (['app', 'src'].includes(path.basename(REPO_DIR)) && exists(path.join(REPO_DIR, '..', 'data'))) return path.resolve(REPO_DIR, '..');
+  if (exists(path.join(REPO_DIR, 'data'))) return REPO_DIR; return '/data/qq-agent';
+}
 function config(overrides = {}) {
-  const rootDir = overrides.dir || envStr('QQ_AGENT_DIR', '/data/qq-agent');
+  const rootDir = overrides.dir || envStr('QQ_AGENT_DIR', defaultRootDir());
   return {
     rootDir,
-    appDir: overrides.app || envStr('QQ_AGENT_APP_DIR', path.join(rootDir, 'app')),
+    appDir: overrides.app || envStr('QQ_AGENT_APP_DIR', exists(path.join(rootDir, 'app')) ? path.join(rootDir, 'app') : rootDir),
     dataDir: overrides.data || envStr('QQ_AGENT_DATA_DIR', path.join(rootDir, 'data')),
     backupDir: overrides.backupDir || envStr('QQ_AGENT_BACKUP_DIR', path.join(os.homedir(), 'qq-agent', 'backups')),
     service: overrides.service || envStr('QQ_AGENT_SERVICE', 'qq-agent-linux.service'),
     updateTimer: envStr('QQ_AGENT_UPDATE_TIMER', 'qq-agent-linux-update.timer'),
     guardTimer: envStr('QQ_AGENT_GUARD_TIMER', 'process-guard.timer'),
     consolePort: envStr('QQ_AGENT_CONSOLE_PORT', '3210'),
-    onebotPort: envStr('QQ_AGENT_ONEBOT_HTTP_PORT', '3390'),
+    onebotPort: envStr('QQ_AGENT_ONEBOT_HTTP_PORT', '3000'),
     webuiPort: envStr('QQ_AGENT_WEBUI_PORT', '5099'),
     vncPort: envStr('QQ_AGENT_VNC_PORT', '6081'),
     user: envStr('QQ_AGENT_USER', currentUser()),
@@ -1750,16 +1754,14 @@ async function cmdRestore(args) {
         // Type=simple 的 start 返回 0 不代表进程没在几秒内崩掉：必须看 is-active。
         if (committed && (!start.ok || !active)) {
           ngLine('恢复后服务起不来：正在回滚到恢复前的数据');
-          systemctlUser(['stop', cfg.service], { timeout: 60000 });
-          // 首次恢复到不存在的目录时没有 pre 快照：绝不能把唯一一份已恢复数据改名挪走，
-          // 否则服务会对着空目录启动。保留数据、保持停止，让管理员检查后手动启动。
+          const stopped = systemctlUser(['stop', cfg.service], { timeout: 60000 });
+          // 首次恢复到不存在的目录时没有 pre 快照：绝不能把唯一一份已恢复数据改名挪走。
           if (!hadPrevious || !exists(pre)) {
             ngLine('没有恢复前快照：保留已恢复的数据，服务保持停止；请检查日志后手动启动');
             return 1;
           }
-          // 交接锁已在启动服务前释放；回滚也要重新拿回来，避免另一个启动方
-          // 在 target→failed、pre→target 两次 rename 之间踩进来。
-          let rollbackLock = null;
+          if (!stopped.ok) { ngLine(`停止服务失败（${text(stopped) || '未知错误'}）：拒绝在实例可能仍存活时回滚数据目录`); return 1; }
+          await sleep(1000); let rollbackLock = null;
           try {
             rollbackLock = acquireDataDirTransitionLock(cfg.dataDir, { timeoutMs: 30000 });
           } catch (lockError) {
@@ -1767,11 +1769,12 @@ async function cmdRestore(args) {
             return 1;
           }
           try {
-            const failed = `${targetDir}.restore-failed-${stamp}`;
-            if (exists(targetDir)) fs.renameSync(targetDir, failed);
-            fs.renameSync(pre, targetDir);
+            // 和启动方同序：先拿交接锁，再查实例锁；否则检查完到 rename 之间还能被启动方插入。
+            const liveLock = inspectInstanceLock(cfg.dataDir);
+            if (['live', 'foreign', 'transient'].includes(liveLock.state)) { ngLine(`数据目录仍被实例占用（${liveLock.state}）：拒绝回滚；请先停止实例并确认锁已释放`); return 1; }
+            rollbackRestoreDirectory({ targetDir, pre, failed: `${targetDir}.restore-failed-${stamp}`, lockDir, lockKey, stamp, log: ngLine });
             systemctlUser(['start', cfg.service], { timeout: 60000 });
-            ngLine(`已回滚；恢复失败的数据留在 ${failed}`);
+            ngLine(`已回滚；恢复失败的数据留在 ${targetDir}.restore-failed-${stamp}`);
           } catch (rollbackError) {
             ngLine(`回滚失败：${rollbackError?.message || rollbackError}`);
           } finally {
@@ -1890,7 +1893,7 @@ function outboxSnapshot(dataDir) {
   if (idb) {
     try {
       const columns = idb.prepare('PRAGMA table_info(incidents)').all().map((row) => row.name);
-      const column = ['message', 'msg'].find((name) => columns.includes(name)) || columns[0];
+      const column = ['safe_message', 'message', 'msg'].find((name) => columns.includes(name)) || columns[0];
       if (column) {
         const rows = idb.prepare(`SELECT ${column} AS msg, last_at FROM incidents WHERE ${column} LIKE ? ORDER BY last_at DESC LIMIT 2`).all('%is not defined%');
         result.definedIncidents = rows.map((row) => ({ msg: String(row.msg ?? '').slice(0, 90), at: Number(row.last_at ?? 0) }));
@@ -2559,7 +2562,7 @@ function healthCheckContext(cfgBase, dataDir) {
   // 没有配置＝按默认端口探测
   const cfg = loadConfigJson(dataDir) || {};
   const onebotToken = String(cfg.onebot?.httpAccessToken || cfg.onebot?.accessToken || '');
-  const onebotHttpPort = Number(intEnv('QQ_AGENT_ONEBOT_HTTP_PORT', Number(cfg.onebot?.httpPort) || Number(cfgBase.onebotPort) || 3390));
+  const onebotHttpPort = Number(intEnv('QQ_AGENT_ONEBOT_HTTP_PORT', Number(cfg.onebot?.httpPort) || Number(cfgBase.onebotPort) || 3000));
   // 容器/声明式部署里配置写的是完整 URL（snowluma:3000）；只传端口会去探 127.0.0.1。
   let onebotHttpUrl = String(cfg.onebot?.httpUrl || '').trim();
   if (!onebotHttpUrl) {

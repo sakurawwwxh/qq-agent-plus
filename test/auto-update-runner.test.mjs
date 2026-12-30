@@ -539,7 +539,7 @@ esac
   assert.equal(state.connectivity.revision, revision);
 });
 
-test('runner failure disables future automatic updates by default and preserves a pending notice', (t) => {
+test('runner failure records autoDisabled without cross-process config writes', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-update-failure-'));
   const appDir = path.join(root, 'app');
   const dataDir = path.join(root, 'data');
@@ -572,7 +572,7 @@ test('runner failure disables future automatic updates by default and preserves 
 
   const config = JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8'));
   const state = readAutoUpdateState(dataDir);
-  assert.equal(config.autoUpdate.enabled, false);
+  assert.equal(config.autoUpdate.enabled, true, '配置文件由主进程统一落盘，runner 不再跨进程改写');
   assert.equal(state.status, 'failed');
   assert.equal(state.autoDisabled, true);
   assert.equal(state.notification.pending, true);

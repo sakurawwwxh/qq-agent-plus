@@ -73,14 +73,6 @@ function readObject(file) {
   return parsed;
 }
 
-function writeObject(file, value) {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(temp, file);
-  fs.chmodSync(file, 0o600);
-}
-
 function command(binary, args, {
   cwd = appDir,
   env = process.env,
@@ -298,17 +290,6 @@ function releaseLock() {
       }
     }
   } catch { /* 目录不存在或删不掉都不影响 */ }
-}
-
-function disableAutoUpdate() {
-  const current = readObject(configFile);
-  current.autoUpdate = {
-    ...(current.autoUpdate || {}),
-    enabled: false
-  };
-  writeObject(configFile, current);
-  cfg = current;
-  return current;
 }
 
 async function notifyFailure(currentConfig) {
@@ -1281,9 +1262,8 @@ try {
       if (!currentConfig || !Object.keys(currentConfig).length) currentConfig = readObject(configFile);
     } catch { currentConfig = {}; }
     const failurePolicy = normalizeUpdateNetworkSettings(currentConfig.autoUpdate || {});
-    if (failurePolicy.disableOnFailure) {
-      try { currentConfig = disableAutoUpdate(); } catch { /* state still records autoDisabled */ }
-    }
+    // 不在这里直接改写 config.json：主进程 handlePendingFailure 会按 autoDisabled
+    // 统一落盘；跨进程先改盘会让主进程 updateConfig 撞 CONFIG_CONFLICT，连通知都发不出去。
     writeAutoUpdateState(dataDir, {
       status: 'failed',
       mode,

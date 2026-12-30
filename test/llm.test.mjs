@@ -165,3 +165,38 @@ describe('LLM client', () => {
     assert.match(String(response.message?.content || ''), /high risk/i, '如实返回服务商的拦截文案');
   })
 });
+
+it('日预算超限后：带 feature 的后台调用不再发请求，主聊天仍交给 orchestrator 处理', async (t) => {
+  const { todayKey } = await import('../src/core/util.js');
+  const file = path.join(__dir, 'usage-today.json');
+  const cfg = structuredClone(DEFAULT_CONFIG);
+  cfg.api = {
+    ...(cfg.api || {}),
+    baseUrl: 'https://example.com/v1',
+    apiKey: 'budget-key',
+    model: 'mock',
+    budget: { enabled: true, dailyYuan: 1, onExceed: 'degrade' }
+  };
+  setRuntimeConfig(cfg);
+  fs.writeFileSync(file, JSON.stringify({ dayKey: todayKey(), estimatedYuan: 2, totalTokens: 10 }));
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return Response.json({ choices: [{ message: { content: 'ok' } }], usage: { total_tokens: 1 } });
+  };
+  t.after(() => {
+    globalThis.fetch = original;
+    try { fs.rmSync(file, { force: true }); } catch { /* Windows 句柄 */ }
+    setRuntimeConfig(DEFAULT_CONFIG);
+  });
+
+  await assert.rejects(
+    chatCompletion({ messages: [{ role: 'user', content: 'x' }], feature: 'group-digest' }),
+    /预算已用完/
+  );
+  assert.equal(calls, 0, '后台任务在预算超限后不能继续花钱');
+
+  await chatCompletion({ messages: [{ role: 'user', content: 'x' }] });
+  assert.equal(calls, 1, '主聊天不带 feature，仍由 orchestrator 按 block/degrade 策略决定');
+});

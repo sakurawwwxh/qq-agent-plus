@@ -1493,6 +1493,8 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           // 数字校验要在扣额度**之前**：以前放在 tryConsume 之后，模型传个名字就会
           // 白扣一天 5 次里的一次（2026-10-07 复审 P3；与 react_to_message 同口径）。
           if (userId && !/^\d+$/.test(userId)) return err('userId 要是数字 QQ 号（不知道就先查 get_active_members）');
+          const canCheckParticipant = typeof ctx.store?.hasParticipant === 'function' || typeof ctx.store?.activeMembers === 'function';
+          if (userId && canCheckParticipant && !hasParticipant(ctx, userId)) return err(`${userId} 不是当前会话中出现过的成员 QQ 号。${memberHint(ctx)}`);
           const remarkLimit = platformQuotaLimit(getConfig(), 'remarksPerDay');
           remarkQuota.configure({ globalMax: remarkLimit, perChatMax: Infinity });
           const reservedAt = Date.now();

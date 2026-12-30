@@ -11,6 +11,7 @@ import { estimateCost } from '../llm/llm.js';
 import { vendorOfConfig } from '../pricing/model-prices.js';
 import { todayKey } from './util.js';
 import { isSessionFileName, sessionIdOfFile, listSessionFiles, readSessionFile } from './session-files.js';
+import { setUsageProvider } from './budget.js';
 
 const gzipAsync = promisify(zlib.gzip);
 const SESSIONS_DIR = path.join(DATA_DIR, 'sessions');
@@ -120,6 +121,8 @@ export class SessionRegistry {
     fs.mkdirSync(SESSIONS_DIR, { recursive: true, mode: 0o700 });
     this.#cleanupTmp();
     this.#loadIndex();
+    // 预算闸门读实时台账：todayUsage 会把运行中的会话也算进去（不能只看落盘文件）。
+    setUsageProvider(() => this.todayUsage(todayKey()));
     this.pruneSessions();   // 与运行台账同款：构造时清一次（常驻期间每日调度再跑）
   }
 

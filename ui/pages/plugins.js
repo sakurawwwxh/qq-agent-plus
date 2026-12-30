@@ -1304,9 +1304,12 @@ function safeRenderIndex() {
   try { renderIndex(lastIndex, lastState); } catch (error) { setStatus(`刷新插件页失败：${error?.message || error}`, { tone: 'error' }); }
 }
 
+let refreshSeq = 0;
 async function refreshPlugins() {
+  const seq = ++refreshSeq;
   try {
     const state = await api('/api/plugins');
+    if (seq !== refreshSeq) return null;   // 更晚的刷新已经发出：旧响应不能覆盖新状态
     const enabledBox = $('#cfg-plugins-enabled');
     if (enabledBox) enabledBox.checked = state?.enabled === true;
     const iso = $('#plugins-isolation');
@@ -1343,7 +1346,9 @@ async function refreshPlugins() {
     let index = { plugins: [], skipped: [], sources: [] };
     try {
       index = await api('/api/plugins/index');
+      if (seq !== refreshSeq) return null;
     } catch (error) {
+      if (seq !== refreshSeq) return null;
       setStatus(`索引拉取失败：${error?.message || error}`, { tone: 'error' });
       // 拉不到就沿用上一次成功的列表（如果有），并让页签/页脚说"读取失败"而不是"未配置"
       index = { ...lastIndex, loading: false, failed: true, error: String(error?.message || error) };
@@ -1357,7 +1362,7 @@ async function refreshPlugins() {
     renderIndex(index, state);
     return state;
   } catch (error) {
-    setStatus(`读取插件状态失败：${error?.message || error}`, { tone: 'error' });
+    if (seq === refreshSeq) setStatus(`读取插件状态失败：${error?.message || error}`, { tone: 'error' });
     // 保留上一次成功渲染的台账/信任列表：传 null 会走空态，看起来像"插件全没了"。
     return null;
   }

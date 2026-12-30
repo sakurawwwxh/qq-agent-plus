@@ -262,7 +262,13 @@ jobs:
           set -e
           VERSION="${GITHUB_REF_NAME#v}"
           if [ -z "$CN_REGISTRY" ]; then
-            echo "::warning::CN_REGISTRY 未配置，跳过 ACR 校验"
+            # compose 默认镜像指向 ACR 时，Release 不能在没有 ACR 镜像的情况下成功；
+            # 只有默认镜像不是 ACR（例如换回 GHCR）才允许跳过。
+            if grep -Eq '^[[:space:]]*image:.*crpi-.*qq-agent-plus:' docker-compose.yml; then
+              echo "::error::docker-compose.yml 默认镜像指向 ACR，但 CN_REGISTRY 未配置；拒绝发布一个默认镜像拉不到的版本" >&2
+              exit 1
+            fi
+            echo "::warning::CN_REGISTRY 未配置，且默认 compose 不指向 ACR，跳过 ACR 校验"
             exit 0
           fi
           DST="${CN_REGISTRY}/${CN_NAMESPACE}/${CN_IMAGE_NAME:-qq-agent-plus}"

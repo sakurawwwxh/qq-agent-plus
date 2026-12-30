@@ -103,6 +103,7 @@ export function registerAssetRoutes(router, deps = {}) {
       if (!mime) return json(res, 400, { error: '图片内容无效或格式不受支持' });
       const result = await chatCompletion({
         purpose: 'sticker-image-description',
+        feature: 'sticker-image',
         temperature: 0.2,
         maxTokens: 500,
         messages: [{
@@ -113,6 +114,7 @@ export function registerAssetRoutes(router, deps = {}) {
           ]
         }]
       });
+      try { deps.recordUsage?.(result, result?.model || ''); } catch { /* 记账失败不影响分析 */ }
       const text = String(result.message?.content || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
       const metadata = JSON.parse(text);
       return json(res, 200, {
@@ -147,7 +149,8 @@ export function registerAssetRoutes(router, deps = {}) {
         'content-length': localImage.buffer.length,
         'cache-control': 'private, max-age=604800, immutable',
         etag,
-        'x-content-type-options': 'nosniff'
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; sandbox"
       });
       res.end(localImage.buffer);
       return;
@@ -174,16 +177,18 @@ export function registerAssetRoutes(router, deps = {}) {
     }
     try {
       const image = await safeFetchBinary(sticker.url, 8 * 1024 * 1024);
-      const contentType = String(image.contentType || '').split(';')[0].trim().toLowerCase();
-      if (!contentType.startsWith('image/')) {
-        return json(res, 502, { error: '表情资源不是图片' });
+      // 不能信远端 Content-Type：SVG 可以在同源控制台里执行脚本。只按魔数放行位图。
+      const contentType = imageType(image.buffer);
+      if (!contentType) {
+        return json(res, 502, { error: '表情资源不是受支持的图片格式' });
       }
       res.writeHead(200, {
         'content-type': contentType,
         'content-length': image.buffer.length,
         'cache-control': 'private, max-age=86400',
         etag: remoteEtag,
-        'x-content-type-options': 'nosniff'
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; sandbox"
       });
       res.end(image.buffer);
       return;

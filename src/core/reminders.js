@@ -28,7 +28,7 @@ export function validTimezone(tz) {
   try { new Intl.DateTimeFormat('en-US', { timeZone: name }); return true; } catch { return false; }
 }
 
-// Intl.DateTimeFormat 构造很贵（每次几十微秒），nextCronAt 会按分钟扫最多 10080 次；
+// Intl.DateTimeFormat 构造很贵（每次几十微秒），nextCronAt 会按分钟扫最多 20280 次；
 // 不缓存的话一条周提醒就能同步卡住事件循环近一秒（2026-10-30 全项目审查）。
 const wallFormatters = new Map();
 function wallFormatter(tz) {
@@ -202,7 +202,7 @@ export function parseCron5(expr) {
   return { minutes, hours, dows };
 }
 
-/** 下一个满足 cron 的时刻（逐分钟扫描，一周上限 10080 次循环，开销可忽略）。 */
+/** 下一个满足 cron 的时刻（逐分钟扫描，两周上限 20280 次循环（覆盖夏令时回拨的 169 小时周），开销可忽略）。 */
 export function nextCronAt(cron, tz, afterMs) {
   const parsed = typeof cron === 'string' ? parseCron5(cron) : cron;
   if (!parsed) return null;
@@ -213,7 +213,7 @@ export function nextCronAt(cron, tz, afterMs) {
   // daily/weekly 走本地日期求解，跳过的时刻会顺延到 03:30；两者口径不同属有意保留，
   // 因为 cron 表达式本身就允许一天多次（*/15 等），不能按"每个本地日期只触发一次"去重。
   let cursor = after - (after % 60000) + 60000;
-  for (let i = 0; i < 10080; i += 1) {
+  for (let i = 0; i < 20280; i += 1) {
     const wall = zonedWallClock(cursor, tz);
     if (parsed.minutes.has(wall.minute) && parsed.hours.has(wall.hour) && parsed.dows.has(wall.dow)) return cursor;
     cursor += 60000;

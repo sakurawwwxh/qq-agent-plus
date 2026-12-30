@@ -548,6 +548,7 @@ export class RelationshipPilotManager {
         toolChoice: 'auto',
         temperature: 0.1,
         purpose: 'judge',   // 关系评估 = 判断类任务
+        feature: 'relationship-pilot',
         maxTokens: 1600
       }, 0);
       usage = usageOf(response);

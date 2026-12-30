@@ -588,6 +588,13 @@ test('deploy-all 生成的 compose 也带日志轮转（不等于仓库根目录
   );
 });
 
+test('deploy.sh：健康检查通过后补装定时器，失败只警告', () => {
+  const sh = fs.readFileSync(path.join(repo, 'deploy.sh'), 'utf8');
+  assert.match(sh, /install-timers --confirm/);
+  assert.match(sh, /QQ_AGENT_SKIP_TIMERS/);
+  assert.match(sh, /timer install failed/);
+});
+
 test('deploy.sh：健康检查有单次超时和总 deadline', () => {
   const sh = fs.readFileSync(path.join(repo, 'deploy.sh'), 'utf8');
   assert.match(sh, /AbortSignal\.timeout\(2000\)/);
@@ -629,6 +636,70 @@ test('SnowLuma 自定义端口同时写进服务环境与部署记录', () => {
   assert.match(sh, /export QQ_AGENT_WEBUI_PORT="\$SNOWLUMA_PORT"/);
   assert.match(svc, /QQ_AGENT_WEBUI_PORT=\$\{webuiPort\}/);
   assert.match(svc, /\.\.\.\(webuiPort \? \{ webuiPort \} : \{\}\)/);
+});
+
+test('deploy-all.sh：info() 在使用前有定义（set -u 下缺定义会直接中止安装）', () => {
+  const sh = fs.readFileSync(path.join(repo, 'deploy-all.sh'), 'utf8');
+  assert.match(sh, /^info\(\) \{\n  printf '%s\\n' "\$\*"\n\}$/m);
+  const def = sh.indexOf('info() {');
+  const use = sh.search(/\binfo\s+['"][^'"]/);
+  assert.ok(def >= 0 && use > def, 'info 必须先定义再调用');
+});
+
+test('root-install.sh：运行时 locks 与恢复快照也在根目录白名单内', () => {
+  const sh = fs.readFileSync(path.join(repo, 'scripts/root-install.sh'), 'utf8');
+  const line = sh.split('\n').find((row) => row.includes('data.pre-restore-*')) || '';
+  assert.match(line, /\|locks\|/, '缺 locks 时包含运行实例锁的部署根会被判成未知内容');
+  assert.match(line, /data\.restore-failed-\*/);
+  assert.match(line, /data\.restore-staging-\*/);
+});
+
+test('docker.yml：workflow_dispatch 的版本号不直接插进 shell 脚本', () => {
+  const yml = fs.readFileSync(path.join(repo, '.github/workflows/docker.yml'), 'utf8');
+  assert.doesNotMatch(yml, /VERSION="\$\{\{ inputs\.version \}\}"/,
+    'inputs.version 直接插进 run: 会被 shell 当成代码执行');
+  assert.doesNotMatch(yml, /imagetools inspect "ghcr\.io\/\$\{\{ github\.repository \}\}:\$\{\{ inputs\.version \}\}"/);
+  assert.match(yml, /VERSION_INPUT: \$\{\{ inputs\.version \}\}/, '版本号应经 env 传入脚本');
+  assert.match(yml, /VERSION_INPUT.*grep -Eq/, '脚本内还要校验版本号格式');
+});
+
+test('docker.yml：旧 tag 重跑不能把 latest / major.minor 推回旧版本', () => {
+  const yml = fs.readFileSync(path.join(repo, '.github/workflows/docker.yml'), 'utf8');
+  assert.match(yml, /Check whether moving tags may advance/);
+  assert.match(yml, /steps\.moving\.outputs\.allow == 'true'/,
+    '移动 tag 必须看过 latest release 的版本比较结果');
+  assert.match(yml, /MOVE_MOVING: \$\{\{ needs\.build\.outputs\.moving_tags \}\}/);
+  assert.match(yml, /moving_tags: \$\{\{ steps\.moving\.outputs\.allow \}\}/);
+  assert.match(yml, /flavor: \|\n\s+latest=false/, 'metadata-action 必须关掉自动 latest，否则闸门无效');
+  assert.doesNotMatch(yml, /releases\/latest/, '不能只信已发布的 Release：草稿期间新版本不可见');
+  assert.match(yml, /git tag --list 'v\*'/);
+  assert.match(yml, /needs: \[build, verify\]/);
+  assert.match(yml, /needs\.verify\.result == 'success'/, 'cn_only 也不能绕过 verify 门禁');
+});
+
+test('release.yml：默认 compose 指向 ACR 时，CN 未配置不能静默跳过发布校验', () => {
+  const yml = fs.readFileSync(path.join(repo, '.github/workflows/release.yml'), 'utf8');
+  const compose = fs.readFileSync(path.join(repo, 'docker-compose.yml'), 'utf8');
+  assert.match(compose, /image:.*crpi-.*qq-agent-plus:/);
+  assert.match(yml, /默认镜像指向 ACR，但 CN_REGISTRY 未配置/);
+  assert.match(yml, /拒绝发布一个默认镜像拉不到的版本[\s\S]{0,200}exit 1/,
+    '只打错误文案不够，分支必须真的以非 0 退出');
+});
+
+test('console-tunnel.bat：地址/端口白名单与带令牌 URL 的进程参数隔离', () => {
+  const bat = fs.readFileSync(path.join(repo, 'console-tunnel.bat'), 'utf8');
+  assert.match(bat, /VALIDATE_SRV/);
+  assert.match(bat, /if "!SRV:~0,1!"=="-" goto badconfig/);
+  assert.match(bat, /goto badconfig/);
+  assert.match(bat, /call :openbrowser/);
+  assert.match(bat, /QQ_OPEN_URL/);
+});
+
+test('console-tunnel.sh：服务器地址不能当 ssh 选项，远端路径做 shell 转义', () => {
+  const sh = fs.readFileSync(path.join(repo, 'console-tunnel.sh'), 'utf8');
+  assert.match(sh, /case "\$SRV" in\n  -\*\) warn/, '以 - 开头的地址会被 ssh 当成选项');
+  assert.match(sh, /ssh "\$\{SSH_OPTS\[@\]\}" -- "\$SRV"/, 'ssh 目标前要加 -- 终止选项');
+  assert.match(sh, /STACK_DIR_Q="\$\(printf '%q' "\$STACK_DIR"\)"/, '远端脚本里的路径要转义');
 });
 
 test('manage.mjs：IPv6 host 写 URL 时加方括号', () => {

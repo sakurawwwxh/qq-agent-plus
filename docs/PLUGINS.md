@@ -275,6 +275,9 @@ v1 插件原样可用，加载时 `apiVersion` 字段在 1 与 2 之间都算兼
   HTTP/1.1 按版本/指纹挑战的站点（e926/e621 等）因此可以正常访问。POST 为了不重复写入仍只走
   HTTP/1.1，不自动重试。
 - `cap.http.request` 的 v2 参数：`method` 只允许 GET / POST；POST 可带 `headers` 与 `body`（≤64KB）。
+  **POST 只在一个已准入的写工具调用进行期间被允许**（工具声明 `action` 并通过宿主审批）；没有在途写调用时，
+  `schedule` / `observe` 回调里的 POST 会被拒绝，防止模型驱动的工具调用绕过批准与配额。
+  已安装插件代码本身是受信代码，这道门不是把插件当不可信沙箱。
   **非 GET 请求不跟随重定向**；GET 带 Cookie/Authorization 时同源重定向保留、跨源（含换端口或
   https→http）自动剥掉凭据 —— 否则一次 302 就能把登录态交给白名单里的另一台主机。
 - `cap.send.text` 单条上限 1500 字符，**超限报错、不静默截断**（半块字符二维码约 1000–1400 字符）。
@@ -379,7 +382,8 @@ node scripts/plugin-pack.mjs ./my-plugin --base-url https://github.com/你/my-pl
 - **`plugin-dev` 用的就是宿主那一套**：同一个 manifest 校验、同一组子进程隔离参数、同一份能力实现。
   所以在这里看到的网络拦截、越权被拒、超时，与线上是同一条路。
 - 开发期有两个**只在这个假宿主里生效**的开关：
-  `--approve-all` 让 `cap.approval.check` 直接放行（不用先去控制台点批准）；
+  `--approve-all` 让 `cap.approval.check` 直接放行（不用先去控制台点批准），开发期也跳过
+  `cap.http.request` 的 POST 写门；
   `--http-mock '<JSON 或文件>'` 把匹配 URL 的 `cap.http.request` 直接返回固定响应，
   支持 `{ "api.example.com": { "status": 200, "body": "..." } }` 或
   `[{ "match": "/v1/play", "method": "POST", "status": 200, "body": "..." }]`。

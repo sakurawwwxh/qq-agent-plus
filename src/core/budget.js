@@ -5,6 +5,31 @@
 //
 // 无价口径（J.3）：价格缺失的运行按 0 计入，但必须暴露 unpricedRuns 计数 ——
 // 控制台与超限通知都要显示「有 N 次运行未计价」，防"没价＝永远不超限"的静默失效。
+import fs from 'node:fs';
+import path from 'node:path';
+import { DATA_DIR } from './config.js';
+import { todayKey } from './util.js';
+
+// 主进程的 SessionRegistry 注册一个实时快照（含运行中的会话）；测试/独立脚本没有时
+// 回退到落盘台账。否则后台长任务每轮都读旧值，并发时能超预算一大截。
+let usageProvider = null;
+
+export function setUsageProvider(fn) {
+  usageProvider = typeof fn === 'function' ? fn : null;
+}
+
+export function readTodayUsage() {
+  if (usageProvider) {
+    try {
+      const live = usageProvider();
+      if (live && typeof live === 'object') return live;
+    } catch { /* 读取失败回退落盘台账 */ }
+  }
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'usage-today.json'), 'utf8'));
+    return data?.dayKey === todayKey() ? data : {};
+  } catch { return {}; }
+}
 
 export function budgetStatus(cfg, usage) {
   const b = cfg?.api?.budget || {};

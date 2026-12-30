@@ -35,6 +35,17 @@ const manifestOf = (id) => {
   assert.ok(parsed.ok, `夹具 ${id} 的 manifest 必须合法：${parsed.error}`);
   return parsed.manifest;
 };
+test('writeGrant 多槽位：清一个不能把另一个在途写调用一起清掉', () => {
+  const host = new PluginHost({ manifest: manifestOf('lazy-tools'), dataDir, log: () => {}, getSettings: () => ({}) });
+  host.setWriteGrant({ opId: 'a', expiresAt: Date.now() + 60_000 });
+  host.setWriteGrant({ opId: 'b', expiresAt: Date.now() + 60_000 });
+  assert.equal(host.activeWriteGrant()?.opId, 'a');
+  host.clearWriteGrant('a');
+  assert.equal(host.activeWriteGrant()?.opId, 'b');
+  host.clearWriteGrant('b');
+  assert.equal(host.activeWriteGrant(), null);
+});
+
 const waitFor = async (predicate, timeoutMs = 8000, stepMs = 25) => {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {

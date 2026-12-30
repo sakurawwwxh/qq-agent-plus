@@ -1,11 +1,13 @@
 // 数据备份/恢复路由（从 console/app.js 拆出，2026-10-31 结构整治 M3）。
 // 真正停服的动作都排进 user manager 的 transient unit：直接 spawn 时 console 与 ops
 // 在同一个 service cgroup，stop 会把自己一起杀掉。维护任务状态只服务本模块，随模块走。
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { DATA_DIR, ROOT } from '../../core/config.js';
+import { dataDirLockDir } from '../../core/instance-lock.js';
 
 export function registerBackupRoutes(router, deps = {}) {
   const json = deps.json;
@@ -86,6 +88,29 @@ export function registerBackupRoutes(router, deps = {}) {
     const dataDirAbs = path.resolve(DATA_DIR);
     const service = serviceName();
     const unit = `qq-agent-${kind}-${Date.now()}`;
+    // 备份密钥不能进 systemd-run 的 argv（本机 ps 可见）。临时写成 0600 文件，
+    // 只把文件路径传给 transient unit；任务结束后定时清理。
+    let backupKeyFile = String(process.env.QQ_AGENT_BACKUP_KEY_FILE || '');
+    let tempBackupKey = false;
+    if (!backupKeyFile && process.env.QQ_AGENT_BACKUP_KEY) {
+      // 私有 0700 目录（数据目录外，不会被备份打进归档），随机文件名 + wx 创建。
+      const keyDir = path.join(dataDirLockDir(DATA_DIR), 'backup-keys');
+      fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+      try { fs.chmodSync(keyDir, 0o700); } catch { /* 某些文件系统不支持 */ }
+      try {
+        const cutoff = Date.now() - 6 * 60 * 60 * 1000;
+        for (const name of fs.readdirSync(keyDir)) {
+          if (!name.startsWith('.backup-key-')) continue;
+          const file = path.join(keyDir, name);
+          try { if (fs.statSync(file).mtimeMs < cutoff) fs.rmSync(file, { force: true }); } catch { /* 忽略 */ }
+        }
+      } catch { /* 清理旧文件失败不影响本次 */ }
+      backupKeyFile = path.join(keyDir, `.backup-key-${process.pid}-${crypto.randomBytes(8).toString('hex')}`);
+      fs.writeFileSync(backupKeyFile, process.env.QQ_AGENT_BACKUP_KEY, { flag: 'wx', mode: 0o600 });
+      tempBackupKey = true;
+      const cleanup = setTimeout(() => { try { fs.rmSync(backupKeyFile, { force: true }); } catch { /* 忽略 */ } }, 2 * 60 * 60 * 1000);
+      if (cleanup.unref) cleanup.unref();
+    }
     const setenv = (key, value) => `--setenv=${key}=${value}`;
     const args = [
       '--user', '--unit', unit, '--collect', '--on-active=3',
@@ -93,15 +118,15 @@ export function registerBackupRoutes(router, deps = {}) {
       setenv('QQ_AGENT_DATA_DIR', dataDirAbs),
       setenv('QQ_AGENT_SERVICE', service),
       setenv('QQ_AGENT_BACKUP_DIR', backupDirPath()),
-      ...(process.env.QQ_AGENT_BACKUP_KEY_FILE
-        ? [setenv('QQ_AGENT_BACKUP_KEY_FILE', process.env.QQ_AGENT_BACKUP_KEY_FILE)]
-        : []),
-      ...(process.env.QQ_AGENT_BACKUP_KEY ? [setenv('QQ_AGENT_BACKUP_KEY', process.env.QQ_AGENT_BACKUP_KEY)] : []),
+      ...(backupKeyFile ? [setenv('QQ_AGENT_BACKUP_KEY_FILE', backupKeyFile)] : []),
       process.execPath, path.join(ROOT, 'src', 'ops.js'),
       ...opsArgs.map((arg) => (arg === DATA_DIR ? dataDirAbs : arg))
     ];
     const queued = spawnSync('systemd-run', args, { cwd: ROOT, encoding: 'utf8', timeout: 10000 });
     if (queued.status !== 0) {
+      if (tempBackupKey) {
+        try { fs.rmSync(backupKeyFile, { force: true }); } catch { /* 忽略 */ }
+      }
       return {
         ok: false,
         error: `任务排队失败：${String(queued.stderr || queued.stdout || '').trim().slice(0, 300) || 'systemd-run 失败'}`
