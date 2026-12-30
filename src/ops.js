@@ -29,7 +29,7 @@ import { verifyBackupConfig } from './core/backup-config.js';
 import { runHealthCheck } from './core/health-check.js';
 import { readTextBounded } from './core/http-body.js';
 import { SNOWLUMA_BASELINE_IMAGE, createSnowlumaUpdater } from './core/snowluma-update.js';
-import { readOwnerUin, sendOwnerText } from './core/notify-owner.js';
+import { readOwnerUin, sendOwnerText, onebotHttpEndpoint } from './core/notify-owner.js';
 import { isContainerRuntime, containerUpdateHint } from './core/runtime.js';
 import { idList } from './core/list.js';
 import { listSessionFiles, readSessionFile } from './core/session-files.js';
@@ -1075,7 +1075,7 @@ async function auditServer(args) {
   const obToken = onebotToken(cfgJson);
   if (!obToken) skipLine('未设置 QQ_AGENT_ONEBOT_TOKEN，且 config.json 无 OneBot 令牌，跳过 OneBot 直连检查');
   else {
-    const status = await fetchJson(`http://127.0.0.1:${cfg.onebotPort}/get_status`, { Authorization: `Bearer ${obToken}` });
+    const status = await fetchJson(`${onebotHttpEndpoint(cfg, cfgJson).url}/get_status`, { Authorization: `Bearer ${obToken}` });
     noteLine(`OneBot 直连: ${status.body ? status.body.trim().slice(0, 200) : `不可达（${status.error || `HTTP ${status.status}`}）`}`);
   }
   const messagesDb = path.join(cfg.dataDir, 'messages.sqlite');
@@ -1134,7 +1134,7 @@ async function auditServer(args) {
   if (listeners === null) skipLine('缺少 ss 命令（iproute2）');
   else {
     noteLine(`端口绑定（控制台 ${cfg.consolePort} 可能是唯一对外端口，其余应在 127.0.0.1）:`);
-    const pattern = new RegExp(`:(${cfg.consolePort}|${cfg.onebotPort}|3391|5099|6081|5900)\\b`);
+    const pattern = new RegExp(`:(${cfg.consolePort}|${onebotHttpEndpoint(cfg, cfgJson).port}|3391|5099|6081|5900)\\b`);
     const rows = [...new Set(listeners.filter((entry) => pattern.test(entry.local)).map((entry) => `    ${entry.local}  ${entry.process}`.trimEnd()))];
     for (const row of rows) say(row);
   }
@@ -1985,7 +1985,7 @@ async function cmdWatchLogin(args) {
     return 1;
   }
   const consoleInfo = configToken(cfgJson);
-  const statusUrl = `http://127.0.0.1:${cfg.onebotPort}/get_status`;
+  const statusUrl = `${onebotHttpEndpoint(cfg, cfgJson).url}/get_status`;
   const deadline = Date.now() + Math.max(0, minutes) * 60 * 1000;
   let tries = 0;
   while (Date.now() <= deadline) {
@@ -1994,7 +1994,7 @@ async function cmdWatchLogin(args) {
     if (status.body && status.body.includes('online')) {
       say(`LOGIN_OK（第 ${tries} 次探测，约 ${Math.round(tries * intervalSec)} 秒）`);
       say(`get_status: ${status.body.trim().slice(0, 200)}`);
-      const loginInfo = await fetchJson(`http://127.0.0.1:${cfg.onebotPort}/get_login_info`, { Authorization: `Bearer ${token}` }, 5000);
+      const loginInfo = await fetchJson(`${onebotHttpEndpoint(cfg, cfgJson).url}/get_login_info`, { Authorization: `Bearer ${token}` }, 5000);
       say(`get_login_info: ${loginInfo.body.trim().slice(0, 300) || '（无响应）'}`);
       if (consoleInfo.token) {
         const consoleStatus = await fetchJson(`http://127.0.0.1:${cfg.consolePort}/api/status`, { 'x-console-token': consoleInfo.token }, 5000);
@@ -2858,7 +2858,7 @@ Type=oneshot
 # 部署下漏了这个变量会去探测默认 unit 名，巡检把错误的 unit 判成"未加固"（2026-10-12 审查）。
 Environment="QQ_AGENT_DIR=${cfg.rootDir}"
 Environment="QQ_AGENT_DATA_DIR=${cfg.dataDir}"
-Environment="QQ_AGENT_ONEBOT_HTTP_PORT=${cfg.onebotPort}"
+Environment="QQ_AGENT_ONEBOT_HTTP_PORT=${onebotHttpEndpoint(cfg, loadConfigJson(cfg.dataDir)).port}"
 Environment="QQ_AGENT_SERVICE=${serviceName}"
 ExecStart=${nodeBin} ${opsPath} health-check --confirm
 `;

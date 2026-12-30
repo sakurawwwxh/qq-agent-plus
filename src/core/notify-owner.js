@@ -8,6 +8,22 @@
 // http-body.js 是零依赖实现（只有 node 内建），带它不违背上面的约束。
 import { readJsonBounded } from './http-body.js';
 
+/**
+ * OneBot HTTP 端点：优先用 config.json 里的固定 URL，其次端口，最后才是 ops 的环境默认。
+ * 老部署常把协议端映射在 3390（容器内 3000）；只看 ops 默认端口会探到别的服务。
+ */
+export function onebotHttpEndpoint(cfg = {}, cfgJson = {}) {
+  const url = String(cfgJson?.onebot?.httpUrl || '').trim().replace(/\/+$/, '');
+  let port = Number(cfgJson?.onebot?.httpPort) || 0;
+  if (!port && url) {
+    try { port = Number(new URL(url).port) || (/^https:/i.test(url) ? 443 : 80); } catch { /* 非法 URL 交给默认 */ }
+  }
+  return {
+    url: url || `http://127.0.0.1:${port || cfg.onebotPort}`,
+    port: port || cfg.onebotPort
+  };
+}
+
 export function readOwnerUin(config = {}) {
   const hasAdmin = Boolean(
     config.admin
