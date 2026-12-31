@@ -32,6 +32,10 @@ test('设置回传掩码时，密钥只跟随同一个服务目标恢复', async
     servers: [{
       id: 'm-keep', name: 'm-keep', transport: 'stdio', command: 'npx',
       args: ['server', '--token', 'sk-arg'], env: { API_KEY: 'sk-env' }
+    }, {
+      // 老配置/文档允许省掉 transport；控制台保存总会显式带 stdio。
+      id: 'm-legacy', name: 'm-legacy', command: 'npx',
+      args: ['server', '--token', 'sk-legacy-arg'], env: { API_KEY: 'sk-legacy' }
     }]
   };
 
@@ -77,6 +81,19 @@ test('设置回传掩码时，密钥只跟随同一个服务目标恢复', async
   assert.equal(response.status, 200, JSON.stringify(response.body));
   const added = getConfig().webSearch.providers.find((item) => item.id === 'sp-new');
   assert.equal(added?.apiKey, undefined, '新增服务没有旧 Key 可恢复，也不能报 500');
+
+  response = await request('/api/config', {
+    mcp: {
+      servers: [
+        { id: 'm-keep', transport: 'stdio', command: 'npx', args: ['server', '--token', '******'], env: { API_KEY: '******' } },
+        { id: 'm-legacy', command: 'npx', args: ['server', '--token', '******'], env: { API_KEY: '******' } }
+      ]
+    }
+  });
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  const legacy = getConfig().mcp.servers.find((item) => item.id === 'm-legacy');
+  assert.equal(legacy.env.API_KEY, 'sk-legacy', '缺省 transport 的老 server 也要能恢复 env 密钥');
+  assert.equal(legacy.args[2], 'sk-legacy-arg', '缺省 transport 的老 server 也要能恢复 args 密钥');
 
   response = await request('/api/config', {
     mcp: { servers: [{ id: 'm-keep', transport: 'stdio', command: 'npx', args: ['server', '--token', '******'], env: { API_KEY: '******' } }] }

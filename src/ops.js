@@ -28,6 +28,7 @@ import { verifyBackupDatabases } from './core/backup-verify.js';
 import { verifyBackupConfig } from './core/backup-config.js';
 import { runHealthCheck } from './core/health-check.js';
 import { readTextBounded } from './core/http-body.js';
+import { carryInstalledTimerEnv } from './core/timer-env.js';
 import { SNOWLUMA_BASELINE_IMAGE, createSnowlumaUpdater } from './core/snowluma-update.js';
 import { readOwnerUin, sendOwnerText, onebotHttpEndpoint } from './core/notify-owner.js';
 import { isContainerRuntime, containerUpdateHint } from './core/runtime.js';
@@ -51,13 +52,10 @@ import { applyUpgradeSecurity } from './plugins/upgrade-security.js';
 import { clearPluginSecrets } from './plugins/secrets.js';
 import { removePluginFromConfig } from './plugins/config-file.js';
 import { resolveModelPrice, modelLabel, setRemotePrices, setChannelPrices } from './pricing/model-prices.js';
-
 const REPO_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const IS_WINDOWS = process.platform === 'win32';
-const IS_LINUX = process.platform === 'linux';
+const IS_WINDOWS = process.platform === 'win32'; const IS_LINUX = process.platform === 'linux';
 
 // ───────────────────────────────── 基础工具 ─────────────────────────────────
-
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
 function envStr(name, fallback = '') {
@@ -2914,8 +2912,10 @@ WantedBy=timers.target
 function cmdInstallTimers(args) {
   if (wantsHelp(args)) { say(HELP['install-timers']); return 0; }
   if (isContainerRuntime()) { badWarn(containerUpdateHint()); return 1; }
-  const cfg = config({});
   const unitDir = envStr('QQ_AGENT_SYSTEMD_DIR', path.join(os.homedir(), '.config', 'systemd', 'user'));
+  // 升级部署会顺手重装 timer；已安装 unit 里的自定义备份目录/密钥/根目录不能被默认值覆盖。
+  carryInstalledTimerEnv(unitDir);
+  const cfg = config({});
   const units = unitFiles(cfg);
   if (hasFlag(args, '--print')) {
     say('以下单元将安装到 ' + unitDir + '（未写盘）：');

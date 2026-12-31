@@ -300,6 +300,67 @@ test('context clipping keeps omitted older feeds unread for a later cycle', asyn
   assert.equal(f.manager.status().unreadFeeds, result.run.deferredFeeds);
 });
 
+test('回复积压时仍给好友动态留一个槽位', async () => {
+  const post = (index) => ({
+    uin: 3000 + index,
+    tid: `feed-${index}`,
+    nickname: `Friend ${index}`,
+    content: `动态${index}`,
+    time: nowSec - index,
+    appid: 311,
+    images: [],
+    comments: [],
+    isLiked: false
+  });
+  const comment = (index) => ({
+    commentId: String(index),
+    tid: String(index),
+    parentTid: '',
+    uin: 4000 + index,
+    nickname: `Commenter ${index}`,
+    content: `评论${index}`,
+    targetUin: '',
+    time: nowSec - index
+  });
+  const f = fixture({
+    state: {
+      version: 1,
+      feeds: [0, 1].map((index) => ({
+        key: `${post(index).uin}:${post(index).tid}`,
+        status: 'unread',
+        discoveredAt: nowMs - index * 1000,
+        updatedAt: nowMs - index * 1000,
+        post: post(index)
+      })),
+      comments: Array.from({ length: 25 }, (_, index) => ({
+        key: `3000:feed-0:root:${index}:${index + 1}`,
+        status: 'unread',
+        discoveredAt: nowMs - index * 1000,
+        updatedAt: nowMs - index * 1000,
+        post: post(0),
+        comment: comment(index),
+        rootComment: comment(index),
+        context: [{ ...comment(index), self: false }]
+      })),
+      watchedPosts: [],
+      runs: []
+    },
+    complete: async ({ messages }) => response({
+      feedActions: idsFromMessages(messages, 'feed').map((id) => ({
+        id, action: 'skip', content: '', reason: '本轮不互动'
+      })),
+      replyActions: idsFromMessages(messages, 'reply').map((id) => ({
+        id, action: 'skip', content: '', reason: '本轮不互动'
+      }))
+    })
+  });
+  f.cfg.qzoneInteractions.maxBatchItems = 5;
+  setRuntimeConfig(f.cfg);
+  const result = await f.manager.runNow('all');
+  assert.ok(result.run.selectedFeeds >= 1, '评论再多也不能把 feed 全部挤掉');
+  assert.ok(result.run.selectedReplies >= 1);
+});
+
 test('single over-budget feed is still processed once instead of starving the queue', async () => {
   const feed = [{
     uin: 2001,

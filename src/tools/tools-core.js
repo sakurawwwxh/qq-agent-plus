@@ -18,6 +18,16 @@ import { adminToolDefs } from '../admin/tools.js';
 import { muteToolDefs } from './mute.js';
 import { dailySignedDay, markDailySigned, clearDailySigned, reserveDailyTodo, releaseDailyTodo, resetDailyMarks } from './daily-marks.js';
 
+// 手动分享的提示词把 bvid 写成 JSON 字符串（插件 id 可能带 : . 等字符）；模型
+// 偶尔会把外层引号原样放进参数。这里两种写法都接受，最终仍按原 id 精确匹配。
+function shareIdFromArg(value) {
+  const raw = String(value ?? '').trim();
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+    try { return String(JSON.parse(raw)); } catch { /* 按普通 id 处理 */ }
+  }
+  return raw;
+}
+
 // 生图闸门（按张计费，全局；#9 那套双闸在这里只用全局侧 —— 一张图的钱与"哪个群要的"无关，
 // 但额度按会话记账便于排查，且 perChat 不设限）
 const imageQuota = createQuota({ windowMs: 3600_000 });
@@ -2023,7 +2033,7 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
         try {
           const feed = ctx.getLifeFeed?.();
           if (!feed) return err('生活层没有开启');
-          const item = feed.candidate(String(args.bvid ?? '').trim());
+          const item = feed.candidate(shareIdFromArg(args.bvid));
           if (!item) return err('这条见闻不在候选队列里（可能已过期或已分享）');
           // 手动分享（控制台/管理员触发）不占自动额度；模型自己分享时在发送前再查一次，
           // 防止一次领取 3 条后连续分享超过 maxOffersPerDay。

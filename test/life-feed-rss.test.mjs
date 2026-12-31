@@ -39,6 +39,27 @@ test('Atom 优先选 rel=alternate，不把 enclosure 音频当文章链接', ()
   assert.equal(items[0].url, 'https://example.com/episode');
 });
 
+test('摘要里的 < > 比较符不会被当成标签吃掉，转义 HTML 仍会剥掉', () => {
+  const xml = `<rss><channel><item><title>x</title>
+    <link>https://example.com/a</link>
+    <description>1 &lt; 2 &gt; 0，且 x &gt; y；&lt;b&gt;粗体&lt;/b&gt;</description>
+  </item></channel></rss>`;
+  const [item] = parseRssFeed(xml, { feedUrl: 'https://example.com/feed.xml' });
+  assert.match(item.desc, /1 < 2 > 0/);
+  assert.match(item.desc, /x > y/);
+  assert.match(item.desc, /粗体/);
+  assert.ok(!item.desc.includes('<b>'), '转义后的 HTML 标签应当被剥掉');
+});
+
+test('正文里的 İ 会让 toLowerCase 变长，不能拿它去切原串', () => {
+  const xml = `<rss><channel><item><title>İstanbul</title>
+    <link>https://example.com/istanbul</link></item></channel></rss>`;
+  const items = parseRssFeed(xml, { feedUrl: 'https://example.com/feed.xml' });
+  assert.equal(items.length, 1);
+  assert.equal(items[0].url, 'https://example.com/istanbul');
+  assert.equal(items[0].title, 'İstanbul');
+});
+
 test('没有 item/entry 的文档直接返回空，不再对整份文档找 title', () => {
   const huge = `<title>${'x'.repeat(2 * 1024 * 1024)}</title>`;
   assert.deepEqual(parseRssFeed(huge), []);

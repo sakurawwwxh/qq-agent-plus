@@ -813,10 +813,14 @@ export class QzoneInteractionManager {
     const replies = kind === 'feed' ? [] : this.state.comments
       .filter((item) => item.status === 'unread')
       .sort((a, b) => Number(b.comment?.time || b.discoveredAt) - Number(a.comment?.time || a.discoveredAt));
+    const maxItems = Math.max(1, Number(cfg.maxBatchItems) || 1);
+    // 评论积压时也要给好友动态留至少一个槽位，否则上一轮抓到的 feeds 会一直
+    // 排在评论后面被 slice 掉，deferredFeeds 只增不减。
+    const replyCap = feeds.length ? Math.max(0, maxItems - 1) : maxItems;
     const candidates = [
-      ...replies.map((item) => ({ type: 'reply', item })),
+      ...replies.slice(0, replyCap).map((item) => ({ type: 'reply', item })),
       ...feeds.map((item) => ({ type: 'feed', item }))
-    ].slice(0, cfg.maxBatchItems);
+    ].slice(0, maxItems);
     const root = getConfig();
     const systemPrompt = buildQzoneInteractionPrompt(root.persona, { accountNickname: this.onebot?.selfNickname || '' });
     const tools = openAiTools([this.#submitToolDef([], [], cfg)]);

@@ -450,7 +450,8 @@ test('share_bilibili：先发标题链接再发封面，并把候选标记为 sh
   const { buildToolDefs, executeTool } = await import('../src/tools/tools.js');
   const tool = buildToolDefs().find((item) => item.name === 'share_bilibili');
   assert.ok(tool, '要有 share_bilibili 工具');
-  const result = await executeTool([tool], ctx, 'share_bilibili', JSON.stringify({ bvid: 'BV1share', comment: '这个潜水视角很稳' }));
+  // 手动分享提示词会把 bvid 写成 JSON 字符串；模型把外层引号一起传进来也要能用。
+  const result = await executeTool([tool], ctx, 'share_bilibili', JSON.stringify({ bvid: '"BV1share"', comment: '这个潜水视角很稳' }));
   assert.equal(result.isError, undefined, result.content);
   assert.equal(images.length, 1);
   assert.equal(images[0].url, 'https://i0.hdslb.com/bfs/archive/cover.jpg');

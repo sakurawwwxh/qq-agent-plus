@@ -107,6 +107,36 @@ test('install-timers --print：备份单元把路径/服务名/保留份数显�
   }
 });
 
+test('install-timers 重装时保留已安装 unit 的自定义备份/根目录', () => {
+  const unitDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-ops-units-'));
+  fs.writeFileSync(path.join(unitDir, 'qq-agent-backup.service'), [
+    '[Service]',
+    'Environment="QQ_AGENT_DIR=/srv/custom-root"',
+    'Environment="QQ_AGENT_DATA_DIR=/srv/custom-root/data"',
+    'Environment="QQ_AGENT_BACKUP_DIR=/mnt/backups"',
+    'Environment="QQ_AGENT_SERVICE=qq-agent-custom.service"',
+    'Environment="QQ_AGENT_KEEP=12"',
+    'Environment="QQ_AGENT_BACKUP_KEY_FILE=/etc/qq-agent/backup.key"',
+    ''
+  ].join('\n'));
+  const r = runOps(['install-timers', '--print'], {
+    QQ_AGENT_SYSTEMD_DIR: unitDir,
+    QQ_AGENT_BACKUP_DIR: '', QQ_AGENT_BACKUP_KEY_FILE: '', QQ_AGENT_KEEP: '', QQ_AGENT_SERVICE: ''
+  });
+  assert.equal(r.code, 0, r.out);
+  for (const line of [
+    'Environment="QQ_AGENT_DIR=/srv/custom-root"',
+    'Environment="QQ_AGENT_DATA_DIR=/srv/custom-root/data"',
+    'Environment="QQ_AGENT_BACKUP_DIR=/mnt/backups"',
+    'Environment="QQ_AGENT_SERVICE=qq-agent-custom.service"',
+    'Environment="QQ_AGENT_KEEP=12"',
+    'Environment="QQ_AGENT_BACKUP_KEY_FILE=/etc/qq-agent/backup.key"'
+  ]) {
+    assert.ok(r.out.includes(line), `重装后丢了自定义环境行：${line}`);
+  }
+  fs.rmSync(unitDir, { recursive: true, force: true });
+});
+
 test('ops scan --strict 指向不存在的目录要退出非 0（CI 把关用；否则扫了空气还判绿）', async () => {
   const { spawnSync } = await import('node:child_process');
   const missing = path.join(os.tmpdir(), `qq-ops-missing-${Date.now()}`);

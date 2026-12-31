@@ -1,9 +1,14 @@
 // RSS / Atom 最小适配器：只读 feed 里的标题、链接、摘要、时间和分类，不抓正文。
 // 不引入 XML 依赖：只覆盖 RSS 2.0 与 Atom 的常见字段；解析失败只记错误，不影响其它来源。
 import crypto from 'node:crypto';
+import { parse } from 'node-html-parser';
 import { safeFetch } from '../llm/safe-fetch.js';
 
 const MAX_FEED_BYTES = 2 * 1024 * 1024;
+
+// 只折叠 ASCII：`toLowerCase()` 会让少数 Unicode 字符变长（例如 İ → i + 组合点），
+// 拿折叠后的下标去切原串就会错位，把后面的 link 切坏。
+const asciiLower = (value) => String(value ?? '').replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 function decodeEntities(text) {
   return String(text || '')
@@ -24,16 +29,17 @@ function decodeEntities(text) {
 }
 
 function stripTags(text) {
-  // 先还原 CDATA，再剥 HTML 标签：反过来会把 <![CDATA[正文]]> 整段当标签吃掉。
+  // 先还原 CDATA/实体，再交给 HTML 解析器取正文：只用正则会把手写的
+  // `1 < 2 > 0` 当成标签删掉，技术类 feed 的摘要会被静默挖空。
   const decoded = decodeEntities(String(text || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1'));
-  return decoded.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  return parse(`<div>${decoded}</div>`).text.replace(/\s+/g, ' ').trim();
 }
 
 /** 线性提取标签内容：畸形未闭合标签不会退化成 O(n²)。 */
 function tag(block, name) {
-  const lower = block.toLowerCase();
-  const open = `<${name.toLowerCase()}`;
-  const close = `</${name.toLowerCase()}>`;
+  const lower = asciiLower(block);
+  const open = `<${asciiLower(name)}`;
+  const close = `</${asciiLower(name)}>`;
   let pos = 0;
   while (pos < lower.length) {
     const start = lower.indexOf(open, pos);
@@ -50,7 +56,7 @@ function tag(block, name) {
 }
 
 function categoryTags(block) {
-  const lower = block.toLowerCase();
+  const lower = asciiLower(block);
   const out = [];
   let pos = 0;
   while (out.length < 6) {
@@ -100,7 +106,7 @@ function safeHttpUrl(raw) {
 
 /** 线性切块：惰性正则会在每个未闭合 <item 起点扫到串尾，畸形 feed 可退化成 O(n²) 卡死事件循环。 */
 function extractBlocks(source, tagName) {
-  const lower = source.toLowerCase();
+  const lower = asciiLower(source);
   const open = `<${tagName}`;
   const close = `</${tagName}>`;
   const blocks = [];

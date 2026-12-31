@@ -763,10 +763,14 @@ export function registerConfigRoutes(router, deps = {}) {
           if (!server || typeof server !== 'object') return server;
           const prev = stored.get(String(server.id || '')) || null;
           // command/url/transport 变了就是另一个 server：不能再按 id 恢复旧 env/args 里的密钥。
+          // 老配置/文档允许省掉 transport（有 command 即 stdio）；控制台保存时总会显式提交
+          // transport=stdio，不能因此把老 server 当成"换了目标"而清掉密钥。
+          const prevTransport = String(prev?.transport || (prev?.command ? 'stdio' : '')).toLowerCase();
+          const nextTransport = String(server.transport !== undefined ? server.transport : prevTransport).toLowerCase();
           const sameTarget = Boolean(prev)
             && String(prev.command ?? '') === String(server.command !== undefined ? server.command : prev.command ?? '')
             && String(prev.url ?? '') === String(server.url !== undefined ? server.url : prev.url ?? '')
-            && String(prev.transport ?? '') === String(server.transport !== undefined ? server.transport : prev.transport ?? '');
+            && prevTransport === nextTransport;
           const env = { ...(server.env || {}) };
           for (const [key, value] of Object.entries(env)) {
             if (UNSAFE_OBJECT_KEYS.has(key)) { delete env[key]; continue; }
