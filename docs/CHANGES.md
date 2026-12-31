@@ -421,31 +421,47 @@ HTML 里的 markdown 星号）。
 并加了一条端到端用例：起这个示例插件、调它的工具、断言内网地址被**宿主侧**的网络守卫拦下 ——
 这既证明示例可用，也证明"插件拿不到裸 fetch 能力"。
 
-## 未发布
+## 1.1.0：数据安全与恢复链加固（2026-12-15～12-31）
 
-- **restore 崩溃恢复**：恢复先复制到同级 staging，再做两次 rename；共享 locks/ 写 restore journal，
-  启动/下一次 restore 拿到交接锁后自动收口，避免硬杀后对着空目录启动；copying 阶段不会提升半套目录。
-  回滚前重新获取交接锁；singleInstanceLock=false 也会先收口；符号链接数据目录按真实路径比较。
-- **备份**：新包先完整 drill（解密/路径/SQLite/config.json），失败不轮转旧备份；config 预检兼容 BOM；
-  `is-active` 为 activating/reloading 时也按原本在运行恢复。
-- **人物记忆与长期记忆**：只改名字/备注不再清空印象；按内容删只刷新命中的成员；
-  合并期间源卡或目标卡被并发更新时中止并保留新正文，回滚重新向量化。
-- **提醒与撤回**：同文提醒按目标人区分，目标必须在“提醒”之后；否定/“别忘了”/混合提醒按小句和自然改写判断；
-  周期提醒 note 使用 repeat.tz，结算按当前时间重排；撤回后的晚到回包、媒体合并、音频转写都不能复活内容。
-- **自动更新**：probe/no-update 不再清掉 `autoDisabled` 自停标记和待发通知；默认布局下
-  `<data>/update-work/` 候选 checkout 可由 deploy.sh 受控放行；候选测试锁隔离补行为回归。
-- **群日报**：空正文/消息太少标成可重试，不再记当天完成；补跑携带归属日，跨午夜不重发；
-  过期 planned 会转 unknown，不会永久挡住；sentSegments 作为已送达证据，避免部分成功分段重发。
-- **outbox/effect**：清理不再删除 effect 账本的终态分段证据；failed→planned 检查 UPDATE 结果，
-  避免与人工 resolve 竞态重复外发；补真实重启回归。
-- **实例 ID**：`.instance-id` 改为临时文件 + fsync + link 原子发布；空文件过宽限期可留档重建。
-- **控制台/插件安全**：拒绝 cross-site/same-site 请求；纯空白 token 在保存层拒绝；
-  索引缺 capabilities 时按包内真实能力 fail-closed；保存清空 token 时重评插件/MCP 门禁；
-  插件写开关失败回滚 UI，卸载提示明确凭据始终清除。
-- **发布链**：Release 等 ACR digest 与 GHCR 一致并校验镜像 revision；publish-cn 登录重试、
-  digest 相同跳过复制、单次复制 600 秒超时、job 30 分钟上限；cn_only 只复制精确版本；
-  发布闸门 ffmpeg 失败硬失败；上一 tag 按祖先关系取；Docker verify 拉全历史；
-  release-check 支持 semver 预发布。deploy.sh 的 rsync 保护嵌套 data 目录的 locks/ 和 restore-staging。
+> 本版包含 v1.0.3 之后 5 个提交：恢复/备份链、自动更新与发布链、长期记忆与提醒、
+> 控制台/插件安全，以及两轮全项目复审。没有数据库结构变更。
+
+- **恢复与备份**：恢复先复制到同级 staging，再做两次 rename；共享 locks/ 写 restore journal，
+  启动/下一次 restore 拿到交接锁后自动收口，硬杀不会留下半套数据目录。新备份先完整 drill
+  （解密/路径/SQLite/config.json）再轮转，失败保留旧包；config 预检兼容 BOM；
+  `activating/reloading` 按原本在运行恢复；重装 timer 时保留自定义备份目录/密钥/根目录和 OneBot 端口。
+- **自动更新与发布链**：probe/no-update 不再清掉 `autoDisabled` 和待发通知；默认布局下
+  `<data>/update-work/` 候选 checkout 可由 deploy.sh 受控放行，候选测试锁隔离；Release 等
+  ACR digest 与 GHCR 一致并校验 revision；publish-cn 增加登录重试、digest 相同跳过、单次复制
+  600 秒和 job 30 分钟上限；cn_only 只复制精确版本；deploy.sh 的 rsync 保护嵌套 data 的
+  locks/ 和 restore-staging；OneBot HTTP 端口优先从 config.json 解析，避免默认 3000 撞上无关服务。
+- **人物与长期记忆**：只改名字/备注不再清空印象；按内容删除只刷新命中的成员；合并期间源卡或
+  目标卡被并发更新时中止并保留新正文，回滚重新向量化。
+- **提醒与撤回**：同文提醒按目标人区分，目标必须出现在“提醒”之后；否定/“别忘了”/混合提醒按
+  小句和自然改写判断；周期提醒 note 使用 `repeat.tz`，结算按当前时间重排；撤回后的晚到回包、
+  媒体合并、音频转写不能复活内容。
+- **群日报与 outbox/effect**：空正文/消息太少标成可重试，补跑带归属日、跨午夜不重发；
+  `sentSegments` 作为送达证据，避免部分成功分段重发；effect 账本保留终态证据，`failed→planned`
+  检查 UPDATE 结果，避免与人工 resolve 竞态重复外发。
+- **实例与控制台/插件安全**：`.instance-id` 改为临时文件 + fsync + link 原子发布，空文件过宽限期
+  可留档重建；拒绝 cross-site/same-site 请求、纯空白 token；索引缺 capabilities 时按包内真实能力
+  fail-closed；清空 token 时重评插件/MCP 门禁；插件写开关失败回滚 UI；MCP 老配置缺省
+  `transport`、被掩码的 env/args 和原型键不再误删密钥。
+- **消息与外部内容**：RSS 改为线性解析，超大无 item 文档和未闭合标签不再退化；HTML 正文改用
+  解析器提取，`1 < 2 > 0` 不会被当标签吞掉；价格表拒绝负数/Infinity/原型键，日预算不被倒扣
+  或绕过；手动分享保留插件原始 id，`share_bilibili` 兼容 JSON 引号写法。
+- **身份与平台链路**：好友请求去重放进同一个 `BEGIN IMMEDIATE` 事务，`deciding/approved/
+  held_unknown` 不被新请求覆盖，审批查询按 userId 过滤、不受全局 500 行截断；seed-ASR 的
+  `ws.send` 同步异常兜底；TTS JSON 响应上限放宽到 8 MiB；管理员群发支持完整群名和 `group:`
+  前缀，且目标和正文必须有分隔符；空间互动在评论积压时仍给好友动态留槽位。
+
+**验证**：CI 全绿——Linux 单元 3341 条（3280 通过、61 skip、0 失败），覆盖率
+81.30/77.12/85.81，Windows 门禁、Chromium 42/42、回归 38/38、本地 11/11、官方插件索引通过；
+服务器候选测试 143/143，线上 health/OneBot/`ops audit` 0 异常。
+
+**升级影响**：没有数据库结构或配置迁移。恢复/备份行为更严格（drill 失败不轮转、恢复自动收口）；
+提醒归属、周期时区和自动更新自停语义有变化；自定义备份路径/密钥/根目录在重装 timer 时会保留。
+建议升级后跑一次 `ops audit`，并确认 5 个 timer。
 
 ## 1.0.3：自动更新候选测试锁隔离
 
