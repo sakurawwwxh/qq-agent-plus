@@ -30,7 +30,6 @@ test('identity pilot is promoted: legacy enabled:false no longer gates it', asyn
   const store = new ChatStore(0, { dataDir: dir });
   t.after(() => {
     store.close();
-    rmDirBestEffort(dir);
   });
   let calls = 0;
   const manager = new IdentityPilotManager({
@@ -40,6 +39,7 @@ test('identity pilot is promoted: legacy enabled:false no longer gates it', asyn
     onebot: { call: async () => { calls += 1; return []; } },
     log: () => {}
   });
+  t.after(() => manager.stop());
   const status = await manager.start();
   assert.equal(status.enabled, true);
   assert.equal(status.active, true);
@@ -52,7 +52,6 @@ test('unifies the same QQ across chats and indexes legacy memory without modifyi
   const store = new ChatStore(0, { dataDir: dir });
   t.after(() => {
     store.close();
-    rmDirBestEffort(dir);
   });
   const now = Date.now();
   store.appendIncoming('group:100', {
@@ -243,7 +242,6 @@ test('friend proposals require eligibility, deduplicate, cool down, and close on
   });
   t.after(() => {
     manager.stop();
-    rmDirBestEffort(dir);
   });
   await manager.start();
 
@@ -335,7 +333,6 @@ test('friend proposal validation enforces message threshold and administrator co
   const store = new ChatStore(0, { dataDir: dir });
   t.after(() => {
     store.close();
-    rmDirBestEffort(dir);
   });
   const cfg = {
     identityPilot: {
@@ -429,7 +426,6 @@ test('friend proposal is retired: approval is rejected even with legacy enabled 
   t.after(() => {
     manager.stop();
     store.close();
-    rmDirBestEffort(dir);
   });
   await manager.start();
   // 主动好友候选已退役（Issue #10 + QQ 账号风控）：功能门硬编码关闭，
@@ -564,7 +560,6 @@ test('incoming friend requests notify once, require approval, and add the privat
   const store = new ChatStore(0, { dataDir: dir });
   t.after(() => {
     store.close();
-    rmDirBestEffort(dir);
   });
   const cfg = {
     identityPilot: {
@@ -696,7 +691,6 @@ test('incoming friend request keeps an unknown result and never retries automati
   const store = new ChatStore(0, { dataDir: dir });
   t.after(() => {
     store.close();
-    rmDirBestEffort(dir);
   });
   const cfg = {
     identityPilot: {
@@ -776,7 +770,6 @@ test('台账保留期清理：90 天前已了结的删掉，未决的留着', (t
   const store = new IdentityStore({ dataDir: dir });
   t.after(() => {
     store.close();
-    rmDirBestEffort(dir);
   });
 
   const old = Date.now() - 120 * 24 * 60 * 60 * 1000;
@@ -831,7 +824,6 @@ test('台账清理的边界：保留期可传参，恰好卡在保留期内的�
   const store = new IdentityStore({ dataDir: dir });
   t.after(() => {
     store.close();
-    rmDirBestEffort(dir);
   });
 
   const day = 24 * 60 * 60 * 1000;
@@ -875,4 +867,45 @@ test('friend_add 自动白名单只补 allow，不清管理员手写的 deny.pri
   };
   assert.equal(await manager.markFriendAdded('123456'), 1);
   assert.deepEqual(calls, [{ userId: '123456', options: { clearDeny: false } }]);
+});
+
+test('重复好友请求：deciding/approved/held_unknown 也会挡住新 pending', (t) => {
+  const dir = fs.mkdtempSync(path.join(root, 'incoming-friend-dedup-'));
+  const store = new IdentityStore({ dataDir: dir });
+  t.after(() => store.close?.());
+  const first = store.createIncomingFriendRequest({ userId: '123456', flag: 'flag-1' });
+  assert.equal(first.created, true);
+  store.db.prepare("UPDATE incoming_friend_requests SET status='deciding' WHERE id=?").run(first.request.id);
+  const second = store.createIncomingFriendRequest({ userId: '123456', flag: 'flag-2' });
+  assert.equal(second.created, false, '在途审批不能被新请求再造一条 pending');
+  assert.equal(second.request.id, first.request.id);
+  store.db.prepare("UPDATE incoming_friend_requests SET status='held_unknown' WHERE id=?").run(first.request.id);
+  const third = store.createIncomingFriendRequest({ userId: '123456', flag: 'flag-3' });
+  assert.equal(third.created, false, 'held_unknown 不能被绕过');
+  assert.equal(third.request.id, first.request.id);
+});
+
+test('好友请求/提案按 userId 过滤，不被全局 500 条上限截掉', (t) => {
+  const dir = fs.mkdtempSync(path.join(root, 'incoming-friend-window-'));
+  const store = new IdentityStore({ dataDir: dir });
+  t.after(() => store.close?.());
+  const now = Date.now();
+  const request = store.db.prepare(`
+    INSERT INTO incoming_friend_requests (id, request_flag, uin, comment, status, created_at, updated_at)
+    VALUES (?, ?, ?, '', 'pending', ?, ?)
+  `);
+  const proposal = store.db.prepare(`
+    INSERT INTO friend_proposals (id, uin, source_chat_key, reason_code, reason, status, created_at, updated_at)
+    VALUES (?, ?, 'group:1', 'manual', '', 'pending', ?, ?)
+  `);
+  for (let i = 0; i < 501; i += 1) {
+    request.run(`fr_other_${i}`, `flag-other-${i}`, `9${String(i).padStart(5, '0')}`, now + i, now + i);
+    proposal.run(`fp_other_${i}`, `9${String(i).padStart(5, '0')}`, now + i, now + i);
+  }
+  request.run('fr_target', 'flag-target', '123456', now - 1000, now - 1000);
+  proposal.run('fp_target', '123456', now - 1000, now - 1000);
+  assert.equal(store.listIncomingFriendRequests({ limit: 500 }).some((row) => row.userId === '123456'), false);
+  assert.equal(store.listIncomingFriendRequests({ userId: '123456' })[0].id, 'fr_target');
+  assert.equal(store.listFriendProposals({ limit: 500 }).some((row) => row.userId === '123456'), false);
+  assert.equal(store.listFriendProposals({ userId: '123456' })[0].id, 'fp_target');
 });

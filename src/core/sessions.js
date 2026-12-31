@@ -863,7 +863,8 @@ export class SessionRegistry {
         cachedTokens = data.cachedTokens || 0;
         runs = data.runs || 0;
         webSearchCount = data.webSearchCount || 0;
-        estimatedYuan = Number(data.estimatedYuan) || 0;
+        const loadedYuan = Number(data.estimatedYuan);
+        estimatedYuan = Number.isFinite(loadedYuan) && loadedYuan >= 0 ? loadedYuan : 0;
         unpricedRuns = Number(data.unpricedRuns) || 0;
         byFeature = data.byFeature && typeof data.byFeature === 'object' && !Array.isArray(data.byFeature)
           ? data.byFeature : {};
@@ -894,7 +895,8 @@ export class SessionRegistry {
           at: Date.now(),
           vendor: s.vendor || vendorOfConfig(cfgNow)
         });
-        inFlightCost = Number(est?.cost) || 0;
+        inFlightCost = Number(est?.cost);
+        if (!Number.isFinite(inFlightCost) || inFlightCost < 0) inFlightCost = 0;
         estimatedYuan += inFlightCost;
         if (total > 0 && est?.unpriced === true) unpricedRuns += 1;
       } catch { /* 估价失败不影响 token 统计（最坏情况＝这项当天少算） */ }
@@ -972,8 +974,10 @@ export class SessionRegistry {
         // 拿当前配置倒推历史是错的（vendorOfConfig 注释同款约定）。
         vendor: vendor || vendorOfConfig(cfgNow)
       });
-      cost = Number(est?.cost) || 0;
-      data.estimatedYuan = (Number(data.estimatedYuan) || 0) + cost;
+      cost = Number(est?.cost);
+      if (!Number.isFinite(cost) || cost < 0) cost = 0;
+      const priorYuan = Number(data.estimatedYuan);
+      data.estimatedYuan = (Number.isFinite(priorYuan) && priorYuan >= 0 ? priorYuan : 0) + cost;
       if (delta.totalTokens > 0 && est?.unpriced === true) data.unpricedRuns = (Number(data.unpricedRuns) || 0) + 1;
     } catch { /* 估价失败不影响用量累加（最坏情况＝这项当天少算） */ }
     const key = String(feature || 'external').slice(0, 40) || 'external';

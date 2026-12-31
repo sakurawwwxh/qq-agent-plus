@@ -59,9 +59,10 @@ export function registerLifeFeedRoutes(router, deps = {}) {
     const source = itemSource.startsWith('plugin:')
       ? '插件见闻'
       : (itemSource === 'rss' ? 'RSS 见闻' : 'B 站见闻');
-    const note = `【系统提醒】可以分享这条${source}：${sanitizeUserText(String(item.title ?? ''))}`
+    const safeId = String(item.id ?? '').replace(/[^\w-]/g, '').slice(0, 120);
+    const note = (`【系统提醒】可以分享这条${source}：${sanitizeUserText(String(item.title ?? ''))}`
       + `（UP：${sanitizeUserText(String(item.up ?? ''))}）${sanitizeUserText(String(item.url ?? ''))}。`
-      + `请调用 share_bilibili（bvid=${item.id}，comment=你的一句话）发送标题链接和封面，不要用 send_message 重复发链接。`
+      + `请调用 share_bilibili（bvid=${safeId}，comment=你的一句话）发送标题链接和封面，不要用 send_message 重复发链接。`)
       .slice(0, 600);
     const wake = orchestrator.requestManualWake(chatKey, { wakeNote: note });
     if (!wake.ok) {

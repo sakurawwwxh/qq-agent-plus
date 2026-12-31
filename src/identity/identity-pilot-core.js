@@ -821,12 +821,12 @@ export class IdentityPilotManager {
         controller.abort(new Error('对方已经成为好友'));
       }
     }
-    const related = this.identityStore.listIncomingFriendRequests({ limit: 500 })
+    const related = this.identityStore.listIncomingFriendRequests({ userId, limit: 500 })
       .filter((request) =>
         request.userId === String(userId)
         && ['pending', 'deciding', 'approved', 'held_unknown', 'failed']
           .includes(request.status));
-    const relatedProposals = this.identityStore.listFriendProposals({ limit: 500 })
+    const relatedProposals = this.identityStore.listFriendProposals({ userId, limit: 500 })
       .filter((proposal) =>
         proposal.userId === String(userId)
         && ['pending', 'approved_manual', 'dispatching', 'sent', 'held_unknown', 'failed']

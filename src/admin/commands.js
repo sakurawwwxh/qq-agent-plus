@@ -128,7 +128,7 @@ export function createCommandService({
         });
         return { handled: true, reply: formatRecall(result) };
       }
-      const sendMatch = /^发到群\s+(?:群\s*)?([^\s：:]+)\s*[：:]?\s*([\s\S]+)$/.exec(text);
+      const sendMatch = /^发到群\s+(?:群\s*)?((?:group\s*[:：]\s*)?[^\s：:]+)(?:\s+|[：:]\s*)([\s\S]+)$/.exec(text);
       if (sendMatch) {
         const plan = await send.plan({
           actor: owner,
@@ -138,7 +138,7 @@ export function createCommandService({
         });
         return { handled: true, reply: plan.preview };
       }
-      const forwardMatch = /^转发到群\s+(?:群\s*)?([^\s：:]+)\s*$/.exec(text);
+      const forwardMatch = /^转发到群\s+(?:群\s*)?((?:group\s*[:：]\s*)?[^\s：:]+)\s*$/.exec(text);
       if (forwardMatch) {
         const messageId = extractReplyMid(event);
         if (!messageId) return { handled: true, reply: '请先引用一条消息，再发「转发到群 <群号>」。' };

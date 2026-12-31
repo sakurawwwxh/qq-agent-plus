@@ -113,7 +113,7 @@ export function replacementTargetPatch(cfg, channel, entry) {
       keys: { ...old.keys, [slot]: credentials }
     };
     if (provider === 'tencent') next.tencentEngineModelType = entry.model;
-    if (provider === 'baidu') next.baiduDevPid = Number(entry.model) || 1537;
+    if (provider === 'baidu') next.devPid = Number(entry.model) || 1537;
     return { asr: next };
   }
   if (channel === 'tts') {
@@ -135,7 +135,8 @@ export function replacementTargetPatch(cfg, channel, entry) {
     if (id === 'siliconflow' && !voice.startsWith(entry.model + ':')) voice = `${entry.model}:${voice.split(':').pop()}`;
     const next = { ...old, provider: service?.provider || 'openai', baseUrl,
       model: entry.model === 'default' ? '' : entry.model, voice,
-      apiKey: key, apiKeyService: id, keys: { ...old.keys, [id]: key }, voices: { ...old.voices, [id]: voice },
+      apiKey: key, apiKeyService: id, apiKeyHost: id === 'custom' ? asrEndpointHost(baseUrl) : '',
+      keys: { ...old.keys, [id]: key }, voices: { ...old.voices, [id]: voice },
       voiceSlots: { ...old.voiceSlots, ...(old.voice ? { [ttsVoiceSlot(old.baseUrl, old.model)]: old.voice } : {}), [voiceSlot]: voice }
     };
     if (['volc', 'minimax'].includes(next.provider)) requireKey(next.provider === 'volc' ? old.appId : old.groupId, next.provider === 'volc' ? '火山 AppID' : 'MiniMax GroupId');

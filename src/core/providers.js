@@ -15,8 +15,10 @@ export function setProviderKey(providerId, apiKey) {
   // 掩码 = "没改这一项"，不是"把 Key 设成 ******"。不挡的话掩码会落进 providerKeys，
   // 读取侧当它不存在（回退内联）、归档侧当它存在（跳过）—— 两边口径一反就丢 Key
   //（2026-10-04 复审 P3）。官方界面提交前会过滤，这里从入口也堵一道。
+  const existing = currentProviders().find((p) => p.id === providerId) || null;
+  if (!existing) return null;
   const key = String(apiKey ?? '').trim();
-  if (key === '******') return currentProviders().find((p) => p.id === providerId) || null;
+  if (key === '******') return existing;
   const keys = { ...(getConfig().providerKeys || {}) };
   if (key) keys[providerId] = key;
   else delete keys[providerId];

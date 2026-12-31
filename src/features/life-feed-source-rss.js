@@ -29,9 +29,52 @@ function stripTags(text) {
   return decoded.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+/** 线性提取标签内容：畸形未闭合标签不会退化成 O(n²)。 */
 function tag(block, name) {
-  const m = new RegExp(`<${name}\\b[^>]*>([\\s\\S]*?)</${name}>`, 'i').exec(block);
-  return m ? stripTags(m[1]) : '';
+  const lower = block.toLowerCase();
+  const open = `<${name.toLowerCase()}`;
+  const close = `</${name.toLowerCase()}>`;
+  let pos = 0;
+  while (pos < lower.length) {
+    const start = lower.indexOf(open, pos);
+    if (start < 0) return '';
+    const boundary = lower[start + open.length] || '';
+    if (boundary && !/[\s>]/.test(boundary)) { pos = start + open.length; continue; }
+    const gt = lower.indexOf('>', start);
+    if (gt < 0) return '';
+    const end = lower.indexOf(close, gt);
+    if (end < 0) return '';
+    return stripTags(block.slice(gt + 1, end));
+  }
+  return '';
+}
+
+function categoryTags(block) {
+  const lower = block.toLowerCase();
+  const out = [];
+  let pos = 0;
+  while (out.length < 6) {
+    const start = lower.indexOf('<category', pos);
+    if (start < 0) break;
+    const boundary = lower[start + 9] || '';
+    if (boundary && !/[\s>]/.test(boundary)) { pos = start + 9; continue; }
+    const gt = lower.indexOf('>', start);
+    if (gt < 0) break;
+    const head = block.slice(start, gt + 1);
+    const term = /\bterm=["']([^"']+)["']/i.exec(head);
+    let raw = term ? term[1] : '';
+    let next = gt + 1;
+    if (!term) {
+      const end = lower.indexOf('</category>', gt);
+      if (end < 0) break;
+      raw = block.slice(gt + 1, end);
+      next = end + '</category>'.length;
+    }
+    const text = stripTags(raw).slice(0, 30);
+    if (text) out.push(text);
+    pos = next;
+  }
+  return out;
 }
 
 function atomLink(block) {
@@ -84,7 +127,9 @@ export function parseRssFeed(xml, { feedUrl = '' } = {}) {
   const source = String(xml || '');
   let blocks = extractBlocks(source, 'item');
   if (!blocks.length) blocks = extractBlocks(source, 'entry');
-  const channelTitle = tag(source.slice(0, source.search(/<item\b|<entry\b/i) >>> 0), 'title');
+  if (!blocks.length) return [];
+  const headEnd = source.search(/<item\b|<entry\b/i);
+  const channelTitle = tag(source.slice(0, headEnd >= 0 ? headEnd : 0), 'title');
   let host = '';
   try { host = new URL(feedUrl).host.toLowerCase(); } catch { /* 保留空 */ }
   return blocks.map((block) => {
@@ -94,10 +139,7 @@ export function parseRssFeed(xml, { feedUrl = '' } = {}) {
     const desc = tag(block, 'description') || tag(block, 'summary') || tag(block, 'content');
     const published = tag(block, 'pubDate') || tag(block, 'published') || tag(block, 'updated');
     const pubMs = Date.parse(published) || 0;
-    const tags = [...block.matchAll(/<category\b[^>]*(?:term=["']([^"']+)["']|>([\s\S]*?)<\/category>)/gi)]
-      .map((m) => stripTags(m[1] || m[2] || '').slice(0, 30))
-      .filter(Boolean)
-      .slice(0, 6);
+    const tags = categoryTags(block);
     return {
       id: `rss-${crypto.createHash('sha1').update(url).digest('hex').slice(0, 20)}`,
       title: title.slice(0, 200),

@@ -83,6 +83,30 @@ test('发到群 → 预览；确认 → 后台发送；撤回 → 结果', async
   assert.equal(calls.at(-1)[1].latest, true);
 });
 
+test('发到群/转发到群支持群名和 group: 前缀，但目标和正文必须有分隔符', async () => {
+  const { service, calls } = fixture();
+  assert.equal((await service.handle(event('发到群 测试群 大家好'))).reply, 'PREVIEW');
+  assert.equal(calls.at(-1)[1].targetsInput[0], '测试群');
+  assert.equal(calls.at(-1)[1].itemsInput[0].text, '大家好');
+
+  assert.equal((await service.handle(event('发到群 group:433397830：你好'))).reply, 'PREVIEW');
+  assert.equal(calls.at(-1)[1].targetsInput[0], 'group:433397830');
+  assert.equal(calls.at(-1)[1].itemsInput[0].text, '你好');
+
+  assert.equal((await service.handle(event('发到群 433397830：你好'))).reply, 'PREVIEW');
+  assert.equal(calls.at(-1)[1].targetsInput[0], '433397830');
+
+  // 没有分隔符时不能把「123hello」当成群号+正文
+  assert.equal((await service.handle(event('发到群 123hello'))).handled, false);
+
+  const forwarded = await service.handle(event('转发到群 测试群', {
+    message: [{ type: 'reply', data: { id: '88' } }, { type: 'text', data: { text: '转发到群 测试群' } }]
+  }));
+  assert.equal(forwarded.reply, 'PREVIEW');
+  assert.equal(calls.at(-1)[1].targetsInput[0], '测试群');
+  assert.equal(calls.at(-1)[1].itemsInput[0].messageId, '88');
+});
+
 test('转发到群读取引用消息；没有引用时给出可读提示', async () => {
   const { service, calls } = fixture();
   const noReply = await service.handle(event('转发到群 433397830'));

@@ -39,6 +39,11 @@ test('Atom 优先选 rel=alternate，不把 enclosure 音频当文章链接', ()
   assert.equal(items[0].url, 'https://example.com/episode');
 });
 
+test('没有 item/entry 的文档直接返回空，不再对整份文档找 title', () => {
+  const huge = `<title>${'x'.repeat(2 * 1024 * 1024)}</title>`;
+  assert.deepEqual(parseRssFeed(huge), []);
+});
+
 test('畸形 feed 不会因为大量未闭合 item 卡死，超长字段被截断', () => {
   const xml = '<item'.repeat(5000);
   assert.deepEqual(parseRssFeed(xml), []);

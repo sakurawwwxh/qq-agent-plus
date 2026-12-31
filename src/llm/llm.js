@@ -694,10 +694,12 @@ export function estimateCost(usage, opts = {}) {
   const peak = Boolean(tier?.peak);
   const hasPeakTiers = Boolean(p.peak);
 
-  const cost =
+  const rawCost =
     (freshTokens / 1_000_000) * inPrice +
     (cachedTokens / 1_000_000) * cachedPrice +
     (completionTokens / 1_000_000) * outPrice;
+  // 价格表/第三方探价可能带负数或 Infinity；不能让它倒扣预算，也不能让 JSON 写成 null。
+  const cost = Number.isFinite(rawCost) && rawCost >= 0 ? rawCost : 0;
 
   return {
     cost,

@@ -22,8 +22,9 @@ export async function callJson(fetchFn, url, { method = 'POST', headers = {}, bo
       body: JSON.stringify(body),
       signal: controller.signal
     });
-    // 有界读：TTS 网关的 JSON 响应正常远小于 1MB，超限视为上游异常并中断（2026-10-09 审查）
-    const text = await readTextBounded(res, 1024 * 1024);
+    // 有界读：MiniMax hex / 豆包 WAV 的 base64 音频正常语长就可能超过 1MB，
+    // 太小会把合法语音截成 BODY_TOO_LARGE；8MB 仍能兜住上游失控。
+    const text = await readTextBounded(res, 8 * 1024 * 1024);
     let parsed = null;
     try { parsed = JSON.parse(text); } catch { /* 下面按原文报错 */ }
     return { ok: res.ok, status: res.status, parsed, text };

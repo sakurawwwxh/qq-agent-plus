@@ -418,9 +418,10 @@ function matchModelId(modelId, table, aliases, at = 0) {
   if (!candidates.length || !keys.length) return null;
 
   for (const cand of candidates) {
-    const alias = aliasTargetAt(aliases[cand.id], at);
-    if (alias && table[alias]) {
-      const ranged = typeof aliases[cand.id] === 'object';
+    const aliasSource = Object.hasOwn(aliases || {}, cand.id) ? aliases[cand.id] : null;
+    const alias = aliasTargetAt(aliasSource, at);
+    if (alias && Object.hasOwn(table, alias)) {
+      const ranged = typeof aliasSource === 'object';
       return {
         ...table[alias],
         matched: alias,
@@ -428,7 +429,7 @@ function matchModelId(modelId, table, aliases, at = 0) {
         via: `${cand.id} → ${alias}${ranged ? '（按该时段的别名规则）' : ''}`
       };
     }
-    if (table[cand.id]) {
+    if (Object.hasOwn(table, cand.id)) {
       return { ...table[cand.id], matched: cand.id, confidence: cand.confidence, via: cand.via };
     }
   }
@@ -476,16 +477,16 @@ let EFFECTIVE_ALIASES = MODEL_ALIASES;     // 内置 + 远程的合并视图
 
 /** 注入远程价格表（已校验的条目）与别名。传 {} 即退回纯内置表。 */
 export function setRemotePrices(map, aliases = null) {
-  REMOTE_OVERRIDES = (map && typeof map === 'object') ? map : {};
+  REMOTE_OVERRIDES = safePriceTable(map);
   EFFECTIVE_PRICES = Object.keys(REMOTE_OVERRIDES).length
-    ? { ...OFFICIAL_PRICES, ...REMOTE_OVERRIDES }
+    ? Object.assign(Object.create(null), OFFICIAL_PRICES, REMOTE_OVERRIDES)
     : OFFICIAL_PRICES;
 
-  const nextAliases = {};
+  const nextAliases = Object.create(null);
   if (aliases && typeof aliases === 'object' && !Array.isArray(aliases)) {
     for (const [from, to] of Object.entries(aliases)) {
       const key = String(from ?? '').trim().toLowerCase();
-      if (!key) continue;
+      if (!key || UNSAFE_PRICE_KEYS.has(key)) continue;
       // 字符串 = 永久别名；对象 = 带时间区间（{ to, from?, until?, note? }）
       if (typeof to === 'string') {
         const value = to.trim().toLowerCase();
@@ -533,14 +534,25 @@ export function listModelAliases() {
    它在查价链里排在"用户手填的渠道价"之后、"用户手填的通用价"之前 ——
    渠道身份比通用模型身份更具体，而用户手填永远可以覆盖它。
    ══════════════════════════════════════════════════════════════ */
-let CHANNEL_PRICES = {};
+let CHANNEL_PRICES = Object.create(null);
+const UNSAFE_PRICE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function safePriceTable(prices) {
+  const out = Object.create(null);
+  if (!prices || typeof prices !== 'object' || Array.isArray(prices)) return out;
+  for (const [id, entry] of Object.entries(prices)) {
+    if (!id || UNSAFE_PRICE_KEYS.has(id) || !entry || typeof entry !== 'object') continue;
+    out[id] = { ...entry };
+  }
+  return out;
+}
 
 /** 注入某个渠道的价目（传 null/{} 即撤掉）。 */
 export function setChannelPrices(vendor, prices) {
   const key = String(vendor || '').trim();
-  if (!key) return;
-  const table = (prices && typeof prices === 'object' && Object.keys(prices).length) ? prices : null;
-  if (table) CHANNEL_PRICES[key] = table;
+  if (!key || UNSAFE_PRICE_KEYS.has(key)) return;
+  const table = safePriceTable(prices);
+  if (Object.keys(table).length) CHANNEL_PRICES[key] = table;
   else delete CHANNEL_PRICES[key];
 }
 
@@ -911,13 +923,17 @@ export function resolveModelPrice(modelId, cfg, priceTable = null, options = {})
 
   // ⑥ 全局兜底单价：老配置在"不用官方价"模式下的主力路径。
   //    官方价开着时不生效 —— 否则"未定价"会被一个粗估数字悄悄藏起来（老语义，别改）。
-  const fi = Number(api.priceInputPerM) || 0;
-  const fo = Number(api.priceOutputPerM) || 0;
+  const unitPrice = (value) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  };
+  const fi = unitPrice(api.priceInputPerM);
+  const fo = unitPrice(api.priceOutputPerM);
   if (!officialEnabled && (fi || fo)) {
     return {
       in: fi,
       out: fo,
-      cached: Number(api.priceCachedPerM) || fi,
+      cached: unitPrice(api.priceCachedPerM) || fi,
       peak: null, image: null,
       billing: 'token', amount: 0, period: 'month',
       source: 'manual',
@@ -988,7 +1004,8 @@ function hasManualPrice(entry) {
   for (const key of ['in', 'out']) {
     const value = entry[key];
     if (value === undefined || value === null || String(value).trim() === '') continue;
-    if (Number.isFinite(Number(value))) return true;
+    const n = Number(value);
+    if (Number.isFinite(n) && n >= 0) return true;
   }
   return false;
 }
@@ -997,10 +1014,11 @@ function customPrice(entry, { source, matched, via, locked }) {
   const { billing, amount, period } = billingOf(entry);
   // 包月/不计费的条目不按 token 计价：单价 0，成本口径由 billing 决定
   const perToken = billing === 'token';
+  const price = (value) => { const n = Number(value); return Number.isFinite(n) && n >= 0 ? n : 0; };
   return {
-    in: perToken ? Number(entry.in) || 0 : 0,
-    out: perToken ? Number(entry.out) || 0 : 0,
-    cached: perToken ? (entry.cached == null ? Number(entry.in) || 0 : Number(entry.cached) || 0) : 0,
+    in: perToken ? price(entry.in) : 0,
+    out: perToken ? price(entry.out) : 0,
+    cached: perToken ? (entry.cached == null ? price(entry.in) : price(entry.cached)) : 0,
     peak: perToken ? (entry.peak || null) : null,
     image: null,
     billing,
@@ -1046,10 +1064,10 @@ export function priceKind(price) {
 /** 在一张价格表里匹配模型（供前端用本地数据算，不依赖接口往返）。 */
 export function matchPriceTable(modelId, table, aliases = null, at = 0) {
   const list = Array.isArray(table) ? table : Object.entries(table || {}).map(([id, e]) => ({ id, ...e }));
-  const map = {};
+  const map = Object.create(null);
   for (const entry of list) {
     const key = String(entry?.id ?? '').trim().toLowerCase();
-    if (key) map[key] = entry;
+    if (key && !UNSAFE_PRICE_KEYS.has(key)) map[key] = entry;
   }
   return matchModelId(modelId, map, aliases || EFFECTIVE_ALIASES, Number(at) || 0);
 }

@@ -19,6 +19,11 @@ import { initPriceFeed } from '../../pricing/price-feed.js';
 import { initChannelPrices } from '../../pricing/channel-prices.js';
 import { sanitizeConfigSecrets } from '../../core/secret-keys.js';
 
+const hostOfUrl = (value) => {
+  try { return new URL(String(value || '')).host.toLowerCase(); } catch { return ''; }
+};
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function registerConfigRoutes(router, deps = {}) {
   const json = deps.json;
   const readBody = deps.readBody;
@@ -347,9 +352,6 @@ export function registerConfigRoutes(router, deps = {}) {
       const apiGuard = sectionBody(patch.api);
       const apiReplacement = Boolean(patch.api.__replace__ && typeof patch.api.__replace__ === 'object'
         && !Array.isArray(patch.api.__replace__));
-      const hostOfUrl = (value) => {
-        try { return new URL(String(value || '')).host.toLowerCase(); } catch { return ''; }
-      };
       const nextBase = apiGuard.baseUrl !== undefined ? apiGuard.baseUrl : cfgNow.api?.baseUrl;
       if (hostOfUrl(nextBase) !== hostOfUrl(cfgNow.api?.baseUrl)) {
         // 即使同一表单里还提交了 extraBody，也以清空为准：其中可能含 hasXxx 回填出的
@@ -729,7 +731,20 @@ export function registerConfigRoutes(router, deps = {}) {
             const submitted = String(next.apiKey ?? '').trim();
             if (!submitted || submitted === '******') {
               const prev = stored.get(String(next.id || ''));
-              if (prev && String(prev.apiKey || '').trim()) next.apiKey = prev.apiKey;
+              // Key 只跟 (type, host) 走：改了搜索服务地址/类型却按 id 沿用旧 Key，
+              // 等于把旧服务商的凭据发给新端点。
+              const nextType = next.type !== undefined ? next.type : prev?.type;
+              const nextBase = next.baseUrl !== undefined ? next.baseUrl : prev?.baseUrl;
+              const prevHost = hostOfUrl(prev?.baseUrl);
+              const nextHost = hostOfUrl(nextBase);
+              const sameTarget = Boolean(prev)
+                && String(prev.type ?? '') === String(nextType ?? '')
+                // URL 解析失败（老配置里有不带协议的地址）时退回原始字符串比较：
+                // 没改地址就保留 Key，改了就一定不能沿用。
+                && (nextHost
+                  ? prevHost === nextHost
+                  : String(prev.baseUrl ?? '') === String(nextBase ?? ''));
+              if (sameTarget && String(prev.apiKey || '').trim()) next.apiKey = prev.apiKey;
               else delete next.apiKey;
             }
             return next;
@@ -745,14 +760,26 @@ export function registerConfigRoutes(router, deps = {}) {
       if (Array.isArray(mcpBody.servers)) {
         const stored = new Map((cfgNow.mcp?.servers || []).map((server) => [String(server?.id || ''), server]));
         mcpBody.servers = mcpBody.servers.map((server) => {
-          const prev = stored.get(String(server?.id || ''));
-          if (!prev) return server;
+          if (!server || typeof server !== 'object') return server;
+          const prev = stored.get(String(server.id || '')) || null;
+          // command/url/transport 变了就是另一个 server：不能再按 id 恢复旧 env/args 里的密钥。
+          const sameTarget = Boolean(prev)
+            && String(prev.command ?? '') === String(server.command !== undefined ? server.command : prev.command ?? '')
+            && String(prev.url ?? '') === String(server.url !== undefined ? server.url : prev.url ?? '')
+            && String(prev.transport ?? '') === String(server.transport !== undefined ? server.transport : prev.transport ?? '');
           const env = { ...(server.env || {}) };
           for (const [key, value] of Object.entries(env)) {
-            if (String(value) === '******' && prev.env?.[key]) env[key] = prev.env[key];
+            if (UNSAFE_OBJECT_KEYS.has(key)) { delete env[key]; continue; }
+            if (String(value) !== '******') continue;
+            if (sameTarget && Object.hasOwn(prev.env || {}, key)) env[key] = prev.env[key];
+            else delete env[key];
           }
           const args = Array.isArray(server.args)
-            ? server.args.map((arg, index) => (arg === '******' && prev.args?.[index] ? prev.args[index] : arg))
+            ? server.args
+              .map((arg, index) => (arg === '******'
+                ? (sameTarget ? prev.args?.[index] : undefined)
+                : arg))
+              .filter((arg) => arg !== undefined)
             : server.args;
           return { ...server, env, args };
         });

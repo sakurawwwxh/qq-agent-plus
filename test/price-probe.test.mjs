@@ -112,6 +112,14 @@ test('候选地址：站点根优先，去重，也能直接填 /api/pricing', (
   assert.deepEqual(probe.probeCandidates(''), []);
 });
 
+test('one-api 倍率乘法溢出成 Infinity 的条目直接跳过', () => {
+  const { prices: table, skipped } = probe.oneApiPricesToTable({
+    data: [{ model_name: 'overflow', model_ratio: 1e308, completion_ratio: 1e308 }]
+  }, 7.2);
+  assert.equal(table.overflow, undefined);
+  assert.ok(skipped > 0);
+});
+
 test('渠道价目表参与查价：手填的价仍然优先', () => {
   prices.setChannelPrices('demo-渠道', { 'my-model': { in: 0.8, out: 3.2 } });
   try {

@@ -105,6 +105,12 @@ export function oneApiPricesToTable(payload, usdRate) {
     const completionRatio = num(item?.completion_ratio) || 1;
     const inPrice = modelRatio * 2 * groupRatio * rate;
     const outPrice = inPrice * completionRatio;
+    // 第三方价目表可能返回巨大倍率，乘法溢出成 Infinity；JSON.stringify 会把它写成 null，
+    // 下一次读取 estimatedYuan 就归零，日预算直接被绕过。跳过这类条目。
+    if (!Number.isFinite(inPrice) || !Number.isFinite(outPrice) || inPrice < 0 || outPrice < 0) {
+      skipped += 1;
+      continue;
+    }
     prices[model] = {
       in: Number(inPrice.toFixed(6)),
       out: Number(outPrice.toFixed(6)),

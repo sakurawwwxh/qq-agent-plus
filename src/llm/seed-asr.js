@@ -83,12 +83,19 @@ export async function seedAsrTranscribe(pcmBuffer, {
     const onAbort = () => finish(reject, signal?.reason ?? new Error('已中止'));
     signal?.addEventListener('abort', onAbort, { once: true });
     ws.on('open', () => {
-      ws.send(frameJson({
-        user: { uid: 'qq-agent' },
-        audio: { format: 'pcm', codec: 'raw', rate: 16000, bits: 16, channel: 1 },
-        request: { model_name: 'bigmodel', enable_itn: true, enable_punc: true,
-                   enable_ddc: true, show_utterances: true, enable_nonstream: false }
-      }));
+      if (done) return;
+      try {
+        ws.send(frameJson({
+          user: { uid: 'qq-agent' },
+          audio: { format: 'pcm', codec: 'raw', rate: 16000, bits: 16, channel: 1 },
+          request: { model_name: 'bigmodel', enable_itn: true, enable_punc: true,
+                     enable_ddc: true, show_utterances: true, enable_nonstream: false }
+        }));
+      } catch (error) {
+        // 取消/关闭与 open 回调撞车时 ws.send 会同步抛；这里不接就会冒到进程顶层。
+        finish(reject, error);
+        return;
+      }
       const CHUNK = 64000;
       let seq = 1; // full request 占全局 seq=1，audio 从 2 开始
       let i = 0;

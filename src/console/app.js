@@ -2137,8 +2137,9 @@ function buildApp({
     const text = Buffer.concat(chunks).toString('utf8');
     if (!text) return {};
     try {
-      return JSON.parse(text);
-    } catch {
+      const parsed = JSON.parse(text); if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Object.assign(new Error('请求体必须是 JSON 对象'), { httpStatus: 400 }); return parsed;
+    } catch (error) {
+      if (error?.httpStatus) throw error;
       throw Object.assign(new Error('请求体不是合法 JSON'), { httpStatus: 400 });
     }
   }

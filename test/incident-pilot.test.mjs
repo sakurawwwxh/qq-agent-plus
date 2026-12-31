@@ -203,7 +203,6 @@ test('disabled existing pilot remains readable but cannot mutate or capture', as
     emit: () => {},
     log: () => {}
   });
-  t.after(() => reader.stop());
   const status = reader.openExisting();
   assert.equal(status.active, false);
   assert.equal(status.exists, true);
@@ -213,4 +212,7 @@ test('disabled existing pilot remains readable but cannot mutate or capture', as
   assert.equal(reader.get(incident.id).message, 'saved');
   assert.equal(reader.capture(new Error('ignored')), null);
   assert.throws(() => reader.setChatControl('group:1', { mode: 'blocked' }), /未启用/);
+  // 必须先关 reader 再让 fixture 的 after 删目录：Windows 上库还开着时 rmSync
+  // 会按文件反复重试，清理时间会把整个测试拖成超时。
+  await reader.stop();
 });

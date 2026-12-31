@@ -437,6 +437,25 @@ test('手填全 0 的价 = 明确写出来的免费，不再回落到官方表',
   assert.notEqual(prices.resolveModelPrice(CURRENT, empty, null, {}).source, 'custom');
 });
 
+test('负数/原型键的价格不会倒扣预算，也不会污染渠道表', () => {
+  const negative = { api: { model: 'x', useOfficialPrice: false, modelPrices: { x: { in: -10, out: -20 } }, priceInputPerM: 1, priceOutputPerM: 1 } };
+  const p = prices.resolveModelPrice('x', negative, null, {});
+  assert.ok(p.in >= 0 && p.out >= 0, '负数单价不能进入成本计算');
+
+  const fallback = prices.resolveModelPrice('no-such-model-xyz', {
+    api: { useOfficialPrice: false, priceInputPerM: -5, priceOutputPerM: 2 }
+  }, null, {});
+  assert.deepEqual({ in: fallback.in, out: fallback.out }, { in: 0, out: 2 },
+    '全局兜底单价也不能把负数带进估算');
+
+  prices.setChannelPrices('__proto__', { polluted: { in: 1, out: 1 } });
+  assert.equal(prices.channelPriceCount('__proto__'), 0, '__proto__ 不能作为渠道键');
+  assert.equal({}.polluted, undefined);
+
+  const proto = prices.resolveModelPrice('toString', { api: { useOfficialPrice: true } }, null, {});
+  assert.equal(proto.unpriced, true, '原型属性不能被当成官方价命中');
+});
+
 test('渠道倍率填 0 = 这个渠道不花钱（不再被当成没填而按原价算）', () => {
   const cfg = { api: { model: CURRENT, useOfficialPrice: true, costMode: 'multiplier', costMultiplier: 0 } };
   const p = priceOf(CURRENT, cfg, { vendor: 'cmd' });

@@ -1472,45 +1472,40 @@ export class IdentityStore {
     const requestFlag = String(flag || '').trim().slice(0, 500);
     if (!uin) throw new Error('好友请求必须包含有效 QQ 号');
     if (!requestFlag) throw new Error('好友请求缺少 OneBot flag');
-    const existing = this.db.prepare(`
-      SELECT r.*, p.primary_name
-      FROM incoming_friend_requests r
-      LEFT JOIN people p ON p.uin=r.uin
-      WHERE r.request_flag=?
-    `).get(requestFlag);
-    if (existing) return { created: false, request: incomingRequestView(existing) };
-    const openForUser = this.db.prepare(`
-      SELECT r.*, p.primary_name
-      FROM incoming_friend_requests r
-      LEFT JOIN people p ON p.uin=r.uin
-      WHERE r.uin=? AND r.status='pending'
-      ORDER BY r.created_at DESC LIMIT 1
-    `).get(uin);
-    if (openForUser) {
-      this.db.prepare(`
-        UPDATE incoming_friend_requests
-        SET request_flag=?, comment=?, updated_at=?
-        WHERE id=? AND status='pending'
-      `).run(requestFlag, cleanMemory(comment), now, openForUser.id);
-      return {
-        created: false,
-        refreshed: true,
-        request: this.getIncomingFriendRequest(openForUser.id)
-      };
+    // 去重和插入必须在同一个 IMMEDIATE 事务里：两个并发请求否则会各建一条 pending。
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.db.prepare('SELECT r.*, p.primary_name FROM incoming_friend_requests r LEFT JOIN people p ON p.uin=r.uin WHERE r.request_flag=?').get(requestFlag);
+      if (existing) {
+        this.db.exec('COMMIT');
+        return { created: false, request: incomingRequestView(existing) };
+      }
+      const openForUser = this.db.prepare("SELECT r.*, p.primary_name FROM incoming_friend_requests r LEFT JOIN people p ON p.uin=r.uin WHERE r.uin=? AND r.status IN ('pending','deciding','approved','held_unknown') ORDER BY r.created_at DESC LIMIT 1").get(uin);
+      if (openForUser) {
+        // 只有 pending 可以刷新 flag/正文；deciding/approved/held_unknown 是在途或已处理，
+        // 新请求不能把它改写回 pending，也不能借此绕过 held_unknown 禁重。
+        if (openForUser.status === 'pending') {
+          this.db.prepare("UPDATE incoming_friend_requests SET request_flag=?, comment=?, updated_at=? WHERE id=? AND status='pending'").run(requestFlag, cleanMemory(comment), now, openForUser.id);
+        }
+        this.db.exec('COMMIT');
+        return {
+          created: false,
+          refreshed: openForUser.status === 'pending',
+          request: this.getIncomingFriendRequest(openForUser.id)
+        };
+      }
+      const pending = Number(this.db.prepare("SELECT COUNT(*) AS n FROM incoming_friend_requests WHERE status='pending'").get().n) || 0;
+      if (pending >= Math.min(500, Math.max(1, Number(maxPending) || 50))) {
+        throw new Error('待审批入站好友请求已达上限');
+      }
+      const id = `fr_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
+      this.db.prepare("INSERT INTO incoming_friend_requests (id, request_flag, uin, comment, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?)").run(id, requestFlag, uin, cleanMemory(comment), now, now);
+      this.db.exec('COMMIT');
+      return { created: true, request: this.getIncomingFriendRequest(id) };
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* 事务已结束 */ }
+      throw error;
     }
-    const pending = Number(this.db.prepare(`
-      SELECT COUNT(*) AS n FROM incoming_friend_requests WHERE status='pending'
-    `).get().n) || 0;
-    if (pending >= Math.min(500, Math.max(1, Number(maxPending) || 50))) {
-      throw new Error('待审批入站好友请求已达上限');
-    }
-    const id = `fr_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
-    this.db.prepare(`
-      INSERT INTO incoming_friend_requests (
-        id, request_flag, uin, comment, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'pending', ?, ?)
-    `).run(id, requestFlag, uin, cleanMemory(comment), now, now);
-    return { created: true, request: this.getIncomingFriendRequest(id) };
   }
 
   getIncomingFriendRequest(id) {
@@ -1522,23 +1517,22 @@ export class IdentityStore {
     `).get(String(id || '').trim()));
   }
 
-  listIncomingFriendRequests({ status = '', limit = 100 } = {}) {
+  listIncomingFriendRequests({ status = '', userId = '', limit = 100 } = {}) {
     const normalizedStatus = String(status || '').trim();
+    const uin = String(userId || '').trim();
     const size = Math.min(500, Math.max(1, Number(limit) || 100));
-    const rows = normalizedStatus
-      ? this.db.prepare(`
+    const where = [];
+    const args = [];
+    if (normalizedStatus) { where.push('r.status=?'); args.push(normalizedStatus); }
+    if (uin) { where.push('r.uin=?'); args.push(uin); }
+    args.push(size);
+    const rows = this.db.prepare(`
           SELECT r.*, p.primary_name
           FROM incoming_friend_requests r
           LEFT JOIN people p ON p.uin=r.uin
-          WHERE r.status=?
+          ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
           ORDER BY r.created_at DESC LIMIT ?
-        `).all(normalizedStatus, size)
-      : this.db.prepare(`
-          SELECT r.*, p.primary_name
-          FROM incoming_friend_requests r
-          LEFT JOIN people p ON p.uin=r.uin
-          ORDER BY r.created_at DESC LIMIT ?
-        `).all(size);
+        `).all(...args);
     return rows.map(incomingRequestView);
   }
 
@@ -1642,25 +1636,23 @@ export class IdentityStore {
     return this.getIncomingFriendRequest(id);
   }
 
-  listFriendProposals({ status = '', limit = 100 } = {}) {
+  listFriendProposals({ status = '', userId = '', limit = 100 } = {}) {
     const normalizedStatus = String(status || '').trim();
+    const uin = String(userId || '').trim();
     const size = Math.min(500, Math.max(1, Number(limit) || 100));
-    const rows = normalizedStatus
-      ? this.db.prepare(`
+    const where = [];
+    const args = [];
+    if (normalizedStatus) { where.push('fp.status=?'); args.push(normalizedStatus); }
+    if (uin) { where.push('fp.uin=?'); args.push(uin); }
+    args.push(size);
+    const rows = this.db.prepare(`
           SELECT fp.*, p.primary_name
           FROM friend_proposals fp
           LEFT JOIN people p ON p.uin=fp.uin
-          WHERE fp.status=?
+          ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
           ORDER BY fp.created_at DESC
           LIMIT ?
-        `).all(normalizedStatus, size)
-      : this.db.prepare(`
-          SELECT fp.*, p.primary_name
-          FROM friend_proposals fp
-          LEFT JOIN people p ON p.uin=fp.uin
-          ORDER BY fp.created_at DESC
-          LIMIT ?
-        `).all(size);
+        `).all(...args);
     return rows.map(proposalView);
   }
 
