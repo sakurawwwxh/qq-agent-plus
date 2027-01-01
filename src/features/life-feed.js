@@ -889,14 +889,24 @@ export class LifeFeedManager {
     const item = this.state.candidates.find((candidate) => candidate.id === key);
     if (!item) {
       // 候选可能已被并发的第一次分享移除；shared/skip 仍要把占位清掉，不能留下
-      // 一条永远占着额度的 share-reserved。
+      // 一条永远占着额度的 share-reserved。同一天已经记过 shared/skip 的重复回写
+      // 按幂等成功返回：share_bilibili 成功后模型常会再调一次 feedback，不能报错。
+      const day = dayKey(this.now());
+      const before = this.state.records.length;
       if (verb === 'shared' || verb === 'skip') {
-        const day = dayKey(this.now());
-        const before = this.state.records.length;
         this.state.records = this.state.records.filter((record) =>
           !(record.id === key && record.day === day && record.action === 'share-reserved'));
-        if (this.state.records.length !== before) this.#save();
       }
+      const changed = this.state.records.length !== before;
+      if (verb === 'shared' || verb === 'skip') {
+        const recorded = this.state.records.some((record) =>
+          record.id === key && record.day === day && record.action === verb);
+        if (recorded) {
+          if (changed) this.#save();
+          return { ok: true, action: verb, alreadyRecorded: true };
+        }
+      }
+      if (changed) this.#save();
       return { ok: false, error: '候选不存在' };
     }
     if (verb === 'more_like_this') {

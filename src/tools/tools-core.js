@@ -1966,7 +1966,8 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           const count = Math.max(1, Math.min(3, Math.round(Number(args.count) || 2)));
           const topic = safeSlice(String(args.topic ?? ''), 20);
           const result = feed.next({ count, topic, manual: humanShare });
-          if (result.error) return err(result.error);
+          // 额度用完/没有候选是正常业务状态，不生成异常隔离记录。
+          if (result.error) return err(result.error, { reportIncident: false });
           return ok({
             items: result.items.map((item) => ({
               bvid: item.id,
@@ -1990,7 +1991,7 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
     },
     {
       name: 'life_feed_feedback',
-      description: '回写生活层：shared=已经分享到群里；skip=这条不想用；more_like_this=以后多找类似的。不调用不会报错，但 shared 会让这条从队列移除并计入已领取。',
+      description: '回写生活层：skip=这条不想用；more_like_this=以后多找类似的。share_bilibili 发送成功后已经自动回写 shared，不需要再调用 shared；对同一条重复回写按幂等成功处理。',
       parameters: {
         type: 'object',
         properties: {
@@ -2004,11 +2005,11 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           const feed = ctx.getLifeFeed?.();
           if (!feed) return err('生活层没有开启');
           const result = feed.feedback({
-            id: String(args.bvid ?? '').trim(),
+            id: shareIdFromArg(args.bvid),
             action: String(args.action ?? 'skip'),
             chatKey: ctx.chatKey
           });
-          return result.ok ? ok(result) : err(result.error);
+          return result.ok ? ok(result) : err(result.error, { reportIncident: false });
         } catch (error) {
           return err(`生活层回写失败：${error?.message ?? error}`);
         }
@@ -2034,7 +2035,7 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           const feed = ctx.getLifeFeed?.();
           if (!feed) return err('生活层没有开启');
           const item = feed.candidate(shareIdFromArg(args.bvid));
-          if (!item) return err('这条见闻不在候选队列里（可能已过期或已分享）');
+          if (!item) return err('这条见闻不在候选队列里（可能已过期或已分享）', { reportIncident: false });
           // 手动分享（控制台/管理员触发）不占自动额度；模型自己分享时在发送前再查一次，
           // 防止一次领取 3 条后连续分享超过 maxOffersPerDay。
           const humanShare = ctx.session?.manual === true && ctx.paced !== true;
@@ -2046,7 +2047,7 @@ export function buildToolDefs({ kind = '', chatId = '', cfg = getConfig() } = {}
           // 有 reserveShare 的版本用同步占位，避免两个会话都在 await 发送时同时看到剩 1 次。
           if (typeof feed.reserveShare === 'function') {
             const reserved = feed.reserveShare(item.id, { manual: humanShare });
-            if (reserved?.error) return err(reserved.error);
+            if (reserved?.error) return err(reserved.error, { reportIncident: false });
             reservation = { feed, id: item.id };
           } else {
             const left = feed.shareQuotaLeft?.();

@@ -466,6 +466,10 @@ test('share_bilibili：先发标题链接再发封面，并把候选标记为 sh
   assert.equal(ctx.session.lastShare.bvid, 'BV1share', '分享后要记住 bvid，供补话追问');
   assert.equal(ctx.session.lastShare.messageId, 1, '分享消息 id 要记下来');
   assert.equal(manager.candidate('BV1share'), null, '分享后应从候选队列移除');
+  // share_bilibili 已自动回写 shared；模型再补一次 feedback 不能报“候选不存在”。
+  const again = manager.feedback({ id: 'BV1share', action: 'shared', chatKey: 'group:1' });
+  assert.equal(again.ok, true);
+  assert.equal(again.alreadyRecorded, true);
 });
 
 test('share_bilibili：发送前被暂停挡下要退回额度，不报结果未知', async (t) => {
