@@ -199,6 +199,27 @@ export const MODEL_SERVICES = [
     }
   },
   {
+    id: 'aiapi-network',
+    label: 'AI API（aiapi.network）',
+    baseUrl: 'https://api.aiapi.network/v1',
+    keyUrl: 'https://aiapi.network/keys',
+    hosts: ['api.aiapi.network'],
+    source: '官方文档 2027-01-02（docs.aiapi.network/api-reference/chat-completions）：支持推理的模型接受 reasoning_effort；none 用于关闭思考，但有的模型照样思考或拒绝该值',
+    thinking: {
+      canDisable: null,
+      // none 不保证关得掉 → 标近似：按「仍可能在思考」处理强制 tool_choice 与 reasoning_content
+      off: { reasoning_effort: 'none' },
+      offIsApprox: true,
+      efforts: {
+        low: { reasoning_effort: 'low' },
+        high: { reasoning_effort: 'high' }
+      },
+      uiLevels: ['off', 'low', 'high'],
+      defaultNote: '随模型（是否思考、默认档位由所选模型决定）',
+      note: 'OpenAI 兼容的托管接口，可用多家实验室的模型。官方文档：支持推理的模型接受 reasoning_effort；none 不保证关掉思考（有的模型照样思考，有的会 400，由安全兜底自动摘参重试），按近似关闭处理。档位只列低/高，其余用「额外请求参数」。模型例：glm-5.3-flash、glm-5.4、gpt-6.1-terra。'
+    }
+  },
+  {
     id: 'custom',
     label: '自定义 / 自建（OpenAI 兼容）',
     baseUrl: '',

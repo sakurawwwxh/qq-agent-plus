@@ -6,6 +6,10 @@
 
 ## 总表
 
+- **2027-01-02 AI API（aiapi.network）渠道预设**：`src/core/provider-presets.js`、`ui/core/constants.js`。
+  失败模式：该地址在表外，选「关闭」只会发历史默认的 `thinking.type`，也没有档位可选 →
+  现行做法：新增预设，档位按 `reasoning_effort` 发送；`none` 不保证关得掉，标为近似关闭。默认渠道不变。
+
 - **2026-11-25 主动发言按群覆盖**：新增 `proactive.perGroup`，可为单个群覆盖全局「允许群聊主动发言」；
   缺键或非布尔值回落全局，不配置时行为不变。控制台「主动开话题」新增按群覆盖编辑器，保存映射与运行期
   候选过滤共用同一口径；同时合入 life-feed 排除词修复与 group-game 测试临时目录回收。

@@ -296,6 +296,9 @@ const MODEL_SERVICES_UI = [
   { id: 'opencode', label: 'OpenCode（Go 订阅）', baseUrl: 'https://opencode.ai/zen/go/v1', hosts: ['opencode.ai', 'api.opencode.ai'], levels: ['low', 'medium', 'high', 'max'], canDisable: null,
     defaultNote: '随模型（官方客户端文档：OpenAI 系约 none…xhigh）',
     note: '官方文档（客户端）：用 OpenAI 风格 reasoningEffort（Anthropic 系则是 thinking.budgetTokens）；但 Zen/Go 的 API 请求字段未文档化——先「测试思考能力」实测，不接受会被安全兜底自动去掉。Go 订阅模型名形如 opencode-go/xxx；非 Go 订阅改地址为 https://zen/v1 见官网。' },
+  { id: 'aiapi-network', label: 'AI API（aiapi.network）', baseUrl: 'https://api.aiapi.network/v1', hosts: ['api.aiapi.network'], levels: ['off', 'low', 'high'], canDisable: null,
+    defaultNote: '随模型（是否思考、默认档位由所选模型决定）',
+    note: 'OpenAI 兼容的托管接口，可用多家实验室的模型。官方文档：支持推理的模型接受 reasoning_effort；none 不保证关掉思考（有的模型照样思考，有的会 400，由安全兜底自动摘参重试），按近似关闭处理。档位只列低/高，其余用「额外请求参数」。模型例：glm-5.3-flash、glm-5.4、gpt-6.1-terra。' },
   { id: 'custom', label: '自定义 / 自建（OpenAI 兼容）', baseUrl: '', hosts: [], levels: [], canDisable: null,
     note: '表外渠道：填你的服务地址；档位可在「自定义档位映射」里自定义（填了就会出档位条），其余参数用「额外请求参数」。' }
 ];
