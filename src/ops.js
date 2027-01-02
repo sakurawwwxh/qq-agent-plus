@@ -984,7 +984,7 @@ async function auditServer(args) {
     const fallback = cfgJson.api?.fallback || {};
     noteLine(`兜底模型: ${fallback.model && fallback.enabled !== false ? `${fallback.model} @ ${fallback.baseUrl}` : '（未配置/已停用）'}`);
     noteLine(`白名单群/私聊: ${idList(cfgJson.allow?.groups).length} / ${idList(cfgJson.allow?.private).length}`);
-    noteLine(`模型密钥(api.apiKey): ${cfgJson.api?.apiKey ? '有' : '无'}`);
+    noteLine(`模型密钥: ${cfgJson.api?.apiKey ? '有（api.apiKey）' : (Object.values(cfgJson.providerKeys || {}).some((key) => String(key ?? '').trim()) ? '有（providerKeys）' : '无')}`);
     noteLine(`控制台令牌(server.token): ${cfgJson.server?.token ? '有' : '无'}`);
     noteLine(`OneBot 令牌(onebot.accessToken/httpAccessToken): ${cfgJson.onebot?.accessToken || cfgJson.onebot?.httpAccessToken ? '有' : '无'}`);
     okLine('config.json 是合法 JSON');

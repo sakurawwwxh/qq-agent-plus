@@ -12,7 +12,7 @@ const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-persona-chat-'));
 process.env.QQ_AGENT_DATA_DIR = dataDir;
 process.on('exit', () => { try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch { /* 句柄占用就算了 */ } });
 
-const { applyPersonaPerChatTemplates, resolvePersona, PERSONAS } = await import('../src/personas.js');
+const { applyPersonaPerChatTemplates, resolvePersona, voiceForPersona, PERSONAS } = await import('../src/personas.js');
 const { normalizePersonaPerChat } = await import('../src/core/config-legacy.js');
 
 const base = {
@@ -69,6 +69,8 @@ test('按群自定义正文（不绑卡）：原样使用，未写的字段继�
   const resolved = resolvePersona(cfg, 'private:200');
   assert.equal(resolved.roleText, '你是一只看门狗。');
   assert.equal(resolved.behaviorProfile, 'legacy');
+  assert.equal(resolved.templateId, '', '自定义正文不能继承全局卡 id');
+  assert.equal(voiceForPersona(resolved), null, '否则会套用全局内置卡的声音');
 });
 
 test('未知卡 id：回落全局正文，不把提示词换空', () => {
@@ -78,6 +80,7 @@ test('未知卡 id：回落全局正文，不把提示词换空', () => {
   };
   const resolved = resolvePersona(cfg, 'group:100');
   assert.equal(resolved.roleText, base.roleText);
+  assert.equal(resolved.templateId, '', '未知卡 id 不能留着冒充有效模板');
   assert.equal(resolved.botName, '无名', '同一行的其它字段仍然生效');
 });
 

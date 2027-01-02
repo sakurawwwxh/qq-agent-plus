@@ -30,22 +30,37 @@ test('配置脱敏：字段名 + 值形态 + MCP env/args + 插件设置敏感�
       servers: [{
         name: 'sentry',
         env: { SENTRY_AUTH_TOKEN: 'mcp-env-secret', NORMAL_SETTING: 'keep-me' },
-        args: ['--api-key', 'mcp-arg-secret', '--verbose']
+        args: ['--api-key', 'mcp-arg-secret', '--header=Authorization: Bearer mcp-inline-secret', '--header=custom-value', '--verbose']
       }]
     },
-    plugins: { settings: { bilibili: { biliCookie: 'plugin-cookie-secret', theme: 'dark' } } }
+    plugins: {
+      settings: {
+        bilibili: {
+          biliCookie: 'plugin-cookie-secret',
+          profile: { userSession: 'nested-session-secret', theme: 'dark' },
+          theme: 'dark'
+        }
+      }
+    }
   }));
   const safe = redactedConfig(root);
   const text = JSON.stringify(safe);
   for (const secret of [
     'sk-should-not-leak', 'console-token-should-not-leak', 'onebot-token-should-not-leak',
-    'url-secret-value', 'mcp-env-secret', 'mcp-arg-secret', 'plugin-cookie-secret'
+    'url-secret-value', 'mcp-env-secret', 'mcp-arg-secret', 'mcp-inline-secret',
+    'plugin-cookie-secret', 'nested-session-secret'
   ]) {
     assert.ok(!text.includes(secret), `${secret} 不能明文进包`);
   }
   assert.equal(safe.api.model, 'm', '非密钥字段要保留');
   assert.equal(safe.server.port, 3210);
   assert.equal(safe.mcp.servers[0].env.NORMAL_SETTING, '******', 'MCP env 的值一律掩码');
+  assert.equal(safe.mcp.servers[0].args[1], '******');
+  assert.ok(!safe.mcp.servers[0].args[2].includes('mcp-inline-secret'), '行内 header 不能明文');
+  assert.equal(safe.mcp.servers[0].args[3], '--header=******', '--flag=value 只掩等号右侧');
+  assert.equal(safe.mcp.servers[0].args[4], '--verbose', '不能误伤下一个参数');
+  assert.equal(safe.plugins.settings.bilibili.profile.theme, 'dark', '嵌套非敏感插件设置保留');
+  assert.equal(safe.plugins.settings.bilibili.profile.userSession, '******', '嵌套敏感键也要掩码');
   assert.equal(safe.plugins.settings.bilibili.theme, 'dark', '非敏感插件设置保留');
   assert.ok(fs.existsSync(path.join(root, 'config.json')), '脱敏只发生在副本上');
 });

@@ -78,6 +78,31 @@ test('global person memory migration and isolation rules', async (t) => {
     setRuntimeConfig(cfg);
   });
 
+  await t.test('同名新人不能吞掉无 QQ 号的旧名片记忆', () => {
+    memory.replaceMember('group:100', '70001', '小明', ['70001 自己的印象']);
+    memory.append('group:100', 'memberImpression', '旧名片记忆', { userId: '', target: '小明' });
+    const peopleDir = path.join(root, 'memory', 'people');
+    assert.ok(fs.existsSync(path.join(peopleDir, '_n_小明.json')), '前置：旧名片文件已落盘');
+    memory.replaceMember('group:100', '70002', '小明', ['70002 自己的印象']);
+    const fresh = memory.getMember('group:100', '70002');
+    assert.ok(!fresh.impressions.some((entry) => entry.content === '旧名片记忆'),
+      '有另一个同名 QQ 人时，不能把旧名片并进新人');
+    assert.ok(fs.existsSync(path.join(peopleDir, '_n_小明.json')), '旧名片应保留给人工确认');
+  });
+
+  await t.test('清理某来源时保留无源历史印象；来源未命中不落盘不删文件', () => {
+    const uid = '70003';
+    memory.replaceMember('group:100', uid, '无源测试', ['来自群100']);
+    memory.people.append('', uid, '无源测试', '无来源旧印象');
+    assert.equal(memory.removeMember('group:100', uid), true);
+    const kept = memory.getMember('group:100', uid);
+    assert.deepEqual(kept.impressions.map((entry) => entry.content), ['无来源旧印象'],
+      '清理 group:100 不能顺手丢掉原本就无源的旧印象');
+    const before = kept.updatedAt;
+    assert.equal(memory.removeMember('group:100', uid), false, '来源已不存在时返回 false');
+    assert.equal(memory.getMember('group:100', uid).updatedAt, before, '未命中的清理不能刷新/改写成员');
+  });
+
   await t.test('整理写回：内容没变的条目沿用旧时间戳，新条目才用 now', () => {
     const oldAt = Date.now() - 60 * 24 * 3600 * 1000;   // 六十天前
     const peopleDir = path.join(root, 'memory', 'people');

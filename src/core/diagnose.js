@@ -82,15 +82,21 @@ export function sessionStorage(dataDir) {
  */
 export function maskPluginSettings(cfg) {
   const settings = cfg?.plugins?.settings;
-  if (!settings || typeof settings !== 'object') return;
-  for (const bag of Object.values(settings)) {
-    if (!bag || typeof bag !== 'object' || Array.isArray(bag)) continue;
-    for (const key of Object.keys(bag)) {
-      // sanitizeConfigSecrets 生成的 hasXxx 布尔标记不要被当成敏感值再掩一次
-      if (/^has[a-z]/i.test(key) && typeof bag[key] === 'boolean') continue;
-      if (SECRET_SETTING_KEY.test(key)) bag[key] = '******';
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return;
+  const maskBag = (value, depth = 0) => {
+    if (!value || typeof value !== 'object' || depth > 8) return;
+    if (Array.isArray(value)) {
+      for (const item of value) maskBag(item, depth + 1);
+      return;
     }
-  }
+    for (const key of Object.keys(value)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      if (/^has[a-z]/i.test(key) && typeof value[key] === 'boolean') continue;
+      if (SECRET_SETTING_KEY.test(key)) value[key] = '******';
+      else maskBag(value[key], depth + 1);
+    }
+  };
+  for (const bag of Object.values(settings)) maskBag(bag);
 }
 
 /**
@@ -111,6 +117,12 @@ function maskMcpSecrets(cfg) {
       for (let i = 0; i < server.args.length; i += 1) {
         if (typeof server.args[i] !== 'string') continue;
         if (!flag.test(server.args[i])) continue;
+        const eq = server.args[i].indexOf('=');
+        if (eq >= 0) {
+          // --header=Authorization: … 只掩等号右侧，不能把下一个参数误当值抹掉
+          server.args[i] = `${server.args[i].slice(0, eq + 1)}******`;
+          continue;
+        }
         if (i + 1 < server.args.length) server.args[i + 1] = '******';
         i += 1;
       }

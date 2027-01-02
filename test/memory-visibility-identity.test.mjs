@@ -76,9 +76,13 @@ test('hidePrivateInGroup：群聊里不出现私聊来源的印象，私聊里�
   const groupContents = inGroup.globalMemories.map((m) => m.content);
   assert.ok(groupContents.includes('喜欢 C++'), '群来源的印象应保留');
   assert.ok(!groupContents.includes('正在准备面试'), '群聊里不得注入私聊来源的印象');
+  assert.equal(inGroup.globalMemoryCount, 1, '计数不能把隐藏的私聊印象算进去');
+  assert.equal(inGroup.currentMemoryCount, 1);
+  assert.ok(!inGroup.memorySourceChatKeys.includes(privateKey), '来源列表不能暴露隐藏私聊');
 
   const inPrivate = identity.getPerson('12346', { chatKey: privateKey, maxMemories: 10 });
   assert.ok(inPrivate.globalMemories.map((m) => m.content).includes('正在准备面试'), '私聊里照常可见');
+  assert.equal(inPrivate.globalMemoryCount, 2);
 });
 
 test('perChat：只留来源含当前会话的印象；在该会话出现过但无来源 → 空', (t) => {
@@ -93,6 +97,8 @@ test('perChat：只留来源含当前会话的印象；在该会话出现过但�
   assert.deepEqual(inPrivate.globalMemories.map((m) => m.content), ['正在准备面试']);
   const elsewhere = identity.getPerson('12347', { chatKey: 'group:999', maxMemories: 10 });
   assert.deepEqual(elsewhere.globalMemories, [], '当前会话没有来源 → 不注入任何印象');
+  assert.equal(elsewhere.globalMemoryCount, 0, '计数也不能泄漏别处来源的存在');
+  assert.deepEqual(elsewhere.memorySourceChatKeys, []);
 });
 
 test('管理视图 listPeople 不受 perChat 影响：没有"当前会话"语义，按默认策略展示', (t) => {

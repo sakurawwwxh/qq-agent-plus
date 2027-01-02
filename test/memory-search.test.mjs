@@ -81,6 +81,18 @@ test('记忆检索：关键词、二字词、单字和短句都能找回', (t) =
   store.close();
 });
 
+test('一次瞬时索引错误不会让后续查询永久降级', (t) => {
+  resetData();
+  config();
+  const store = new MemoryStore();
+  t.after(() => store.close());
+  seed(store);
+  store.searchIndex.error = 'database is locked';
+  const result = store.search('group:1', '面馆', { limit: 3 });
+  assert.ok(result.results.some((item) => item.content.includes('面馆')));
+  assert.equal(store.searchIndex.error, '', '成功查询后必须清掉旧错误');
+});
+
 test('记忆检索遵守 perChat / hidePrivateInGroup，不把私聊来源带进群', (t) => {
   resetData();
   config({ memory: { visibility: { mode: 'perChat', hidePrivateInGroup: true } } });

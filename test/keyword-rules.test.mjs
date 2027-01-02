@@ -40,6 +40,12 @@ test('不安全的正则：顺序量词/嵌套重复/超大重复/断言/反向�
   assert.match(validateBlacklistKeywordRules(['re:^(a?){200}b$']), /不能重复|变长量词/);
   assert.match(validateBlacklistKeywordRules(['re:(?=广告)广告']), /不支持/);
   assert.match(validateBlacklistKeywordRules(['re:(a)\\1']), /不支持/);
+  assert.match(validateBlacklistKeywordRules(['re:((a|a))+b']), /不能重复/);
+  assert.match(validateBlacklistKeywordRules(['re:((a|a)){30}b']), /不能重复/);
+  assert.match(validateBlacklistKeywordRules(['re:((a?)){30}b']), /不能重复/);
+  assert.match(validateBlacklistKeywordRules(['re:((a|a)){1,30}b']), /不能重复/);
+  assert.equal(validateBlacklistKeywordRules(['re:(ab)+c']), '', '无风险分组可以重复');
+  assert.equal(validateBlacklistKeywordRules(['re:(a|b)c']), '', '无重复的分支分组可以存在');
   assert.match(validateBlacklistKeywordRules(['re:^a{1,100000}$']), /上下界/);
   // 顺序量词的变体：多个 {0,n}、一串 a? —— 选择点按乘积预算拒绝（2026-10-31 复审 P1）
   assert.match(validateBlacklistKeywordRules(['re:^a{0,1000}a{0,1000}a{0,1000}b$']), /变长量词组合/);
@@ -53,7 +59,9 @@ test('防御性：即使把不安全规则直接喂给匹配函数，也会被�
   const rules = [
     're:^a*a*a*a*a*a*a*a*a*a*b$',
     're:^a{0,1000}a{0,1000}a{0,1000}b$',
-    `re:^${'a?'.repeat(40)}b$`
+    `re:^${'a?'.repeat(40)}b$`,
+    're:((a|a))+b',
+    're:((a?)){30}b'
   ];
   const text = 'a'.repeat(3000);
   const started = Date.now();
@@ -71,6 +79,7 @@ test('输入截断：常规长消息全量扫描，超长正文补扫尾部', ()
 test('全角/兼容字符先做 NFKC，不能靠全角字母绕过黑名单', () => {
   assert.equal(matchesBlacklistKeyword('ｓｐａｍ 来了', ['spam']), true);
   assert.equal(matchesBlacklistKeyword('ＳＰＡＭ', ['re:^spam$']), true);
+  assert.equal(matchesBlacklistKeyword('spam 来了', ['ｓｐａｍ']), true, '规则字面量也要 NFKC');
   assert.equal(matchesBlacklistKeyword('正常聊天', ['spam']), false);
 });
 

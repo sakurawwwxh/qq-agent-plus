@@ -100,6 +100,7 @@ export class MemorySearchIndex {
       const stored = this.db.prepare("SELECT value FROM meta WHERE key='signature'").get();
       if (stored?.value === signature) {
         this.lastSignature = signature;
+        this.error = '';
         return true;
       }
       const insert = this.db.prepare(`INSERT INTO memory_fts
@@ -131,6 +132,7 @@ export class MemorySearchIndex {
           .run(signature);
         this.db.exec('COMMIT');
         this.lastSignature = signature;
+        this.error = '';
         return true;
       } catch (error) {
         try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -160,9 +162,12 @@ export class MemorySearchIndex {
       where.push("NOT EXISTS (SELECT 1 FROM json_each(memory_fts.sources) WHERE substr(CAST(value AS TEXT), 1, 8) = 'private:')");
     }
     try {
-      return this.db.prepare(`SELECT doc_id,user_id,name,content,kind,created_at,observed_at,origin,sources,tokens,
+      const rows = this.db.prepare(`SELECT doc_id,user_id,name,content,kind,created_at,observed_at,origin,sources,tokens,
         bm25(memory_fts) AS rank FROM memory_fts WHERE ${where.join(' AND ')} ORDER BY rank LIMIT ?`)
         .all(...params, MAX_CANDIDATES);
+      // 一次 SQLITE_BUSY 不能让整进程永久降级到无阈值线性扫描：成功的查询要清掉旧错误。
+      this.error = '';
+      return rows;
     } catch (error) {
       this.error = String(error?.message || error);
       return [];

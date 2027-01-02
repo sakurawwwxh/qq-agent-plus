@@ -355,15 +355,22 @@ export class IncidentPilotManager {
         const severity = SEVERITY_ORDER[normalized.severity] > SEVERITY_ORDER[existing.severity]
           ? normalized.severity
           : existing.severity;
+        // warning 升级为 error/critical 时要重新进入待通知；否则默认 notifyWarnings=false
+        // 会把升级后的严重异常静默吞掉。
+        const promoteNotify = severity !== existing.severity
+          && existing.notify_state === 'none'
+          && this.#shouldNotify(severity);
         this.db.prepare(`
           UPDATE incidents SET severity=?, count=count+1, last_at=?,
-            safe_message=?, details_json=?, version=version+1
+            safe_message=?, details_json=?, version=version+1,
+            notify_state=CASE WHEN ?=1 THEN 'pending' ELSE notify_state END
           WHERE id=?
         `).run(
           severity,
           now,
           normalized.message,
           JSON.stringify(details),
+          promoteNotify ? 1 : 0,
           existing.id
         );
         incident = this.get(existing.id);

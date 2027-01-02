@@ -85,6 +85,63 @@ function analyzeQuantifiers(source) {
   return { unbounded, choices, tooLarge };
 }
 
+/**
+ * 检查“包含量词/分支的分组又被重复”的嵌套回溯形态。
+ * 用括号栈传播风险标记，不能只用一条不跨括号的正则：
+ * `((a|a))+`、`((a?)){30}` 都会因为内层括号而漏检。
+ */
+function hasRepeatedRiskyGroup(source) {
+  const stack = [];
+  let inClass = false;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === '\\') { i += 1; continue; }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') { inClass = true; continue; }
+    if (ch === '(') { stack.push({ risky: false }); continue; }
+    if (ch === ')') {
+      const group = stack.pop();
+      if (!group) continue;
+      const next = source[i + 1] || '';
+      let repeated = next === '*' || next === '+';
+      if (next === '{') {
+        const m = /^\{(\d+)(?:,(\d*))?\}/.exec(source.slice(i + 1));
+        if (m) {
+          const min = Number(m[1]) || 0;
+          const max = m[2] === '' ? Infinity : (m[2] === undefined ? min : (Number(m[2]) || 0));
+          repeated = max > 1 || min > 1;
+        }
+      }
+      if (repeated && group.risky) return true;
+      const parent = stack[stack.length - 1];
+      if (parent && group.risky) parent.risky = true;
+      continue;
+    }
+    if (ch === '|') {
+      const top = stack[stack.length - 1];
+      if (top) top.risky = true;
+      continue;
+    }
+    if (ch === '*' || ch === '+' || ch === '?') {
+      const top = stack[stack.length - 1];
+      if (top) top.risky = true;
+      continue;
+    }
+    if (ch === '{') {
+      const m = /^\{(\d+)(?:,(\d*))?\}/.exec(source.slice(i));
+      if (m) {
+        const top = stack[stack.length - 1];
+        if (top) top.risky = true;
+        i += m[0].length - 1;
+      }
+    }
+  }
+  return false;
+}
+
 function unsafeRegexReason(source) {
   if (!source) return '正则内容不能为空';
   if (source.length > MAX_REGEX_CHARS) return `正则最多 ${MAX_REGEX_CHARS} 个字符`;
@@ -98,7 +155,7 @@ function unsafeRegexReason(source) {
   }
   if (/\\[1-9]|\(\?/.test(source)) return '正则不支持反向引用或断言';
   // 分组整体重复（(a+)+ / (a|b)*）仍单独拒绝：即使只有一个不限量词，嵌套回溯也不可控
-  if (/\((?:[^()\\]|\\.)*[*+?{|](?:[^()\\]|\\.)*\)\s*[*+{]/.test(source)) {
+  if (hasRepeatedRiskyGroup(source)) {
     return '正则不能重复包含量词或分支的分组';
   }
   return '';
@@ -163,7 +220,8 @@ function compileRules(rules) {
     const rule = ruleText(raw);
     if (!rule) continue;
     if (!rule.startsWith(REGEX_PREFIX)) {
-      literals.push(rule.toLowerCase());
+      // 输入已做 NFKC；规则字面量也要同口径，否则从 QQ 复制来的全角词永远匹配不到。
+      literals.push(rule.normalize('NFKC').toLowerCase());
       continue;
     }
     const source = sourceOf(rule);

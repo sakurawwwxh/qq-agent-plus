@@ -163,7 +163,12 @@ export function resolvePersona(cfg, chatKey) {
       }
     } else {
       merged.roleText = base.roleText;
+      merged.templateId = '';
     }
+  } else if (Object.prototype.hasOwnProperty.call(overlay, 'templateId') || overlay.roleText !== undefined) {
+    // 按群写自定义正文/显式清空卡 id 时，不能继承全局 templateId：
+    // 否则 voiceForPersona 会套用全局内置卡的声音，正文却已经是自定义的。
+    merged.templateId = '';
   }
   return merged;
 }

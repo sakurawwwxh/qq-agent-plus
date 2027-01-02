@@ -455,12 +455,14 @@ export class GlobalPersonMemoryStore {
     // 同名的人不止一个时，"只有名字"的旧条目到底是谁的就说不准了：
     // 不能借整理的机会把它并进随便哪个人（重名会互相污染），留给人工处理。
     const sameNamePeople = [...map.values()].filter((m) =>
-      m.name === finalName && /^\d{1,15}$/.test(String(m.userId || '').trim())).length;
+      String(m.userId || '').trim() !== uid
+      && m.name === finalName
+      && /^\d{1,15}$/.test(String(m.userId || '').trim())).length;
     for (const [key, candidate] of [...map.entries()]) {
       if (key === uid || candidate.name !== finalName) continue;
       // 有真 QQ 号的是另一个人（重名也一样），不动它
       if (/^\d{1,15}$/.test(String(candidate.userId || '').trim())) continue;
-      if (sameNamePeople > 1) continue;
+      if (sameNamePeople > 0) continue;
       // 同名但没 QQ 号的旧条目（含早期把名字本身当 id 存的）：印象必须先并进来再删文件。
       // 原来只并了 sourceChatKeys 就 rmSync，那份历史印象会静默消失，而且不在"整理前快照"的覆盖范围内（快照按数字 uid 找）。
       for (const entry of (candidate.impressions || [])) {
@@ -552,16 +554,22 @@ export class GlobalPersonMemoryStore {
       // 放在下面那段之后等于从来没备份过 —— 与 remove() 同一处坑，这次一起按同一写法处理。
       const before = structuredClone(member);
       let touched = false;
+      const kept = [];
       for (const entry of member.impressions) {
-        if (!(entry.sourceChatKeys || []).includes(source)) continue;
-        entry.sourceChatKeys = entry.sourceChatKeys.filter((x) => x !== source);
+        const sources = entry.sourceChatKeys || [];
+        if (!sources.includes(source)) { kept.push(entry); continue; }
+        const next = sources.filter((x) => x !== source);
         touched = true;
+        // 只有“这次真的摘掉了该来源、且摘完没有别的来源”的条目才删；
+        // 原本就没有来源的历史条目不能借清理别的来源一起丢掉。
+        if (next.length) { entry.sourceChatKeys = next; kept.push(entry); }
       }
-      member.impressions = member.impressions.filter((x) => x.sourceChatKeys.length);
+      if (!touched) continue;
+      member.impressions = kept;
       member.sourceChatKeys = sourceKeys(member.impressions.flatMap((x) => x.sourceChatKeys));
       member.updatedAt = Date.now();
       // 同上：这个人还有别的来源时也要留快照 —— 被摘掉的那几条一样回不来
-      if (touched) { try { backupPersonBeforeConsolidation(before, { sourceChatKey: source, at: Date.now(), reason: 'manual-delete' }); } catch { /* 备份失败不阻断 */ } }
+      try { backupPersonBeforeConsolidation(before, { sourceChatKey: source, at: Date.now(), reason: 'manual-delete' }); } catch { /* 备份失败不阻断 */ }
       if (!member.impressions.length) {
         map.delete(key); try { fs.rmSync(globalMemberFile(member.userId, member.name), { force: true }); } catch { /* 有意忽略：删残留文件失败仅造成文件残留，数据已先留快照可回滚 */ }
       } else this.#persist(member);
@@ -577,16 +585,20 @@ export class GlobalPersonMemoryStore {
     // 同上：先留快照再动 member
     const before = structuredClone(member);
     let touched = false;
+    const kept = [];
     for (const entry of member.impressions) {
-      if (!(entry.sourceChatKeys || []).includes(source)) continue;
-      entry.sourceChatKeys = entry.sourceChatKeys.filter((x) => x !== source);
+      const sources = entry.sourceChatKeys || [];
+      if (!sources.includes(source)) { kept.push(entry); continue; }
+      const next = sources.filter((x) => x !== source);
       touched = true;
+      if (next.length) { entry.sourceChatKeys = next; kept.push(entry); }
     }
-    member.impressions = member.impressions.filter((x) => (x.sourceChatKeys || []).length);
+    if (!touched) return false;
+    member.impressions = kept;
     member.sourceChatKeys = sourceKeys(member.impressions.flatMap((x) => x.sourceChatKeys));
     member.updatedAt = Date.now();
     // 有东西被摘掉就留快照（不只是整条删空）：这个人还有别的来源时，删掉的同样回不来
-    if (touched) { try { backupPersonBeforeConsolidation(before, { sourceChatKey: source, at: Date.now(), reason: 'manual-delete' }); } catch { /* 备份失败不阻断 */ } }
+    try { backupPersonBeforeConsolidation(before, { sourceChatKey: source, at: Date.now(), reason: 'manual-delete' }); } catch { /* 备份失败不阻断 */ }
     if (!member.impressions.length) {
       map.delete(uid);
       try { fs.rmSync(globalMemberFile(member.userId, member.name), { force: true }); } catch { /* 有意忽略：删残留文件失败仅造成文件残留，数据已先留快照可回滚 */ }

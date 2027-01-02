@@ -111,6 +111,27 @@ test('captures, redacts, deduplicates, notifies, resolves and deletes incidents'
   assert.equal(f.manager.get(first.id), null);
 });
 
+test('warning 升级为 error/critical 时要重新排队通知', async (t) => {
+  let now = Date.parse('2026-09-14T12:00:00Z');
+  const f = fixture(t, { now: () => now });
+  f.cfg.incidentPilot.notifyWarnings = false;
+  f.manager.start();
+  const first = f.manager.capture(new Error('same failure'), {
+    source: 'tool:demo', severity: 'warning'
+  });
+  await f.manager.waitForIdle();
+  assert.equal(first.notifyState, 'none');
+  assert.equal(f.notifications.length, 0, 'warning 默认不通知');
+  now += 1000;
+  const upgraded = f.manager.capture(new Error('same failure'), {
+    source: 'tool:demo', severity: 'error'
+  });
+  await f.manager.waitForIdle();
+  assert.equal(upgraded.id, first.id);
+  assert.equal(upgraded.severity, 'error');
+  assert.equal(f.notifications.length, 1, '升级后要通知管理员');
+});
+
 test('pending notifications resume once while unknown notification results never retry', async (t) => {
   const f = fixture(t, { notifyAvailable: false });
   f.manager.start();

@@ -45,14 +45,16 @@ function normalizeMemoryView(userId, maxMemories = 6, chatKey = '') {
       .filter(Boolean))]
   })).filter((item) => item.content);
 
-  const memorySourceChatKeys = [...new Set([
-    ...(Array.isArray(member?.sourceChatKeys) ? member.sourceChatKeys : []),
-    ...globalMemories.flatMap((item) => item.sourceChatKeys)
-  ].map(String).filter(Boolean))];
+  const memorySourceChatKeys = [...new Set(
+    visible.flatMap((item) => (Array.isArray(item?.sourceChatKeys) ? item.sourceChatKeys : []))
+      .map(String)
+      .filter(Boolean)
+  )];
 
   return {
     globalMemories,
-    globalMemoryCount: impressions.length,
+    // 数量与来源都只看可见集合；member.sourceChatKeys/impressions.length 会把隐藏的私聊来源算进去。
+    globalMemoryCount: visible.length,
     memorySourceChatKeys
   };
 }
