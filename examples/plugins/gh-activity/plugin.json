@@ -2,7 +2,7 @@
   "id": "gh-activity",
   "apiVersion": 1,
   "name": "GitHub 仓库动态",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "查一个 GitHub 仓库最近怎么样：star/issue 数、最近几次提交、最新 issue 标题、最后推送时间（公开 API，不需要 Key）",
   "entry": "index.mjs",
   "capabilities": [

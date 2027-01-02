@@ -44,6 +44,7 @@ function isPrivateAddress(text) {
   if (net.isIPv4(text)) {
     const [a, b] = text.split('.').map(Number);
     if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
     if (a === 192 && b === 168) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 169 && b === 254) return true;          // 链路本地
@@ -58,6 +59,13 @@ function isPrivateAddress(text) {
     // IPv4 映射（::ffff:192.168.1.1）
     const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(lower);
     if (mapped) return isPrivateAddress(mapped[1]);
+    // 十六进制写法（::ffff:7f00:1）
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      return isPrivateAddress([hi >> 8, hi & 255, lo >> 8, lo & 255].join('.'));
+    }
     return false;
   }
   return false;
@@ -87,13 +95,17 @@ const tools = {
     if (!looksLikeTarget(query)) {
       return { error: `「${query}」看起来不是 IP 也不是域名 —— 例如 8.8.8.8 或 github.com` };
     }
+    const bare = query.replace(/^\[|\]$/g, '');
+    if (/\.(?:local|internal)$/i.test(bare) || bare.toLowerCase() === 'localhost') {
+      return { error: `「${query}」是内网域名，公开接口查不到归属地（这类地址也不会发出去）` };
+    }
     // 内网地址在本地拦掉：上游查不到，而且没有理由把你的内网地址交给第三方
-    if (isPrivateAddress(query.replace(/^\[|\]$/g, ''))) {
+    if (isPrivateAddress(bare)) {
       return { error: `「${query}」是内网/回环/保留地址，公开接口查不到归属地（这类地址也不会发出去）` };
     }
 
     const base = String(settings.endpoint || ENDPOINT).replace(/\/+$/, '');
-    const url = `${base}/${encodeURIComponent(query)}?lang=zh-CN&fields=${FIELDS}`;
+    const url = `${base}/${encodeURIComponent(bare)}?lang=zh-CN&fields=${FIELDS}`;
     const result = await callHost('cap.http.request', { url, method: 'GET' });
     const status = Number(result?.status) || 0;
     if (status !== 200) return { error: `查询接口返回 HTTP ${status || '?'}（可能是限频了，免费层每分钟 45 次）` };
@@ -124,8 +136,9 @@ const tools = {
 };
 
 let buffer = '';
+process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
-  buffer += chunk.toString('utf8');
+  buffer += chunk;
   let index = buffer.indexOf('\n');
   while (index !== -1) {
     const line = buffer.slice(0, index).trim();

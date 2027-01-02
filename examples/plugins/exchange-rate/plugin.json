@@ -2,7 +2,7 @@
   "id": "exchange-rate",
   "apiVersion": 1,
   "name": "汇率",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "按最新公布的汇率换算两种货币（例如 100 美元是多少人民币），走 Frankfurter / open.er-api 公开接口，不需要 Key",
   "entry": "index.mjs",
   "capabilities": [

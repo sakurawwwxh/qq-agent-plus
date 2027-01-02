@@ -2,7 +2,7 @@
   "id": "ip-info",
   "apiVersion": 1,
   "name": "IP 查询",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "查一个 IP 或域名归属地：国家、省市、运营商、ASN 与反向解析，走 ip-api 免费接口，不需要 Key",
   "entry": "index.mjs",
   "capabilities": ["tools", "http", "config"],

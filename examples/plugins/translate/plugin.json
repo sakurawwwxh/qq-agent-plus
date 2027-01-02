@@ -2,7 +2,7 @@
   "id": "translate",
   "apiVersion": 1,
   "name": "翻译",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "把一句话或一小段文本翻成另一种语言（中/英/日/韩互译），走 MyMemory 公开接口，不需要 Key",
   "entry": "index.mjs",
   "capabilities": [

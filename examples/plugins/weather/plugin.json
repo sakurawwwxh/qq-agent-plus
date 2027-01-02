@@ -2,7 +2,7 @@
   "id": "weather",
   "apiVersion": 1,
   "name": "天气",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "查一个城市现在的天气与未来三天（最高/最低温、降水概率、天气现象），走 Open-Meteo 公开接口，不需要 Key",
   "entry": "index.mjs",
   "capabilities": ["tools", "http", "config"],

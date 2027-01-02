@@ -44,7 +44,7 @@ const LANG_ALIASES = {
 function normalizeLang(input) {
   const key = String(input ?? '').trim().toLowerCase();
   if (!key) return null;
-  if (LANG_ALIASES[key]) return LANG_ALIASES[key];
+  if (Object.hasOwn(LANG_ALIASES, key)) return LANG_ALIASES[key];
   // 形如 xx 或 xx-YY 的语言码原样交给上游（MyMemory 的语言码很宽）
   return /^[a-z]{2}(?:-[a-z]{2,4})?$/.test(key) ? key : null;
 }
@@ -116,8 +116,9 @@ const tools = {
 };
 
 let buffer = '';
+process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
-  buffer += chunk.toString('utf8');
+  buffer += chunk;
   let index = buffer.indexOf('\n');
   while (index !== -1) {
     const line = buffer.slice(0, index).trim();

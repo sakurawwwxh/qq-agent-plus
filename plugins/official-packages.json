@@ -1,38 +1,38 @@
 {
   "note": "官方插件的**期望包指纹**：index 与包都已搬到独立仓库（https://github.com/sakurawwwxh/qq-agent-plugins），而源码仍在本仓库 examples/plugins/<id>。这份文件是两边之间的『对齐锚』——本仓库的用例拿它跟『现打源码得到的 sha256』比，所以**改了源码忘了重打包会立刻变红**；同时它也是『哪些插件算官方插件』的唯一清单（每个 examples/plugins/<id> 都必须在这里有一条，test/plugin-official-plugins.test.mjs 会按这份清单跑通用护栏）。发布流程里更新索引仓库时，必须同时更新这里的值（见 docs/PLUGINS.md 的上架流程）。",
-  "updatedAt": "2026-11-03",
+  "updatedAt": "2027-01-02",
   "packages": {
     "bilibili": {
-      "version": "1.1.1",
-      "sha256": "f464873da4e8b58b3ce5d4f418f6a01ec26ad7fb8e3c8e23e358c8fff144608d"
+      "version": "1.1.2",
+      "sha256": "0735eeddb80ec9271422397b72da02cf5bcf92dfcf99ba186eaf191066d8a8b5"
     },
     "exchange-rate": {
-      "version": "1.0.0",
-      "sha256": "fe487376a7d07b97416ff717b3fb5b31400d6fafc1a6cd31c7cb2fde0fc7026b"
+      "version": "1.0.1",
+      "sha256": "ecb3374bc70b34874822cd15583357a0f8d354fb67718abf7918dd288b046936"
     },
     "gh-activity": {
-      "version": "1.0.0",
-      "sha256": "cb367361368dcfc114364736030e8a61c36aa30e07247a050fbaed8eda1689d8"
+      "version": "1.0.1",
+      "sha256": "5c1254ffd812dcac1dd26ced46ebed7f31bc0fce8d6a2c61764656099601155f"
     },
     "hot-topics": {
-      "version": "1.0.0",
-      "sha256": "e82e89c232a1913f28e4a167bbc32d481a5b8bf6f5f3b98e594805f04abeb301"
+      "version": "1.0.1",
+      "sha256": "ef75c9704a5b6760147ffa51fc58b5cc6dc88f282f90c84c4d4e62eb1688753a"
     },
     "ip-info": {
-      "version": "1.0.0",
-      "sha256": "2bfd82d3675700688c1b197b90f2b87b300fa97856d24047cea01425ecaa0ffe"
+      "version": "1.0.1",
+      "sha256": "6bd11c3e9a976fc4da1dc7402fc3d443ace01e6263d4f3c536753a1a40d4bbbe"
     },
     "rss": {
-      "version": "1.0.0",
-      "sha256": "3bc768a4305b7f1176977243f21dffe47711454960a6b7c030346810d15c21da"
+      "version": "1.0.1",
+      "sha256": "8d997d808248442b4fea1e7934e941fbfcb9223ab749bc9ba400e9ca6e19628b"
     },
     "translate": {
-      "version": "1.0.0",
-      "sha256": "dd26e12b1f41b9ca860804568d77e50e1ed5c9832d537461b4d35d361864a659"
+      "version": "1.0.1",
+      "sha256": "bc662668bd14e4f5eaa44064f21a518a4711175e4c0c289d0a5184d37b806c3f"
     },
     "weather": {
-      "version": "1.0.0",
-      "sha256": "08fd0e0341cbd5cc3988fda9ae0484746541d8fee81ea0affa0f98c2f66daf9c"
+      "version": "1.0.1",
+      "sha256": "a992a3bb224353c73331eb5df05c02f9a889d55fc0dec6b3db0979158725eeb5"
     }
   }
 }

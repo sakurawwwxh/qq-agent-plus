@@ -2,7 +2,7 @@
   "id": "rss",
   "apiVersion": 1,
   "name": "RSS 订阅",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "抓一个 RSS/Atom 订阅源的最新几篇，整理成标题+链接+时间（订阅地址你给，插件不自带源）",
   "entry": "index.mjs",
   "capabilities": [

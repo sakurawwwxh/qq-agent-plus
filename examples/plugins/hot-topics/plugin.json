@@ -2,7 +2,7 @@
   "id": "hot-topics",
   "apiVersion": 1,
   "name": "热点",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "抓 V2EX 或 Hacker News 的热帖榜，整理成标题+链接+热度几行，两个源都不需要 Key",
   "entry": "index.mjs",
   "capabilities": ["tools", "http", "config"],

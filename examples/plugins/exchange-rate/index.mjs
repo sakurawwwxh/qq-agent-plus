@@ -63,7 +63,8 @@ async function fromErApi(from, to) {
   if (!Number.isFinite(rate) || rate <= 0) return { unsupported: true };
   // 它给的是 Unix 秒，转成日期才方便告诉群友"这是哪天的"
   const stamp = Number(found.data?.time_last_update_unix);
-  const date = Number.isFinite(stamp) ? new Date(stamp * 1000).toISOString().slice(0, 10) : '';
+  const at = Number.isFinite(stamp) && stamp > 0 ? new Date(stamp * 1000) : null;
+  const date = at && Number.isFinite(at.getTime()) ? at.toISOString().slice(0, 10) : '';
   return { rate, date, provider: 'open.er-api（ExchangeRate-API 公开层）' };
 }
 
@@ -121,8 +122,9 @@ const tools = {
 };
 
 let buffer = '';
+process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
-  buffer += chunk.toString('utf8');
+  buffer += chunk;
   let index = buffer.indexOf('\n');
   while (index !== -1) {
     const line = buffer.slice(0, index).trim();

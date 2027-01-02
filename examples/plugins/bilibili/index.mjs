@@ -191,7 +191,7 @@ function isUncertainWriteError(error) {
     .test(String(error?.message || error));
 }
 
-async function httpJson(url, { method = 'GET', form = null, auth = false, allowCodes = [], headers = {}, asText = false, decompress = false, withSetCookies = false } = {}) {
+async function httpJson(url, { method = 'GET', form = null, auth = false, allowCodes = [], headers = {}, asText = false, decompress = false, withSetCookies = false, rawJson = false } = {}) {
   const header = { 'user-agent': UA, referer: REFERER, 'accept-encoding': 'identity', ...headers };
   if (auth) {
     const state = await authState();
@@ -220,6 +220,11 @@ async function httpJson(url, { method = 'GET', form = null, auth = false, allowC
     let data;
     try { data = JSON.parse(text); } catch { throw new Error('B 站接口返回的不是 JSON（可能被风控或需要登录）'); }
     const code = Number(data?.code);
+    if (rawJson) {
+      // 字幕静态文件是 { body: [...] }，没有业务 code；不能拿 NaN !== 0 判失败。
+      if (Array.isArray(result?.setCookies) && result.setCookies.length) data.setCookies = result.setCookies;
+      return data;
+    }
     if (code !== 0 && !allowCodes.includes(code)) throw biliError(code, data?.message);
     // Set-Cookie（登录 poll 的凭据在响应头里）透传给调用方
     if (Array.isArray(result?.setCookies) && result.setCookies.length) data.setCookies = result.setCookies;
@@ -427,6 +432,7 @@ const tools = {
       try {
         const data = await httpJson(`${API}/x/v2/reply?type=1&oid=${info.aid}&sort=1&ps=${count}&pn=1`, { allowCodes: [-404] });
         result.comments = (data?.data?.replies || []).map((reply) => ({
+          rpid: String(reply.rpid || ''),
           user: reply.member?.uname || '',
           like: Number(reply.like) || 0,
           text: String(reply.content?.message || '').slice(0, 300)
@@ -528,7 +534,6 @@ const tools = {
       return probeStatus();
     }
     if (what === 'notifications') return notificationsFeed({ kind, limit });
-    if (!auth.mid && what !== 'favorites') throw new Error('需要 DedeUserID：请在插件设置里补上（B 站 UID）');
     if (what === 'history') {
       // cursor 语义（ps 固定 20）：翻页用上一次返回的 nextCursor，不是页码
       const cursorParam = String(cursor || '').replace(/[^\w=&]/g, '').slice(0, 200);
@@ -544,7 +549,8 @@ const tools = {
       };
     }
     if (what === 'followings') {
-      const data = await httpJson(`${API}/x/relation/followings?vmid=${auth.mid}&pn=${num(page, 1, 1, 50)}&ps=20`, { auth: true });
+      const mid = await accountMidOf(auth);
+      const data = await httpJson(`${API}/x/relation/followings?vmid=${mid}&pn=${num(page, 1, 1, 50)}&ps=20`, { auth: true });
       return {
         what,
         results: (data?.data?.list || []).map((item) => ({ mid: item.mid, name: item.uname, sign: String(item.sign || '').slice(0, 160), url: userLink(item.mid) }))
@@ -552,7 +558,8 @@ const tools = {
     }
     if (what === 'favorites') {
       if (!mediaId) {
-        const data = await httpJson(`${API}/x/v3/fav/folder/created/list-all?up_mid=${auth.mid}`, { auth: true });
+        const mid = await accountMidOf(auth);
+        const data = await httpJson(`${API}/x/v3/fav/folder/created/list-all?up_mid=${mid}`, { auth: true });
         return {
           what,
           folders: (data?.data?.list || []).map((folder) => ({ mediaId: folder.id, title: folder.title, count: folder.media_count }))
@@ -591,22 +598,27 @@ const tools = {
       return { ok: true, note: '已退出登录，凭据已清除' };
     }
     if (action === 'start') {
+      // 先把目标会话校验完再生成/覆盖 pendingLogin：群聊误触或无效 chatKey
+      // 不能把控制台正在进行的登录冲掉，也不能留下 chatKey=undefined 的脏状态。
+      const target = String(context?.chatKey || '');
+      if (channel !== 'console') {
+        if (!/^(group|private):\d+$/.test(target)) throw new Error('请在私聊或控制台发起登录（二维码要发到当前会话）');
+        if (target.startsWith('group:')) {
+          throw new Error('群聊里不能扫码登录：二维码会被任意群成员扫走并绑定成机器人的账号。请私聊机器人或在控制台操作');
+        }
+      }
       const data = await httpJson(`${PASSPORT}/x/passport-login/web/qrcode/generate?source=main-fe-header`, { headers: { origin: REFERER.slice(0, -1) } });
       const url = String(data?.data?.url || '');
       const key = String(data?.data?.qrcode_key || '');
       if (!url || !key) throw new Error('拿不到登录二维码（passport 接口没返回 url/qrcode_key）');
-      pendingLogin = { key, url, at: Date.now(), origin: channel };
+      pendingLogin = channel === 'console'
+        ? { key, url, at: Date.now(), origin: channel }
+        : { key, url, at: Date.now(), origin: channel, chatKey: target };
       if (channel === 'console') {
         // 控制台流程：二维码原文交回网页渲染（本地 SVG，不经第三方）；
         // 登录链接只在 B 站 ↔ 本机之间走，不落日志
         return { ok: true, channel: 'console', qrcodeDataUrl: qrDataUrl(url), note: '用手机 B 站 App 扫这个码，手机上点确认后点「查扫码结果」（8 分钟内有效）。' };
       }
-      const target = String(context?.chatKey || '');
-      if (!/^(group|private):\d+$/.test(target)) throw new Error('请在私聊或控制台发起登录（二维码要发到当前会话）');
-      if (target.startsWith('group:')) {
-        throw new Error('群聊里不能扫码登录：二维码会被任意群成员扫走并绑定成机器人的账号。请私聊机器人或在控制台操作');
-      }
-      pendingLogin = { ...pendingLogin, chatKey: target };
       // 二维码本体只在会话里发，登录链接（含会话密钥）绝不交给第三方二维码服务
       const codeText = qrText(url);
       // 超长会被宿主拒绝（cap.send.text 不静默截断）；提前给出可操作的提示
@@ -703,7 +715,7 @@ const tools = {
       const name = `rd-v-${info.bvid}-${picked.id}.m4s`;
       // 24h 内重复读同一视频不重复下载（文件还在就复用）
       try { await callHost('cap.media.probe', { file: name }); } catch {
-        await callHost('cap.media.download', { url: picked.baseUrl || picked.base_url, name, maxBytes, headers: mediaHeaders });
+        await callHost('cap.media.download', { url: picked.baseUrl || picked.base_url || picked.backupUrl?.[0] || picked.backup_url?.[0], name, maxBytes, headers: mediaHeaders });
       }
       const shot = await callHost('cap.media.frames', { file: name, times, prefix: `fr${info.bvid.slice(2, 10).replace(/[^A-Za-z0-9]/g, '')}` });
       out.frames = [];
@@ -735,7 +747,7 @@ const tools = {
         const pickedSub = subs.find((item) => /^zh/i.test(String(item.lan))) || subs[0];
         if (pickedSub) {
           const subUrl = String(pickedSub.subtitle_url).startsWith('//') ? `https:${pickedSub.subtitle_url}` : pickedSub.subtitle_url;
-          const sub = await httpJson(subUrl, { auth: true });
+          const sub = await httpJson(subUrl, { rawJson: true });
           const body = Array.isArray(sub?.body) ? sub.body : [];
           if (body.length) {
             transcript = body.map((line) => ({ at: Math.floor((Number(line.from) || 0) * 1000), text: String(line.content || '') }));
@@ -756,7 +768,7 @@ const tools = {
         if (audio) {
           const name = `rd-a-${info.bvid}.m4s`;
           try { await callHost('cap.media.probe', { file: name }); } catch {
-            await callHost('cap.media.download', { url: audio.baseUrl || audio.base_url, name, maxBytes, headers: mediaHeaders });
+            await callHost('cap.media.download', { url: audio.baseUrl || audio.base_url || audio.backupUrl?.[0] || audio.backup_url?.[0], name, maxBytes, headers: mediaHeaders });
           }
           const asr = await callHost('cap.asr.transcribe', { file: name });
           if (asr?.text) {
@@ -815,6 +827,7 @@ const tools = {
       out.comments = [];
       for (const [index, reply] of tops.entries()) {
         const item = {
+          rpid: String(reply.rpid || ''),
           user: reply.member?.uname || '',
           like: Number(reply.like) || 0,
           text: String(reply.content?.message || '').slice(0, 200)
@@ -823,6 +836,7 @@ const tools = {
           try {
             const sub = await httpJson(`${API}/x/v2/reply/reply?type=1&oid=${info.aid}&root=${reply.rpid}&ps=3&pn=1`, { auth: true, allowCodes: [-404] });
             item.subReplies = (sub?.data?.replies || []).slice(0, 3).map((child) => ({
+              rpid: String(child.rpid || ''),
               user: child.member?.uname || '',
               text: String(child.content?.message || '').slice(0, 120)
             }));
@@ -856,7 +870,7 @@ const tools = {
     const maxMb = num(setting('maxFileMb', 60), 60, 5, 80);
     const maxBytes = maxMb * 1024 * 1024;
     // 体积预估（带宽 × 时长，音视频合计）：超上限先降清晰度，别等下完了才失败
-    const durationSec = info.duration || Number(data?.data?.timelength) / 1e6 || 0;
+    const durationSec = info.duration || Number(data?.data?.timelength) / 1e3 || 0;
     const estimateMb = (stream) => (Number(stream?.bandwidth || 0) / 8) * durationSec / (1024 * 1024);
     const candidates = videos.filter((item) => Number(item.id) <= wanted);
     const ordered = candidates.length ? candidates : [...videos].reverse();
@@ -1060,16 +1074,17 @@ const tools = {
     const rootId = String(root || '').trim();
     if (rootId && !/^\d+$/.test(rootId)) throw new Error('root 必须是数字 rpid（回复二级评论时传根评论 rpid）');
     const form = { oid: info.aid, type: 1, message, csrf: auth.bili_jct };
-    if (parent) Object.assign(form, { parent: Number(parent), root: Number(rootId) || 0 });
+    if (parent) Object.assign(form, { parent: Number(parent), root: Number(rootId || parent) });
     const data = await httpJson(`${API}/x/v2/reply/add`, { method: 'POST', auth: true, form });
     const replyId = Number(data?.data?.rpid) || 0;
     if (parent) {
+      const effectiveRoot = Number(rootId || parent);
       return {
         ok: true,
         bvid: info.bvid,
         rpid: replyId,
         parent: Number(parent),
-        root: Number(rootId) || 0,
+        root: effectiveRoot,
         url: bvLink(info.bvid),
         note: '回复已提交（B 站可能先审核，不一定立刻可见）。'
       };
@@ -1110,7 +1125,7 @@ const tools = {
     const sendOnce = (endpoint) => httpJson(`${API}${endpoint}`, {
       method: 'POST', auth: true,
       form: {
-        oid: info.cid, type: 1, msg: want,
+        oid: info.cid, type: 1, msg: want, mode: 1, rnd: Math.floor(Date.now() / 1000),
         progress: num(progressMs, 5000, 0, Math.max(1000, info.duration * 1000)),
         bvid: info.bvid, csrf: auth.bili_jct
       }
@@ -1164,8 +1179,9 @@ async function probeStatus() {
 }
 
 let buffer = '';
+process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
-  buffer += chunk.toString('utf8');
+  buffer += chunk;
   let index = buffer.indexOf('\n');
   while (index !== -1) {
     const line = buffer.slice(0, index).trim();

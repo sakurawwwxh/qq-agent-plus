@@ -43,7 +43,7 @@ function safeCodePoint(code, fallback) {
 }
 
 /** 去掉 HTML 标签并把空白压成一行（标题里常有 <br>、多余换行，直接给模型会污染它要讲的话）。 */
-const collapse = (text) => String(text ?? '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+const collapse = (text) => String(text ?? '').replace(/<[^<>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 
 /** 取出某个标签的首个内容（含 CDATA 原样），标签名可带命名空间前缀如 dc:date。 */
 function tagInner(block, tag) {
@@ -187,8 +187,9 @@ const tools = {
 };
 
 let buffer = '';
+process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
-  buffer += chunk.toString('utf8');
+  buffer += chunk;
   let index = buffer.indexOf('\n');
   while (index !== -1) {
     const line = buffer.slice(0, index).trim();

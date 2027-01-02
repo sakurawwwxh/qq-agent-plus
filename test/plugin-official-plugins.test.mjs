@@ -148,7 +148,7 @@ test('B站插件：主人 UID 绑定、whoami 与一键三连已声明，所有�
   assert.ok(accountTool.parameters.properties.what.enum.includes('notifications'), 'account 要支持 notifications（未读回复/@/赞）');
   const commentTool = manifest.tools.find((tool) => tool.name === 'comment');
   assert.ok(commentTool.parameters.properties.rpid, 'comment 要支持 rpid（内联回复具体评论）');
-  assert.equal(manifest.version, '1.1.1');
+  assert.equal(manifest.version, '1.1.2');
   for (const name of ['video', 'danmaku']) {
     assert.equal(manifest.tools.find((tool) => tool.name === name)?.timeoutMs, 30000,
       `${name} 走短链时可能先跟随一次重定向，默认 20 秒太紧`);
@@ -177,6 +177,35 @@ test('B站插件：主人 UID 绑定、whoami 与一键三连已声明，所有�
   const loginCalls = src.match(/await requireLogin\(\)/g) || [];
   assert.equal(loginCalls.length, 1, '只有 requireWriteAuth 内部还能直接用 requireLogin');
 });
+
+test('ip-info 本地拦截 CGNAT、映射 IPv6 与内网域名', async (t) => {
+  const host = await startHost('ip-info');
+  t.after(() => host.stop());
+  for (const query of ['100.64.0.1', '::ffff:7f00:1', '[::1]', 'router.local', 'db.internal']) {
+    const result = await host.callTool('lookup', { query });
+    assert.match(String(result?.error || ''), /内网|保留/, `${query} 必须在本地被拦下`);
+  }
+});
+
+test('gh-activity 拒绝 ../ 路径穿越', async (t) => {
+  const host = await startHost('gh-activity');
+  t.after(() => host.stop());
+  const result = await host.callTool('repo_activity', { repo: '../users' });
+  assert.match(String(result?.error || ''), /owner\/repo/);
+});
+
+test('rss 对大量未闭合尖括号保持线性，不卡死插件', async (t) => {
+  const body = `<rss><channel><title>t</title>${'<x'.repeat(20000)}</channel></rss>`;
+  const host = await startHost('rss', {}, {
+    httpMock: async () => ({ status: 200, body })
+  });
+  t.after(() => host.stop());
+  const started = Date.now();
+  const result = await host.callTool('latest', { url: 'https://example.com/feed' });
+  assert.ok(Date.now() - started < 1000, '畸形 feed 不应卡住插件');
+  assert.ok(result && (Array.isArray(result.items) || typeof result.error === 'string'), JSON.stringify(result));
+});
+
 
 test('B站插件：只读视频工具接受完整链接和 b23.tv 短链，非法 URL 不发请求', async (t) => {
   const bvid = 'BV1xx411c7mD';

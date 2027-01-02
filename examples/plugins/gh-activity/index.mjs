@@ -43,11 +43,14 @@ async function getJson(url) {
 function parseRepo(input) {
   const text = String(input || '').trim()
     .replace(/^https?:\/\/github\.com\//i, '')
-    .replace(/\.git$/i, '')
     .replace(/[?#].*$/, '')
-    .replace(/\/+$/, '');
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '');
   const match = /^([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)$/.exec(text);
-  return match ? { owner: match[1], repo: match[2] } : null;
+  if (!match) return null;
+  // owner/repo 里的 ".." 会逃出 /repos/<owner>/<repo> 路径；GitHub 也不允许这种名字。
+  if (match[1] === '.' || match[1] === '..' || match[2] === '.' || match[2] === '..') return null;
+  return { owner: match[1], repo: match[2] };
 }
 
 const relativeTime = (iso) => {
@@ -106,8 +109,9 @@ const tools = {
 };
 
 let buffer = '';
+process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
-  buffer += chunk.toString('utf8');
+  buffer += chunk;
   let index = buffer.indexOf('\n');
   while (index !== -1) {
     const line = buffer.slice(0, index).trim();
