@@ -213,6 +213,16 @@ test('OpenDesign 预设：off 走 none，档位取两端交集，逐模型差异
   assert.ok(/thinking|reasoning/i.test(realErrorText), '400 原文必须命中安全兜底正则');
 });
 
+test('AI API（aiapi.network）预设：按主机识别、关闭为近似、只发 reasoning_effort', () => {
+  assert.equal(modelServiceOfBaseUrl('https://api.aiapi.network/v1')?.id, 'aiapi-network');
+  assert.deepEqual(thinkingPatchFor('aiapi-network', 'off'), { patch: { reasoning_effort: 'none' }, approx: true, suppressed: false });
+  assert.deepEqual(thinkingPatchFor('aiapi-network', 'low'), { patch: { reasoning_effort: 'low' }, approx: false, suppressed: false });
+  assert.deepEqual(thinkingPatchFor('aiapi-network', 'high'), { patch: { reasoning_effort: 'high' }, approx: false, suppressed: false });
+  assert.equal(thinkingPatchFor('aiapi-network', 'max'), null);
+  assert.equal(thinkingPatchFor('aiapi-network', 'on'), null);
+  assert.deepEqual(thinkingUiLevels('aiapi-network'), ['off', 'low', 'high']);
+});
+
 test('OpenDesign 与内置表其它渠道互不串味（自定义映射不覆盖内置）', async () => {
   const { resolveThinkingPatch } = await import('../src/core/provider-presets.js');
   const params = { off: { thinking: { type: 'disabled' } }, low: { reasoning_effort: 'low' } };
